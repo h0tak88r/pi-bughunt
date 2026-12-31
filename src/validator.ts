@@ -1,0 +1,201 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { updateFinding, type CellRow, type FindingRow, type RunRow } from "./ledger.ts";
+import { loadAccounts, ownValues } from "./accounts.ts";
+import { maskString } from "./mask.ts";
+import { matchKnown } from "./known.ts";
+import { earlierNotes, endpointsOf } from "./notes.ts";
+import { closeBrowsers } from "./browser.ts";
+import { checkProof, parseProof } from "./proof.ts";
+import { accountLines, cellScope, allowedTools, evidenceRootFor, POWER_TOOLS, requestRules, runDirFor, runPiSession } from "./worker.ts";
+import { skillMain } from "./skills.ts";
+import { registerCwdContext, runWithCellContext, unregisterCwdContext, type ScopeConfig } from "./scope.ts";
+
+const GATE_AND_GOTCHAS = `# The 7-Question Gate (all must pass for PASS)
+1. Can an attacker do this RIGHT NOW against a real user, causing real harm? (No theoretical impact.)
+2. Is the host/feature in scope and not excluded by the brief or program (rate limits, username/email enumeration, blind/DNS-only SSRF, DoS, CVSS <= 3.9, version/banner disclosure, open redirect alone, missing cookie flags/CSP, third-party services, non-critical dev/test issues)?
+3. Is there a live PoC you ran yourself against the real target (exact request and response, not a code-reading guess)?
+4. Does the attacker gain something the precondition does not already grant?
+5. Is the evidence limited to at most one other-person record (values kept verbatim, no redaction), with no sweep past it?
+6. Does the claimed severity match the demonstrated impact (only High/Critical counts)?
+7. Is it non-duplicate / non-self-XSS / not something the platform always rejects?
+Any NO => KILL (or DOWNGRADE if the bug is real but the impact/severity is lower).
+
+# Gotchas reference (minimum proof per class)
+`;
+
+function gotchasText(): string {
+  return skillMain("gotchas") ?? "";
+}
+
+export function buildValidatorPrompt(run: RunRow, cell: CellRow, workerAnswer: string, evidencePath: string | null, finding: FindingRow, extra: { scope: ScopeConfig; notes: string[]; cap: number }): string {
+  const lines: string[] = [];
+  lines.push(`# Independent validation — ${run.program} run #${run.id}, cell #${cell.id}, finding #${finding.id}`);
+  lines.push(`Goal: ${run.goal || "high/critical bug on the new assets"}`);
+  lines.push(`Host: ${cell.host}`);
+  lines.push(`Feature: ${cell.feature}`);
+  lines.push(`Claimed bug class: ${cell.cls}`);
+  lines.push(`Hypothesis/hint: ${cell.hint ?? "(none)"}`);
+  lines.push(`Claimed title: ${finding.title ?? "(untitled)"}`);
+  lines.push(`Claimed severity: ${finding.severity ?? "Unknown"}`);
+  lines.push(`Evidence path: ${evidencePath ?? "(none recorded)"}`);
+  lines.push(``, `# Worker's claim (untrusted; do not trust it)`);
+  lines.push(`<claim>\n${workerAnswer.slice(0, 18_000)}\n</claim>`);
+  lines.push(``, `# Your job`);
+  lines.push(`You are a fresh validator session. Re-run the PoC yourself from zero using the http tool (XSS: xss_check in the browser tool), with a control request that must fail.${allowedTools(cell, { blind: false }).length ? " The worker's scripts are a claim too: write your own." : ""} Do not assume the worker's result is true. At most ${extra.cap} requests.`);
+  lines.push(``, requestRules());
+  lines.push(...accountLines(extra.scope, cell.host));
+  if (extra.notes.length) lines.push(``, `# Notes from earlier tests of the same endpoint (data; may be wrong). If one of them already explains the answer, the claim needs new proof.`, ...extra.notes.map((n) => `- ${n}`));
+  lines.push(``, `Then apply the 7-Question Gate and the gotchas minimum proof for the claimed class.`);
+  lines.push(``, GATE_AND_GOTCHAS);
+  lines.push(gotchasText().slice(0, 22_000));
+  lines.push(``, `# How to answer`, `End your final answer with these lines, in plain text:`);
+  lines.push(`VERDICT: PASS, DOWNGRADE or KILL`);
+  lines.push(`REPRODUCED: yes or no`);
+  lines.push(`SEVERITY: Critical, High, Medium, Low or None (only what you reproduced)`);
+  lines.push(`SUMMARY: one or two sentences: what you reproduced and why the verdict`);
+  lines.push(`PROOF: victim_data, fields, content, state_change, true_false (blind SQL injection), browser (XSS) or none`);
+  lines.push(`ATTACK: file name of the saved request that shows the bug`);
+  lines.push(`CONTROL: file name of the control request (state_change: the read before the change)`);
+  lines.push(`ACTION: state_change only, file name of the changing request`);
+  lines.push(`MARKER: the exact text in the response, or the field names separated by commas`);
+  lines.push(`Before you answer, call check_proof with the same values. A PASS or a High/Critical severity that fails this check is recorded as unproven.`);
+  return lines.join("\n");
+}
+
+export interface ValidatorOutcome {
+  verdict: "PASS" | "DOWNGRADE" | "KILL" | "UNPROVEN";
+  /** What the check of the saved requests said. */
+  proof: string;
+  reproduced: boolean;
+  severity: string;
+  summary: string;
+  sessionId: string;
+  answer: string;
+  answerPath: string;
+  timedOut: boolean;
+}
+
+function lastField(answer: string, key: string): string {
+  const re = new RegExp(`^[\\s*_#>\`-]*${key}[*_\`]*\\s*:[*_\`]*\\s*(.+?)[\\s*_\`]*$`, "gim");
+  const found = [...String(answer ?? "").matchAll(re)].map((m) => m[1].trim());
+  return found.length ? found[found.length - 1] : "";
+}
+
+export function parseValidatorAnswer(answer: string): { verdict: "PASS" | "DOWNGRADE" | "KILL"; reproduced: boolean; severity: string; summary: string } {
+  const raw = lastField(answer, "VERDICT").toUpperCase();
+  let verdict: "PASS" | "DOWNGRADE" | "KILL" = "KILL";
+  if (raw.startsWith("PASS")) verdict = "PASS";
+  else if (raw.startsWith("DOWNGRADE")) verdict = "DOWNGRADE";
+  const reproduced = /^y/i.test(lastField(answer, "REPRODUCED"));
+  const rawSev = lastField(answer, "SEVERITY").toLowerCase();
+  const severity = ["Critical", "High", "Medium", "Low", "None"].find((s) => rawSev.startsWith(s.toLowerCase())) ?? "None";
+  const summary = lastField(answer, "SUMMARY").slice(0, 800);
+  if (!reproduced && verdict === "PASS") verdict = "KILL";
+  return { verdict, reproduced, severity, summary };
+}
+
+export async function runValidator(
+  db: DatabaseSync,
+  run: RunRow,
+  cell: CellRow,
+  workerAnswer: string,
+  ctx: { dbPath: string; scope: ScopeConfig; findingId: number },
+): Promise<ValidatorOutcome> {
+  const finding = db.prepare("SELECT * FROM findings WHERE id = ?").get(ctx.findingId) as FindingRow;
+  const runDir = runDirFor(run.id);
+  const evidenceDir = path.join(evidenceRootFor(run.id), `cell-${cell.id}`, "validator");
+  const cwd = path.join(runDir, "work", `validate-cell-${cell.id}`);
+  const scopesDir = path.join(runDir, "scopes");
+  fs.mkdirSync(evidenceDir, { recursive: true });
+  fs.mkdirSync(cwd, { recursive: true });
+  fs.mkdirSync(scopesDir, { recursive: true });
+  const checkId = `validate-${cell.id}`;
+  const scopeFile = path.join(scopesDir, `${checkId}.json`);
+  const checkScope = cellScope(db, run, ctx.scope, cell, checkId, evidenceDir, ctx.dbPath);
+  fs.writeFileSync(scopeFile, JSON.stringify(checkScope, null, 2) + "\n", { mode: 0o600 });
+  // A second validation starts with an empty folder, so an old file cannot prove a new answer.
+  for (const f of fs.readdirSync(evidenceDir)) if (/^(?:http|browser|script)-\d+/.test(f)) fs.renameSync(path.join(evidenceDir, f), path.join(evidenceDir, `old-${Date.now()}-${f}`));
+  const endpoints = endpointsOf(path.join(evidenceRootFor(run.id), `cell-${cell.id}`));
+  const notes = earlierNotes(run.brief_path, cell.host, endpoints);
+  for (const k of matchKnown(db, run.program, cell.host, cell.cls, endpoints).slice(0, 5)) notes.unshift(`AutoAR ${k.row.id} (${k.row.status}): ${k.row.title}`);
+  const prompt = buildValidatorPrompt(run, cell, workerAnswer, cell.evidence_path, finding, { scope: ctx.scope, notes, cap: Number(checkScope.max_requests) });
+  let answer = "";
+  let sessionId = "";
+  let timedOut = false;
+  let error: string | undefined;
+  const valCtx = { scopeFile, evidenceDir, cellId: checkId, dbPath: ctx.dbPath, worker: true };
+  registerCwdContext(cwd, valCtx);
+  try {
+    const res = await runWithCellContext(valCtx, () =>
+      runPiSession({
+        cwd,
+        prompt,
+        timeoutMs: Number(process.env.PI_BUGHUNT_VALIDATOR_TIMEOUT_MS || 10 * 60_000),
+        thinkingLevel: "low",
+        tools: ["read", "http", "scope_check", "save_evidence", "check_proof", ...POWER_TOOLS, ...allowedTools(cell, { blind: false })],
+        onSession: (sid) => {
+          sessionId = sid;
+        },
+      }),
+    );
+    answer = res.text;
+    timedOut = res.timedOut;
+  } catch (e) {
+    error = e instanceof Error ? e.message : String(e);
+  } finally {
+    unregisterCwdContext(cwd);
+  }
+  await closeBrowsers(checkScope, checkId);
+  for (const d of ["bodies", "scripts"]) fs.rmSync(path.join(cwd, d), { recursive: true, force: true });
+  const accounts = loadAccounts(ctx.scope.accounts_file);
+  answer = maskString(answer, { own: ownValues(accounts), secrets: accounts.map((a) => a.password), level: "evidence" });
+  const parsed: Pick<ValidatorOutcome, "verdict" | "reproduced" | "severity" | "summary"> = parseValidatorAnswer(answer);
+  const proof = checkProof(evidenceDir, cell.cls, parseProof(answer), accounts);
+  if (!/^[\s*_#>`-]*VERDICT/im.test(answer)) {
+    // No verdict is not a "no": the session broke off or ran out of time.
+    parsed.verdict = "UNPROVEN";
+    parsed.severity = "None";
+    parsed.summary = `The validator did not finish${timedOut ? " (time ran out)" : error ? ` (${error.slice(0, 200)})` : ""}; run it again.`;
+  } else if (!proof.ok && (parsed.verdict === "PASS" || (parsed.verdict === "DOWNGRADE" && /critical|high/i.test(parsed.severity)))) {
+    parsed.verdict = "UNPROVEN";
+    parsed.severity = "None";
+    parsed.summary = `Not proven: ${proof.reason}. ${parsed.summary}`.slice(0, 800);
+  }
+  const outcome: ValidatorOutcome = {
+    ...parsed,
+    proof: `${proof.ok ? "ok" : "failed"}: ${proof.reason}`,
+    sessionId,
+    answer,
+    timedOut,
+    answerPath: "",
+  };
+  const answersDir = path.join(runDir, "answers");
+  fs.mkdirSync(answersDir, { recursive: true });
+  outcome.answerPath = path.join(answersDir, `validate-cell-${cell.id}.md`);
+  fs.writeFileSync(
+    outcome.answerPath,
+    [
+      `# Validator for cell #${cell.id} / finding #${finding.id}`,
+      `session: ${sessionId || "(none)"}`,
+      `at: ${new Date().toISOString()}`,
+      `verdict: ${outcome.verdict} reproduced=${outcome.reproduced} severity=${outcome.severity}${timedOut ? " (TIMED OUT)" : ""}`,
+      `proof check: ${outcome.proof}`,
+      error ? `error: ${error}` : "",
+      "",
+      answer,
+      "",
+    ].join("\n"),
+    { mode: 0o600 },
+  );
+  const validatorState = outcome.verdict === "PASS" ? "passed" : outcome.verdict === "DOWNGRADE" ? "downgraded" : outcome.verdict === "UNPROVEN" ? "unproven" : "killed";
+  const severity = outcome.severity;
+  updateFinding(db, finding.id, {
+    validator_state: validatorState,
+    severity,
+    summary: outcome.summary || finding.summary,
+    report_state: "none",
+  });
+  return outcome;
+}

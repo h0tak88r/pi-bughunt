@@ -1,0 +1,240 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { cookieHeader, fillPlaceholders, loadAccounts, ownValues, storeCookies } from "./accounts.ts";
+import { maskBody, maskString } from "./mask.ts";
+import { checkSafety, learnOwnIds } from "./safety.ts";
+import { checkHost, checkUrl, currentCheckId, evidenceDirFor, loadScope, noteHostResult, reserveRequest } from "./scope.ts";
+import { researchHeader, userAgent } from "./settings.ts";
+
+const MAX_BODY = 200_000;
+const DEFAULT_TIMEOUT_MS = 20_000;
+
+function stamp(): string {
+  return new Date().toISOString().replace(/[:.]/g, "-");
+}
+
+async function readLimited(res: Response, limit: number): Promise<{ text: string; bytes: number; truncated: boolean }> {
+  if (!res.body) return { text: "", bytes: 0, truncated: false };
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let truncated = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > limit) {
+        const room = limit - (total - value.byteLength);
+        if (room > 0) chunks.push(value.subarray(0, room));
+        truncated = true;
+        try {
+          await reader.cancel();
+        } catch {
+          /* ignore */
+        }
+        break;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* ignore */
+    }
+  }
+  const buf = Buffer.concat(chunks.map((c) => Buffer.from(c)));
+  return { text: buf.toString("utf8"), bytes: total, truncated };
+}
+
+export interface RequestParams {
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  account?: string;
+  timeout_ms?: number;
+  note?: string;
+}
+
+export interface Exchange {
+  ok: boolean;
+  /** Refused before sending. */
+  blocked?: boolean;
+  error?: string;
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+  /** What the model sees. */
+  text: string;
+  evidence?: string;
+  used?: number;
+  cap?: number;
+}
+
+/**
+ * The one way a request leaves this machine, for the http tool and for scripts alike: scope, object
+ * ids, changes, pacing and the cap are checked here, and the whole exchange is saved.
+ */
+export async function sendRequest(params: RequestParams, cwd: string | undefined, signal?: AbortSignal): Promise<Exchange> {
+  const scope = loadScope();
+  const url = String(params.url ?? "");
+  const method = String(params.method ?? "GET").toUpperCase();
+  const refuse = (reason: string): Exchange => ({ ok: false, blocked: true, error: reason, status: 0, headers: {}, body: "", text: `BLOCKED by scope-guard: ${reason}` });
+  const inScope = checkUrl(url, scope);
+  if (!inScope.allowed) return refuse(inScope.reason);
+  const host = new URL(url).hostname.toLowerCase();
+  const accounts = loadAccounts(scope?.accounts_file);
+  const accountName = String(params.account ?? "").trim();
+  const account = accounts.find((a) => a.name === accountName);
+  if (accountName && accountName !== "guest" && !account) return refuse(`unknown account "${accountName}"; ours on this host: ${accounts.filter((a) => a.host === host).map((a) => a.name).join(", ") || "none"}`);
+  if (account && account.host !== host) return refuse(`account ${account.name} belongs to ${account.host}, not ${host}`);
+
+  const research = researchHeader();
+  const headers: Record<string, string> = {};
+  let hostHeader: string | undefined;
+  for (const [k, v] of Object.entries(params.headers ?? {})) {
+    if (k.toLowerCase() === research.name.toLowerCase()) continue;
+    if (k.toLowerCase() === "host") hostHeader = String(v);
+    headers[k] = String(v);
+  }
+  if (hostHeader !== undefined && !checkHost(hostHeader, scope).allowed) return refuse(`Host header ${hostHeader} is not in scope`);
+  headers[research.name] = research.value;
+  headers["User-Agent"] = userAgent();
+  headers["Accept"] = headers["Accept"] ?? "*/*";
+
+  const rawBody = method === "GET" || method === "HEAD" ? undefined : params.body;
+  const type = Object.entries(headers).find(([k]) => k.toLowerCase() === "content-type")?.[1] ?? "";
+  let sendBody = rawBody;
+  if (rawBody !== undefined) {
+    const how = /json/i.test(type) || /^\s*[[{]/.test(rawBody) ? "json" : /multipart|xml/i.test(type) ? "plain" : "form";
+    const filled = fillPlaceholders(rawBody, accounts, host, how);
+    if (filled.error) return refuse(filled.error);
+    sendBody = filled.text;
+    if (how === "form" && !type) headers["Content-Type"] = "application/x-www-form-urlencoded";
+    if (how === "json" && !type) headers["Content-Type"] = "application/json";
+  }
+  const checkId = currentCheckId(scope);
+  const ask = { method, url, headers: params.headers ?? {}, body: sendBody ?? null, account: account?.name };
+  const safety = checkSafety(ask, scope, accounts, checkId);
+  if (!safety.ok) return refuse(safety.reason ?? "not allowed");
+
+  const jarKey = account ? `${scope?.run_id ?? 0}:${account.name}` : `${scope?.run_id ?? 0}:${checkId}:guest`;
+  if (accountName) {
+    const jar = cookieHeader(jarKey, url);
+    const mine = Object.keys(headers).find((k) => k.toLowerCase() === "cookie");
+    if (jar) headers[mine ?? "Cookie"] = mine ? `${jar}; ${headers[mine]}` : jar;
+  }
+
+  const reservation = await reserveRequest(url, scope, { hold: true });
+  if (!reservation.ok) return refuse(reservation.reason ?? "not allowed");
+  try {
+
+  const timeoutMs = Math.min(60_000, Math.max(1_000, Number(params.timeout_ms ?? DEFAULT_TIMEOUT_MS)));
+  const maxBody = MAX_BODY;
+  const evidenceDir = evidenceDirFor(scope);
+  await fs.mkdir(evidenceDir, { recursive: true });
+  const file = path.join(evidenceDir, `http-${String(reservation.seq ?? reservation.used).padStart(2, "0")}-${method}-${stamp()}.json`);
+
+  let status = 0;
+  let statusText = "";
+  let respHeaders: Record<string, string> = {};
+  let bodyText = "";
+  let truncated = false;
+  let error: string | undefined;
+  let bytes = 0;
+  let cookiesKept: string[] = [];
+  const signals: AbortSignal[] = [];
+  if (signal) signals.push(signal);
+  signals.push(AbortSignal.timeout(timeoutMs));
+  const combined = signals.length > 1 && typeof AbortSignal.any === "function" ? AbortSignal.any(signals) : signals[signals.length - 1];
+
+  try {
+    const res = await fetch(url, {
+      method,
+      headers,
+      body: sendBody,
+      redirect: "manual",
+      signal: combined,
+    });
+    status = res.status;
+    statusText = res.statusText;
+    const hdrs: Record<string, string> = {};
+    res.headers.forEach((v, k) => {
+      hdrs[k] = v;
+    });
+    respHeaders = hdrs;
+    const read = await readLimited(res, maxBody);
+    bodyText = read.text;
+    bytes = read.bytes;
+    if (accountName) cookiesKept = storeCookies(jarKey, url, res.headers.getSetCookie());
+    truncated = read.truncated;
+  } catch (e) {
+    error = e instanceof Error ? (e.name === "TimeoutError" ? `timeout after ${timeoutMs} ms` : e.message) : String(e);
+  }
+
+  const location = respHeaders["location"];
+  let redirectNote = "";
+  if (location) {
+    const d = checkUrl(new URL(location, url).toString(), scope);
+    redirectNote = d.allowed
+      ? `\nLocation (in scope, not followed): ${location}`
+      : `\nLocation (OUT OF SCOPE, not followed): ${location}`;
+  }
+  const paused = noteHostResult(host, !error && status !== 429 && status !== 503);
+  const maskBase = { own: ownValues(accounts), secrets: accounts.map((a) => a.password) };
+  const forDisk = (t: string) => maskBody(t, { ...maskBase, level: "evidence" });
+  const learned = error ? { learned: [] as string[] } : learnOwnIds(host, ask, safety.foreign, bodyText, location);
+  const record = {
+    at: new Date().toISOString(),
+    check: checkId,
+    request: { method, url: maskString(url, { ...maskBase, level: "evidence" }), account: account?.name ?? null, headers: { ...headers }, body: sendBody === undefined ? null : forDisk(sendBody) },
+    reservation: { used: reservation.used, cap: reservation.cap, waited_ms: reservation.waited_ms },
+    note: params.note ?? null,
+    response: error
+      ? null
+      : {
+          status,
+          statusText,
+          headers: { ...respHeaders },
+          bytes,
+          truncated,
+          // Fingerprint of the real bytes.
+          sha256: createHash("sha256").update(bodyText).digest("hex"),
+          body: forDisk(bodyText),
+        },
+    error: error ?? null,
+  };
+  await fs.writeFile(file, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
+
+  const seenBody = maskBody(bodyText, { ...maskBase, level: "worker" });
+  let preview = seenBody;
+  if (seenBody.length > 200) {
+    const full = path.join(cwd ?? evidenceDir, "bodies", path.basename(file).replace(/\.json$/, ".txt"));
+    await fs.mkdir(path.dirname(full), { recursive: true });
+    await fs.writeFile(full, seenBody, { mode: 0o600 });
+    if (seenBody.length > 8_000) preview = `${seenBody.slice(0, 8_000)}\n... [${seenBody.length} characters in all; open the rest with read: ${full}, or search it with files]`;
+  }
+  const extra = [
+    accountName ? `Sent as: ${accountName}${cookiesKept.length ? `; cookies kept: ${cookiesKept.join(", ")}` : ""}` : "Sent without a session",
+    learned.learned.length ? `Ids now known as ours: ${learned.learned.join(", ")}` : "",
+    "tooMany" in learned && learned.tooMany ? `This answer names ${learned.tooMany} ids, too many to assume they are ours; none was allowed` : "",
+    paused ? `${host} failed twice in a row and is now left alone for 30 minutes: record BLOCKED` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+  const keyHeaders = ["content-type", "server", "x-powered-by", "location", "www-authenticate", "x-amzn-errortype", "x-cache", "cf-cache-status", "access-control-allow-origin", "access-control-allow-credentials", "vary"]
+    .filter((h) => respHeaders[h] !== undefined)
+    .map((h) => `${h}: ${respHeaders[h]}`)
+    .join("\n");
+  const text = error
+    ? `REQUEST FAILED: ${error}\n${method} ${url}\nRequests used: ${reservation.used}/${reservation.cap}\n${extra}\nEvidence: ${file}`
+    : `HTTP ${status} ${statusText}\n${method} ${url}\nRequests used: ${reservation.used}/${reservation.cap}${redirectNote}\n${extra}\n${keyHeaders}\nEvidence: ${file}\n${truncated ? "[body truncated at " + maxBody + " bytes]" : ""}\n${preview}`;
+  return { ok: !error, error, status, headers: respHeaders, body: bodyText, text, evidence: file, used: reservation.used, cap: reservation.cap };
+  } finally {
+    reservation.release?.();
+  }
+}

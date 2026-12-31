@@ -1,0 +1,218 @@
+import type { Account } from "./accounts.ts";
+import { hostMatches, type ScopeConfig } from "./scope.ts";
+
+/**
+ * What a request may do, decided in code and not in a prompt.
+ *
+ * A host is production unless the run lists it in test_hosts (`production` is reported for the
+ * ledger only; it no longer blocks anything). On every host: nothing that is not ours is changed,
+ * no email address or phone number of a stranger is sent, and at most three foreign ids are tried
+ * per check. The operator may pre-approve ids (`pi-bughunt allow`); those do not count against the 3.
+ */
+export interface Ref {
+  key: string;
+  value: string;
+}
+
+export interface SafetyRequest {
+  method: string;
+  url: string;
+  headers?: Record<string, string>;
+  body?: string | null;
+  /** Name of our account this request is signed in with. */
+  account?: string;
+}
+
+export interface SafetyDecision {
+  ok: boolean;
+  reason?: string;
+  production: boolean;
+  foreign: string[];
+}
+
+export const MAX_FOREIGN_IDS = 3;
+const HARMLESS = /^(?:0|-1|null|undefined|0{8}-0{4}-0{4}-0{4}-0{12})?['"\\)]{0,3}$/i;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ID_KEY = /(?:^|[_\-.[])(?:[iI][dD]s?|[gG][uU][iI][dD]|[uU][uU]?[iI][dD]|[pP][kK])\]?$|[a-z0-9](?:Id|ID|Ids|IDs|Guid|GUID|Uuid|UUID)$/;
+const THING = /(?:user|account|acct|customer|cust|company|org|organi[sz]ation|tenant|domain|message|msg|report|order|invoice|employee|emp|device|file|doc|document|record|item|object|group|team|project|case|ticket|export|queue|member|profile)(?:id|ids|guid|no|num|number|key)?$/i;
+const NOT_AN_OBJECT = /client_?id|session|request_?id|trace|correlation|csrf|nonce|requestverification|^__|^x-(?:hackerone|bug-?bounty|bugcrowd|intigriti|yeswehack)/i;
+const CHANGE_WORD = /^(?:delete|remove|save|submit|send|resend|release|execute|create|update|insert|add|set|reset|purge|approve|reject|disable|enable|invite|assign|import|upload|move|merge|cancel|revoke)/i;
+const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
+const SAFE_EMAIL = /@(?:example\.(?:com|org|net)|[\w.-]+\.(?:invalid|test|example))$/i;
+const STATIC_FILE = /\.(?:css|js|mjs|map|png|jpe?g|gif|svg|ico|woff2?|ttf|webp)$/i;
+
+function decode(s: string): string {
+  let out = s;
+  for (let i = 0; i < 2; i++) {
+    try {
+      const next = decodeURIComponent(out);
+      if (next === out) break;
+      out = next;
+    } catch {
+      break;
+    }
+  }
+  return out;
+}
+
+function walk(key: string, v: unknown, out: Ref[], depth = 0): void {
+  if (depth > 20 || v === null || v === undefined) return;
+  if (Array.isArray(v)) {
+    for (const x of v) walk(key, x, out, depth + 1);
+    return;
+  }
+  if (typeof v === "object") {
+    for (const [k, x] of Object.entries(v)) walk(k, x, out, depth + 1);
+    return;
+  }
+  const s = String(v);
+  if (typeof v === "string" && /^\s*[[{]/.test(v)) {
+    try {
+      walk(key, JSON.parse(v), out, depth + 1);
+      return;
+    } catch {
+      /* plain text */
+    }
+  }
+  out.push({ key, value: s });
+  // GraphQL arguments written inside the query text.
+  if (typeof v === "string" && /[{(]/.test(s)) for (const m of s.matchAll(/(\w+)\s*:\s*"?([\w.@+-]+)"?/g)) out.push({ key: m[1], value: m[2] });
+}
+
+/** Every named value in a request: path, query, headers and body. */
+export function valuesIn(req: SafetyRequest): Ref[] {
+  const out: Ref[] = [];
+  const u = new URL(req.url);
+  if (!STATIC_FILE.test(u.pathname)) {
+    const segs = u.pathname.split("/").filter(Boolean).map(decode);
+    segs.forEach((s, i) => {
+      if (/^-?\d+$/.test(s) || UUID.test(s)) out.push({ key: `${segs[i - 1] ?? "path"}_id`, value: s });
+    });
+  }
+  for (const [k, v] of u.searchParams) walk(k, decode(v), out);
+  for (const [k, v] of Object.entries(req.headers ?? {})) if (/id$|tenant|company|account|user/i.test(k) && !/agent/i.test(k)) out.push({ key: k, value: v });
+  const body = String(req.body ?? "");
+  if (body) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      parsed = undefined;
+    }
+    if (parsed !== undefined) walk("", parsed, out);
+    else if (/name="[^"]+"/.test(body)) for (const m of body.matchAll(/name="([^"]+)"[^\r\n]*(?:\r?\n[^\r\n]+)*\r?\n\r?\n([^\r\n]*)/g)) out.push({ key: m[1], value: m[2] });
+    else if (/^\s*</.test(body)) for (const m of body.matchAll(/<([\w:.-]+)[^>]*>([^<]+)</g)) out.push({ key: m[1], value: m[2] });
+    else for (const [k, v] of new URLSearchParams(body)) walk(k, v, out);
+  }
+  return out;
+}
+
+export function objectRefs(req: SafetyRequest): Ref[] {
+  return valuesIn(req).filter((r) => {
+    if (NOT_AN_OBJECT.test(r.key)) return false;
+    if (ID_KEY.test(r.key)) return true;
+    return THING.test(r.key) && (/^-?\d+\b/.test(r.value.trim()) || UUID.test(r.value.trim()));
+  });
+}
+
+export function isTestHost(host: string, scope: ScopeConfig | null): boolean {
+  return (scope?.test_hosts ?? []).some((r) => hostMatches(host, r));
+}
+
+function changes(req: SafetyRequest): boolean {
+  const m = req.method.toUpperCase();
+  if (m === "PUT" || m === "PATCH" || m === "DELETE") return true;
+  if (String(req.body ?? "").includes("mutation") && /"query"\s*:\s*"\s*mutation|^\s*mutation/.test(String(req.body))) return true;
+  const last = decode(new URL(req.url).pathname).split("/").filter(Boolean).pop() ?? "";
+  return CHANGE_WORD.test(last);
+}
+
+// ---- ids we have seen to be ours -------------------------------------------------------------
+
+const MAX_LEARN = 5;
+const g = globalThis as typeof globalThis & { __PI_BUGHUNT_OWN_IDS__?: Map<string, Set<string>>; __PI_BUGHUNT_TRIED__?: Map<string, Set<string>> };
+const ownIds: Map<string, Set<string>> = (g.__PI_BUGHUNT_OWN_IDS__ ??= new Map());
+const tried: Map<string, Set<string>> = (g.__PI_BUGHUNT_TRIED__ ??= new Map());
+
+export function resetSafety(): void {
+  ownIds.clear();
+  tried.clear();
+}
+
+/**
+ * Learn which objects are ours from an answer to our own signed-in request. A long list is not
+ * trusted: a broken list page shows other customers' rows, and those must not become "ours".
+ */
+export function learnOwnIds(host: string, req: SafetyRequest, foreign: string[], body: string, location?: string): { learned: string[]; tooMany?: number } {
+  if (!req.account || foreign.length) return { learned: [] };
+  const found = new Set<string>();
+  const add = (r: Ref[]) => {
+    for (const x of r) if (ID_KEY.test(x.key) && !NOT_AN_OBJECT.test(x.key) && !HARMLESS.test(x.value) && /^[\w-]{1,64}$/.test(x.value)) found.add(x.value);
+  };
+  try {
+    const refs: Ref[] = [];
+    walk("", JSON.parse(body), refs);
+    add(refs);
+  } catch {
+    for (const m of body.matchAll(/(?:\/id\/|[?&](?:\w*id)=|data-id=")(\d+|[0-9a-f-]{36})/gi)) found.add(m[1]);
+  }
+  if (location) add(objectRefs({ method: "GET", url: new URL(location, req.url).toString() }));
+  if (found.size > MAX_LEARN) return { learned: [], tooMany: found.size };
+  const set = ownIds.get(host) ?? new Set<string>();
+  for (const v of found) set.add(v);
+  ownIds.set(host, set);
+  return { learned: [...found] };
+}
+
+function isOurs(ref: Ref, host: string, accounts: Account[]): boolean {
+  const v = ref.value.trim();
+  if (ownIds.get(host)?.has(v)) return true;
+  for (const a of accounts) {
+    for (const [field, own] of Object.entries(a.fields)) {
+      if (own.toLowerCase() !== v.toLowerCase()) continue;
+      if (own.length >= 6 || /\D/.test(own)) return true;
+      // Short numbers are only ours for the kind of object they name.
+      if (a.host === host && field === "company_id" && /company|domain|org|tenant|customer/i.test(ref.key)) return true;
+      if (a.host === host && field === "employee_id" && /emp|user/i.test(ref.key)) return true;
+    }
+  }
+  return false;
+}
+
+export function checkSafety(req: SafetyRequest, scope: ScopeConfig | null, accounts: Account[], checkId: string): SafetyDecision {
+  const host = new URL(req.url).hostname.toLowerCase();
+  const production = !isTestHost(host, scope);
+  const refs = objectRefs(req).filter((r) => !HARMLESS.test(r.value.trim()));
+  const foreignRefs = refs.filter((r) => !isOurs(r, host, accounts));
+  const foreign = [...new Set(foreignRefs.map((r) => r.value.trim()))];
+  const deny = (reason: string): SafetyDecision => ({ ok: false, reason, production, foreign });
+
+  const own = new Set(accounts.flatMap((a) => Object.values(a.fields)).map((v) => v.toLowerCase()));
+  let namesUs = false;
+  for (const r of valuesIn(req)) {
+    if (own.has(r.value.trim().toLowerCase()) && r.value.trim().length >= 5) namesUs = true;
+    for (const mail of r.value.match(EMAIL) ?? []) {
+      if (!own.has(mail.toLowerCase()) && !SAFE_EMAIL.test(mail)) return deny(`the email address in "${r.key}" is not one of our accounts; use {{A.login}} or an example.com address`);
+    }
+    if (/phone|mobile|msisdn|imei/i.test(r.key) && r.value.replace(/\D/g, "").length >= 7 && !own.has(r.value.trim().toLowerCase())) {
+      return deny(`the number in "${r.key}" is not one of our test numbers`);
+    }
+  }
+
+  const approved = new Set((scope?.approved ?? []).filter((a) => hostMatches(host, a.host)).flatMap((a) => a.ids.map(String)));
+  if (changes(req)) {
+    if (foreign.length) return deny(`this request can change an object (${foreignRefs[0].key}=${foreign[0]}) that is not ours`);
+    const onlyHarmless = objectRefs(req).length > 0 && refs.length === 0;
+    if (!req.account && !namesUs && !onlyHarmless) return deny("this request can change data and is not signed in as one of our accounts; use an id of 0 or -1, or our own object");
+  }
+  // (operator, 2026-12-31) No production-only block. A real record id on any host is allowed up to
+  // MAX_FOREIGN_IDS per check; only a sweep, or a change to someone else's object, is refused.
+  if (foreign.length) {
+    const key = `${checkId}|${host}`;
+    const seen = tried.get(key) ?? new Set<string>();
+    for (const v of foreign) if (!approved.has(v)) seen.add(v);
+    if (seen.size > MAX_FOREIGN_IDS) return deny(`more than ${MAX_FOREIGN_IDS} foreign ids in one check is a sweep; stop and record what you have`);
+    tried.set(key, seen);
+  }
+  return { ok: true, production, foreign };
+}

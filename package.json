@@ -1,0 +1,51 @@
+{
+  "name": "pi-bughunt",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "A bug bounty hunting team for the Pi coding agent: planner, workers, validator and dreamer, held to the program's scope by code",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "bug-bounty",
+    "security",
+    "pentest",
+    "agents"
+  ],
+  "license": "MIT",
+  "author": "h0tak88r",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/h0tak88r/pi-bughunt.git"
+  },
+  "homepage": "https://github.com/h0tak88r/pi-bughunt#readme",
+  "bugs": "https://github.com/h0tak88r/pi-bughunt/issues",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "bin": {
+    "pi-bughunt": "bin/pi-bughunt.mjs"
+  },
+  "files": [
+    "bin",
+    "commands",
+    "extensions",
+    "playbooks",
+    "python",
+    "src",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "start": "node bin/pi-bughunt.mjs",
+    "test": "node bin/pi-bughunt.mjs selftest --offline"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/bughunt.ts"
+    ]
+  }
+}
