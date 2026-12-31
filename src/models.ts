@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import os from "node:os";
 import { createAgentSession, DefaultResourceLoader, getAgentDir, ModelRuntime, SessionManager, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { expandHome, settings } from "./settings.ts";
+import { effortFor, expandHome, settings, type Effort } from "./settings.ts";
 
 const claudeCommand = (): string => expandHome(process.env.PI_BUGHUNT_CLAUDE || "claude");
 const MODEL_MINUTES = Number(process.env.PI_BUGHUNT_MODEL_MINUTES || 10);
@@ -65,12 +65,15 @@ export function misfit(value: unknown, schema: Record<string, unknown>, at = "an
   return null;
 }
 
-function runClaude(model: string, system: string, text: string, schema: Record<string, unknown>): Promise<Record<string, unknown>> {
+function runClaude(model: string, effort: Effort, system: string, text: string, schema: Record<string, unknown>): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const args = [
       "-p",
       "--model",
       model,
+      "--effort",
+      // Claude Code starts at low.
+      effort === "off" || effort === "minimal" ? "low" : effort,
       "--system-prompt",
       system,
       "--output-format",
@@ -137,7 +140,7 @@ function runClaude(model: string, system: string, text: string, schema: Record<s
 }
 
 /** Ask a Pi model; it answers through one tool, so the answer has the right shape. */
-async function runPi(name: string, system: string, text: string, schema: Record<string, unknown>): Promise<{ model: string; answer: Record<string, unknown> }> {
+async function runPi(name: string, effort: Effort, system: string, text: string, schema: Record<string, unknown>): Promise<{ model: string; answer: Record<string, unknown> }> {
   const modelRuntime = await ModelRuntime.create();
   const cwd = os.tmpdir();
   const loader = new DefaultResourceLoader({ cwd, agentDir: getAgentDir(), noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true, systemPrompt: `${system}\n\nGive your answer by calling the tool answer once.` });
@@ -157,7 +160,7 @@ async function runPi(name: string, system: string, text: string, schema: Record<
       return { content: [{ type: "text" as const, text: "Saved." }], details: {}, terminate: true };
     },
   } as unknown as ToolDefinition;
-  const { session } = await createAgentSession({ cwd, ...(name ? { model: findModel(modelRuntime, name) } : {}), modelRuntime, resourceLoader: loader, sessionManager: SessionManager.inMemory(cwd), tools: ["answer"], customTools: [answer], thinkingLevel: "low" });
+  const { session } = await createAgentSession({ cwd, ...(name ? { model: findModel(modelRuntime, name) } : {}), modelRuntime, resourceLoader: loader, sessionManager: SessionManager.inMemory(cwd), tools: ["answer"], customTools: [answer], thinkingLevel: effort });
   const used = session.model ? `${session.model.provider}/${session.model.id}` : name || "Pi default";
   let late = false;
   const timer = setTimeout(() => {
@@ -189,19 +192,20 @@ export interface AskOptions {
 /** First model of the role that returns a valid answer. */
 export async function askModel(opts: AskOptions): Promise<{ model: string; answer: Record<string, unknown> }> {
   const models = modelsFor(opts.role);
+  const effort = effortFor(opts.role);
   let lastWhy = "";
   for (let i = 0; i < models.length; i++) {
     const name = models[i];
     try {
       let out: { model: string; answer: Record<string, unknown> };
       if (name.startsWith("claude:")) {
-        const reply = await runClaude(name.slice(7), opts.system, opts.text, opts.schema);
+        const reply = await runClaude(name.slice(7), effort, opts.system, opts.text, opts.schema);
         const got = reply.structured_output as Record<string, unknown>;
         const bad = misfit(got, opts.schema);
         if (bad) throw new Error(`invalid answer: ${bad}`);
         out = { model: name.slice(7), answer: got };
-      } else out = await runPi(name, opts.system, opts.text, opts.schema);
-      opts.log?.(`${opts.role}: answered by ${out.model}`);
+      } else out = await runPi(name, effort, opts.system, opts.text, opts.schema);
+      opts.log?.(`${opts.role}: answered by ${out.model}, effort ${effort}`);
       return out;
     } catch (e) {
       lastWhy = e instanceof Error ? e.message : String(e);

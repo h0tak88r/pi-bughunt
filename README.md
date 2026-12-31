@@ -40,7 +40,7 @@ This opens the terminal chat.
 | `/hunt-stop` | stops after the checks that run now |
 | `/hunt-run 2` | changes to another run |
 
-You can also ask in your own words. Everything that contacts a target asks you first.
+You can also ask in your own words. Starting a hunt or recon asks you first. When you ask the chat to test something, its own tools send requests without asking again, within the scope, pace and caps below.
 
 The same without the chat:
 
@@ -111,6 +111,7 @@ Two accounts of your own are needed for most access control bugs. Put them in a 
 | `header.name`, `header.value` | header on every request, so the program knows it is you (default `X-Bug-Bounty: pi-bughunt`) |
 | `models.worker` | `provider/model` from Pi; without it Pi's default model |
 | `models.planner`, `models.dreamer` | tried in order; `claude:<model>` uses the Claude Code command |
+| `effort.planner`, `effort.dreamer`, `effort.validator`, `effort.worker`, `effort.script_worker`, `effort.chat` | how hard each agent thinks: `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Defaults: planner and dreamer `high`, validator and workers with scripts `medium`, other workers `low`, the chat as in Pi. Some providers ignore it |
 | `skills_dirs` | folders with your own hunting skills; they replace the built-in playbook of the same name |
 | `autoar.url`, `autoar.token_file` | an [AutoAR](https://github.com/h0tak88r/AutoAR) server for recon data, known bugs and blind XSS |
 | `recon.ssh`, `recon.ssh_key` | run subfinder, httpx, katana and waybackurls on another machine |

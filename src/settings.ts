@@ -2,6 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+export const EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type Effort = (typeof EFFORTS)[number];
+/** script_worker: a worker whose check may run scripts. */
+export type EffortRole = "chat" | "planner" | "dreamer" | "worker" | "script_worker" | "validator";
+const DEFAULT_EFFORT: Record<Exclude<EffortRole, "chat">, Effort> = { planner: "high", dreamer: "high", validator: "medium", script_worker: "medium", worker: "low" };
+
 /** Everything personal lives here, outside the package: ~/.config/pi-bughunt/config.json. */
 export interface Settings {
   /** Header sent with every request, so the program can see who tests. */
@@ -16,6 +22,8 @@ export interface Settings {
     planner?: string[];
     dreamer?: string[];
   };
+  /** How hard each agent thinks. Without it: planner and dreamer high, validator and script checks medium, other workers low, the chat as in Pi. */
+  effort?: Partial<Record<EffortRole, string>>;
   /** Optional: an AutoAR server (known bugs, recon data, blind XSS, sync). */
   autoar?: { url: string; token_file?: string; platform?: string };
   /** Optional: messages about new questions and validated findings. */
@@ -59,11 +67,27 @@ export function settings(): Settings {
   return value;
 }
 
+const isEffort = (v: unknown): v is Effort => EFFORTS.includes(v as Effort);
+
+/** The effort of a role; for the chat undefined means Pi's own setting. */
+export function effortFor(role: Exclude<EffortRole, "chat">): Effort;
+export function effortFor(role: EffortRole): Effort | undefined;
+export function effortFor(role: EffortRole): Effort | undefined {
+  const set = settings().effort?.[role];
+  if (set !== undefined && !isEffort(set)) throw new Error(`effort.${role} is "${set}"; use one of ${EFFORTS.join(", ")}`);
+  return set ?? (role === "chat" ? undefined : DEFAULT_EFFORT[role]);
+}
+
 /** Change one setting by its dotted name, for example models.worker. */
 export function saveSetting(name: string, raw: string): Settings {
   const next = JSON.parse(JSON.stringify(settings())) as Record<string, any>;
   const keys = name.split(".");
   if (keys.some((k) => !/^[a-z_]+$/.test(k))) throw new Error(`"${name}" is not a setting`);
+  if (keys[0] === "effort") {
+    const roles = ["chat", ...Object.keys(DEFAULT_EFFORT)];
+    if (keys.length !== 2 || !roles.includes(keys[1])) throw new Error(`use effort.NAME with one of ${roles.join(", ")}`);
+    if (raw !== "" && !isEffort(raw)) throw new Error(`effort is one of ${EFFORTS.join(", ")}`);
+  }
   let at = next;
   for (const k of keys.slice(0, -1)) at = at[k] = typeof at[k] === "object" && at[k] ? at[k] : {};
   const last = keys[keys.length - 1];

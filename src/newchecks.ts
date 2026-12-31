@@ -11,6 +11,7 @@ import { clampAllowance } from "./planner.ts";
 import { answers } from "./preflight.ts";
 import { featuresFromUrls, inferTech, probeHosts } from "./recon.ts";
 import { featureKind } from "./matrix.ts";
+import { effortFor, saveSetting } from "./settings.ts";
 import { resetSafety } from "./safety.ts";
 import { registerCwdContext, resetCounters, unregisterCwdContext, type ScopeConfig } from "./scope.ts";
 import { runScript, scriptsMissing } from "./script.ts";
@@ -63,6 +64,25 @@ export async function runNewChecks(): Promise<Check[]> {
     finishCell(db, id2, { state: "done", verdict: "blocked" });
     setNeed(db, id2, "allowance: script again");
     add("a check that asked for an allowance can be tried again once", once && listRetryable(db, run.id).length === 0);
+
+    const cfg = process.env.PI_BUGHUNT_CONFIG;
+    process.env.PI_BUGHUNT_CONFIG = path.join(tmp, "effort.json");
+    try {
+      const plainOnes = [effortFor("planner"), effortFor("validator"), effortFor("script_worker"), effortFor("worker"), effortFor("chat")].join();
+      saveSetting("effort.validator", "xhigh");
+      const refusedOnes = [["effort.validator", "huge"], ["effort.boss", "high"]].every(([k, v]) => {
+        try {
+          saveSetting(k, v);
+          return false;
+        } catch {
+          return true;
+        }
+      });
+      add("effort has a default per agent, can be set, and refuses unknown values", plainOnes === "high,medium,medium,low," && effortFor("validator") === "xhigh" && refusedOnes, plainOnes);
+    } finally {
+      if (cfg === undefined) delete process.env.PI_BUGHUNT_CONFIG;
+      else process.env.PI_BUGHUNT_CONFIG = cfg;
+    }
 
     // ---- the script tool
     const tools = new Map<string, any>();

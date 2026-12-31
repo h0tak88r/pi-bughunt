@@ -38,7 +38,7 @@ import { killBrowsers } from "./browser.ts";
 import { blindMissing, pollBlind } from "./blind.ts";
 import { exactHosts, featuresFromUrls, probeHosts, readHostsFile, reconRootsFromScope, toolInventory, toolRecon } from "./recon.ts";
 import { isRunStopped, liveLoop } from "./runs.ts";
-import { researchHeader, saveSetting, settings, settingsFile } from "./settings.ts";
+import { effortFor, researchHeader, saveSetting, settings, settingsFile } from "./settings.ts";
 import { applyAsmPlan, fetchAsmCorpus, parseAsmCorpus, previewAsmApply } from "./asmrecon.ts";
 import { applyMatrix, CLASS_BY_ID } from "./matrix.ts";
 import { clampAllowance, permitted, runPlannerRound } from "./planner.ts";
@@ -535,7 +535,8 @@ function cmdConfig(parsed: Parsed): void {
   } else if (sub) throw new Error(`unknown: config ${sub} (use set or unset)`);
   const shown = { ...settings(), ...(settings().discord_webhook ? { discord_webhook: "(set)" } : {}) };
   console.log(`${settingsFile()}\n${JSON.stringify(shown, null, 2)}`);
-  console.log("Names: header.name, header.value, user_agent, models.worker, models.planner, models.dreamer, autoar.url, autoar.token_file, autoar.platform, discord_webhook, skills_dirs, state_dir, recon.ssh, recon.ssh_key, python");
+  console.log(`Effort in use: ${(["chat", "planner", "dreamer", "worker", "script_worker", "validator"] as const).map((r) => `${r} ${effortFor(r) ?? "(as in Pi)"}`).join(", ")}`);
+  console.log("Names: header.name, header.value, user_agent, models.worker, models.planner, models.dreamer, effort.(chat|planner|dreamer|worker|script_worker|validator), autoar.url, autoar.token_file, autoar.platform, discord_webhook, skills_dirs, state_dir, recon.ssh, recon.ssh_key, python");
 }
 
 async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run" | "hunt"): Promise<void> {

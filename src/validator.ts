@@ -7,6 +7,7 @@ import { maskString } from "./mask.ts";
 import { matchKnown } from "./known.ts";
 import { earlierNotes, endpointsOf } from "./notes.ts";
 import { closeBrowsers } from "./browser.ts";
+import { effortFor } from "./settings.ts";
 import { checkProof, parseProof } from "./proof.ts";
 import { accountLines, cellScope, allowedTools, evidenceRootFor, POWER_TOOLS, requestRules, runDirFor, runPiSession } from "./worker.ts";
 import { skillMain } from "./skills.ts";
@@ -133,7 +134,7 @@ export async function runValidator(
         cwd,
         prompt,
         timeoutMs: Number(process.env.PI_BUGHUNT_VALIDATOR_TIMEOUT_MS || 10 * 60_000),
-        thinkingLevel: "low",
+        thinkingLevel: effortFor("validator"),
         tools: ["read", "http", "scope_check", "save_evidence", "check_proof", ...POWER_TOOLS, ...allowedTools(cell, { blind: false })],
         onSession: (sid) => {
           sessionId = sid;

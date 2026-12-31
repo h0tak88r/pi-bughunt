@@ -29,7 +29,7 @@ import { browserMissing, closeBrowsers } from "./browser.ts";
 import { maskString } from "./mask.ts";
 import { skillForClass } from "./matrix.ts";
 import { findModel, workerModel } from "./models.ts";
-import { researchHeader } from "./settings.ts";
+import { effortFor, researchHeader, type Effort } from "./settings.ts";
 import { skillFiles, skillMain } from "./skills.ts";
 import { earlierNotes, endpointsIn } from "./notes.ts";
 import { checkHost, registerCwdContext, runWithCellContext, stateDir, unregisterCwdContext, type ScopeConfig } from "./scope.ts";
@@ -88,7 +88,7 @@ export interface PiRunOptions {
   cwd: string;
   prompt: string;
   timeoutMs?: number;
-  thinkingLevel?: "off" | "low" | "medium" | "high";
+  thinkingLevel?: Effort;
   tools?: string[];
   onEvent?: (e: AgentSessionEvent) => void;
   onSession?: (sessionId: string, model: string) => void;
@@ -373,7 +373,7 @@ export async function runCellWorker(ctx: RunCellContext, cell: CellRow): Promise
           cwd,
           prompt,
           timeoutMs: ctx.timeoutMs ?? Number(process.env.PI_BUGHUNT_CELL_TIMEOUT_MS || 10 * 60_000),
-          thinkingLevel: ctx.promptOverride ? "off" : "low",
+          thinkingLevel: ctx.promptOverride ? "off" : effortFor(allowanceOf(cell).script ? "script_worker" : "worker"),
           tools: ctx.promptOverride ? undefined : ["read", "http", "scope_check", "save_evidence", "record_cell", "check_proof", ...POWER_TOOLS, ...allowedTools(cell)],
           onEvent: (e) => {
             if (e.type !== "tool_execution_start") return;

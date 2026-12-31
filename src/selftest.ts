@@ -228,7 +228,7 @@ export async function runSelftest(opts: { offline?: boolean; verbose?: boolean; 
   const config = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "pi-bughunt-config-")), "config.json");
   const prevConfig = process.env.PI_BUGHUNT_CONFIG;
   // The header is checked in every request below; models stay the operator's own.
-  fs.writeFileSync(config, JSON.stringify({ header: { name: "X-Bug-Bounty", value: "selftest" }, models: settings().models, skills_dirs: settings().skills_dirs, python: settings().python }));
+  fs.writeFileSync(config, JSON.stringify({ header: { name: "X-Bug-Bounty", value: "selftest" }, models: settings().models, effort: settings().effort, skills_dirs: settings().skills_dirs, python: settings().python }));
   process.env.PI_BUGHUNT_CONFIG = config;
   const scope: ScopeConfig = { in_scope: ["*.example.com", "*.shop.example.net", "app.example.org"], out_of_scope: ["legacy.example.com"], third_party: ["*.vendor.example.com"], max_requests: 10, min_interval_ms: 2000 };
   const checks: Array<{ name: string; ok: boolean; detail: string }> = [];

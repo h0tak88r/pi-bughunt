@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { piDir } from "./node-hooks.mjs";
 import { stateDir } from "./scope.ts";
-import { settings } from "./settings.ts";
+import { effortFor, settings } from "./settings.ts";
 import { EXTENSION_PATHS } from "./worker.ts";
 
 const PROMPT = `You are the operator's partner in pi-bughunt, a terminal for authorized bug bounty hunting.
@@ -26,6 +26,8 @@ export async function startChat(args: string[]): Promise<number> {
   const ext = [...EXTENSION_PATHS, path.join(path.dirname(EXTENSION_PATHS[0]), "bughunt.ts")];
   const model = process.env.PI_BUGHUNT_MODEL || settings().models?.worker;
   if (model && !args.includes("--model")) args = ["--model", model, ...args];
+  const effort = effortFor("chat");
+  if (effort && !args.includes("--thinking")) args = ["--thinking", effort, ...args];
   const child = spawn(
     process.execPath,
     [path.join(dir, typeof bin === "string" ? bin : bin.pi), "--no-extensions", ...ext.flatMap((e) => ["-e", e]), "--no-skills", "--no-prompt-templates", "--no-context-files", "--tools", TOOLS.join(","), "--append-system-prompt", PROMPT, ...args],
