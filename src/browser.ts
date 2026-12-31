@@ -190,6 +190,8 @@ export class Browser {
   private waiting = new Map<number, { ok: (v: any) => void; no: (e: Error) => void }>();
   private buffer = "";
   private pages: PageTarget[] = [];
+  /** Service workers of extensions in this Chrome; only Interceptor is loaded. */
+  private workers = new Set<string>();
   private pending = new Map<string, Pending>();
   private busy = 0;
   private lastActivity = Date.now();
@@ -282,6 +284,7 @@ export class Browser {
 
   private async onTarget(p: any): Promise<void> {
     const { targetInfo: t, sessionId: s } = p;
+    if (t.type === "service_worker" && /^chrome-extension:/.test(t.url)) this.workers.add(s);
     if (t.type === "page") this.pages.push({ id: t.targetId, session: s, url: t.url, opener: Boolean(t.openerId) });
     if (!/^chrome-extension:/.test(t.url)) {
       await Promise.all([
@@ -501,6 +504,15 @@ export class Browser {
     fs.writeFileSync(file, Buffer.from(r.data, "base64"), { mode: 0o600 });
   }
 
+  /** Interceptor's id, asked from this very Chrome. Guessing it from the list could name someone else's browser. */
+  async ownContext(): Promise<string> {
+    for (const s of this.workers) {
+      const r = await this.send("Runtime.evaluate", { expression: 'chrome.storage.local.get("contextId").then((x) => String(x.contextId ?? ""))', awaitPromise: true, returnByValue: true }, s).catch(() => undefined);
+      if (r?.result?.value) return String(r.result.value);
+    }
+    return "";
+  }
+
   async start(): Promise<void> {
     await this.send("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }, { urlPattern: "*", requestStage: "Response" }] });
     await this.send("Browser.setDownloadBehavior", { behavior: "deny" }).catch(() => {});
@@ -522,9 +534,6 @@ async function launch(owner: Owner): Promise<Browser> {
   const missing = browserMissing();
   if (missing) throw new Error(missing);
   const slot = takeSlot();
-  const idFile = path.join(slot.dir, "interceptor-context");
-  const known = fs.existsSync(idFile) ? fs.readFileSync(idFile, "utf8").trim() : "";
-  const before = new Set(known ? [] : await contexts());
   const names = owner.scope.in_scope.map((r) => r.replace(/^[a-z]+:\/\//i, "").split("/")[0].split(":")[0]).filter((r) => /^[\w.*-]+$/.test(r));
   const proc = spawn(
     chromePath()!,
@@ -562,12 +571,10 @@ async function launch(owner: Owner): Promise<Browser> {
     void version;
     for (let i = 0; i < 80 && !b.context && !b.dead; i++) {
       await sleep(250);
-      const now = await contexts();
-      const id = known ? now.find((x) => x === known) : now.find((x) => !before.has(x));
-      if (id) b.context = id;
+      const id = await b.ownContext();
+      if (id && (await contexts()).includes(id)) b.context = id;
     }
     if (!b.context) throw new Error("Interceptor did not connect to the hidden browser within 20 s");
-    fs.writeFileSync(idFile, b.context);
     return b;
   } catch (e) {
     await b.close().catch(() => {});
@@ -583,7 +590,7 @@ export async function browserFor(owner: Owner): Promise<Browser> {
   if (have && !have.dead) return have;
   // Another call may have started one while we waited; two would leave a browser that nobody closes.
   if (open.get(key) !== current) return browserFor(owner);
-  // One start at a time: a new profile is recognised by the id that appears.
+  // One start at a time: they share the slots and the machine.
   const start = (g.__PI_BUGHUNT_LAUNCH__ ?? Promise.resolve()).catch(() => {}).then(() => launch(owner));
   g.__PI_BUGHUNT_LAUNCH__ = start.catch(() => {});
   open.set(key, start);
