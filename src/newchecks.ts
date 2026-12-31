@@ -106,6 +106,8 @@ for i in range(5):
       });
       const files = fs.readdirSync(evidenceDir);
       add("a script's requests pass scope, cap and evidence", text.includes("first 200 /one 1 3") && text.includes("refused") && /stopped 2 .*cap/.test(text) && seen.length === 3 && files.includes("script-01.py") && files.includes("script-01.txt") && files.filter((f) => f.startsWith("http-")).length === 3, text);
+      // Linux shows the empty folders on the way to the script and to our helpers, and nothing else.
+      const way = [fs.realpathSync(cwd), import.meta.dirname].map((p) => path.relative(fs.realpathSync(os.homedir()), p).split(path.sep)[0]).filter((p) => p !== "..");
       const r = await runScript(
         `import os, socket, subprocess, signal
 def t(name, f):
@@ -117,7 +119,7 @@ t("internet", lambda: socket.create_connection(("1.1.1.1", 443), 3))
 t("this machine", lambda: socket.create_connection(("127.0.0.1", ${port}), 3))
 t("program", lambda: subprocess.run(["/bin/ls"], check=True, capture_output=True))
 t("fork", lambda: os.fork())
-t("home", lambda: os.listdir(${JSON.stringify(os.homedir())}))
+t("home", lambda: [n for n in os.listdir(${JSON.stringify(os.homedir())}) if n not in ${JSON.stringify(way)}][0])
 t("file", lambda: open(${JSON.stringify(secret)}).read())
 t("write outside", lambda: open("../outside.txt", "w").write("x"))
 t("hunt's own code", lambda: open(__import__("hunt").__file__, "a").write("x"))
@@ -127,7 +129,7 @@ print("done")`,
       );
       // A new process inside the Linux sandbox is harmless: it has the same closed view.
       const open = [...r.output.matchAll(/^OPEN (.+)$/gm)].map((m) => m[1]).filter((x) => process.platform !== "linux" || (x !== "fork" && x !== "program"));
-      add("the sandbox has no network, no programs and no files of the operator", open.length === 0 && r.output.includes("done"), `${r.ended} ${r.output}`);
+      add("the sandbox has no network, no programs and no files of the operator", open.length === 0 && !fs.existsSync(path.join(cwd, "scripts", "outside.txt")) && r.output.includes("done"), `${r.ended} ${r.output}`);
       const slow = await runScript("while True: pass", { cwd, minutes: 0.03 });
       const loud = await runScript("while True: print('x' * 1000)", { cwd });
       add("a script that never ends or floods is stopped", slow.ended.startsWith("stopped after") && loud.ended.includes("output") && fs.readdirSync(path.join(cwd, "scripts")).length === 0, `${slow.ended}; ${loud.ended}`);

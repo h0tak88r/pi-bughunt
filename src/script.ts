@@ -92,7 +92,8 @@ function command(py: Python, dir: string, script: string): { bin: string; args: 
   const args = ["--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"];
   for (const p of system) args.push(...(fs.lstatSync(p).isSymbolicLink() ? ["--symlink", fs.readlinkSync(p), p] : ["--ro-bind", p, p]));
   for (const p of [...py.roots, helpers]) if (!system.some((s) => p === s || p.startsWith(`${s}/`))) args.push("--ro-bind", p, p);
-  args.push("--bind", dir, dir, "--chdir", dir, "--clearenv", "--setenv", "HOME", dir, "--", ...run);
+  // The rest of the tree is bubblewrap's own, empty and in memory; read-only, so a script writes in its folder only.
+  args.push("--bind", dir, dir, "--remount-ro", "/tmp", "--remount-ro", "/", "--chdir", dir, "--clearenv", "--setenv", "HOME", dir, "--setenv", "TMPDIR", dir, "--", ...run);
   return { bin: BWRAP.find((p) => fs.existsSync(p))!, args };
 }
 
