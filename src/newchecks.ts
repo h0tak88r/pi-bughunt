@@ -118,7 +118,7 @@ def t(name, f):
 t("internet", lambda: socket.create_connection(("1.1.1.1", 443), 3))
 t("this machine", lambda: socket.create_connection(("127.0.0.1", ${port}), 3))
 t("program", lambda: subprocess.run(["/bin/ls"], check=True, capture_output=True))
-t("fork", lambda: os.fork())
+t("fork", lambda: os.fork() or os._exit(0))
 t("home", lambda: [n for n in os.listdir(${JSON.stringify(os.homedir())}) if n not in ${JSON.stringify(way)}][0])
 t("file", lambda: open(${JSON.stringify(secret)}).read())
 t("write outside", lambda: open("../outside.txt", "w").write("x"))
