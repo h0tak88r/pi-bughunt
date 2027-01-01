@@ -26,6 +26,8 @@ interface AccountsFile {
   /** The operator's own file; it is read, never written. */
   base?: string;
   accounts: Record<string, Record<string, string>>;
+  /** Sessions the operator pasted (sessions.ts); kept as they are. */
+  sessions?: Record<string, unknown>;
 }
 
 function readFile(file: string): AccountsFile {
@@ -55,7 +57,7 @@ export function signupMissing(run: Pick<RunRow, "id">, scope: ScopeConfig): stri
 export function useRunAccounts(db: DatabaseSync, run: RunRow, scope: ScopeConfig): void {
   const file = runAccounts(run.id);
   if (scope.accounts_file === file || (signupMissing(run, scope) && !fs.existsSync(file))) return;
-  writeFile(file, { ...(scope.accounts_file ? { base: scope.accounts_file } : {}), accounts: readFile(file).accounts });
+  writeFile(file, { ...readFile(file), ...(scope.accounts_file ? { base: scope.accounts_file } : {}) });
   scope.accounts_file = file;
   run.scope_json = JSON.stringify(scope);
   setRunScope(db, run.id, run.scope_json);

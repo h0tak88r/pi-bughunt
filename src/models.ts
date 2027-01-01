@@ -1,7 +1,9 @@
 import { spawn } from "node:child_process";
 import os from "node:os";
 import { createAgentSession, DefaultResourceLoader, getAgentDir, ModelRuntime, SessionManager, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { Usage } from "./ledger.ts";
 import { effortFor, expandHome, settings, type Effort } from "./settings.ts";
+import { usageOfMessages } from "./worker.ts";
 
 const claudeCommand = (): string => expandHome(process.env.PI_BUGHUNT_CLAUDE || "claude");
 const MODEL_MINUTES = Number(process.env.PI_BUGHUNT_MODEL_MINUTES || 10);
@@ -140,7 +142,7 @@ function runClaude(model: string, effort: Effort, system: string, text: string, 
 }
 
 /** Ask a Pi model; it answers through one tool, so the answer has the right shape. */
-async function runPi(name: string, effort: Effort, system: string, text: string, schema: Record<string, unknown>): Promise<{ model: string; answer: Record<string, unknown> }> {
+async function runPi(name: string, effort: Effort, system: string, text: string, schema: Record<string, unknown>): Promise<{ model: string; answer: Record<string, unknown>; usage: Usage }> {
   const modelRuntime = await ModelRuntime.create();
   const cwd = os.tmpdir();
   const loader = new DefaultResourceLoader({ cwd, agentDir: getAgentDir(), noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true, systemPrompt: `${system}\n\nGive your answer by calling the tool answer once.` });
@@ -174,7 +176,7 @@ async function runPi(name: string, effort: Effort, system: string, text: string,
       const last = [...session.messages].reverse().find((m) => m.role === "assistant") as { errorMessage?: string } | undefined;
       throw new Error(late ? `timed out after ${MODEL_MINUTES} min` : last?.errorMessage || bad || "it gave no answer");
     }
-    return { model: used, answer: got };
+    return { model: used, answer: got, usage: usageOfMessages(session.messages) };
   } finally {
     clearTimeout(timer);
     session.dispose();
@@ -183,6 +185,8 @@ async function runPi(name: string, effort: Effort, system: string, text: string,
 
 export interface AskOptions {
   role: "planner" | "dreamer";
+  /** What the call used, for the run's account. */
+  used?: (u: Usage & { model: string }) => void;
   system: string;
   text: string;
   schema: Record<string, unknown>;
@@ -197,14 +201,17 @@ export async function askModel(opts: AskOptions): Promise<{ model: string; answe
   for (let i = 0; i < models.length; i++) {
     const name = models[i];
     try {
-      let out: { model: string; answer: Record<string, unknown> };
+      let out: { model: string; answer: Record<string, unknown>; usage: Usage };
       if (name.startsWith("claude:")) {
         const reply = await runClaude(name.slice(7), effort, opts.system, opts.text, opts.schema);
         const got = reply.structured_output as Record<string, unknown>;
+        const u = (reply.usage ?? {}) as Record<string, number>;
+        const usage: Usage = { tokens_in: (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0), tokens_cached: u.cache_read_input_tokens ?? 0, tokens_out: u.output_tokens ?? 0, cost: Number(reply.total_cost_usd ?? 0) };
         const bad = misfit(got, opts.schema);
         if (bad) throw new Error(`invalid answer: ${bad}`);
-        out = { model: name.slice(7), answer: got };
+        out = { model: name.slice(7), answer: got, usage };
       } else out = await runPi(name, effort, opts.system, opts.text, opts.schema);
+      opts.used?.({ model: out.model, ...out.usage });
       opts.log?.(`${opts.role}: answered by ${out.model}, effort ${effort}`);
       return out;
     } catch (e) {

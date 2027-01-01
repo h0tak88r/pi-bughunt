@@ -1,10 +1,10 @@
 import net from "node:net";
 import tls from "node:tls";
 import type { DatabaseSync } from "node:sqlite";
-import { accountsForHost, loadAccounts } from "./accounts.ts";
+import { accountsForHost, loadAccounts, sessionFor } from "./accounts.ts";
 import { listCells, listHosts, parkCell, unparkCell, upsertFeature, upsertHost, type RunRow } from "./ledger.ts";
 import { SIGNUP, signupMissing, signupsLeft } from "./signup.ts";
-import { checkHost, type ScopeConfig } from "./scope.ts";
+import { checkHost, pausedUntil, type ScopeConfig } from "./scope.ts";
 
 /** Classes that need a session of ours to prove anything. */
 export const NEEDS_ACCOUNT = new Set(["idor", "bfla", "ato", "business-logic", "race-condition"]);
@@ -12,6 +12,7 @@ const DEAD = /^(?:HTTP\.sys 404|Load balancer without a backend) on /;
 const NO_ACCOUNT = "needs an account of ours on this host";
 const NO_BACKEND = "nothing behind this host (404 page)";
 const SILENT = "host does not answer; last tried ";
+const PAUSED = "host is left alone until ";
 const RETRY_MS = 60 * 60_000;
 
 /** A TLS handshake or a plain connection; no HTTP request. `ports`: the ones recon saw, besides 443 and 80. */
@@ -45,6 +46,7 @@ export function parkHopeless(db: DatabaseSync, run: RunRow, scope: ScopeConfig):
     else if (NEEDS_ACCOUNT.has(c.cls) && !accountsForHost(scope.accounts_file, c.host).length) why = NO_ACCOUNT;
     else if (DEAD.test(c.hint ?? "")) why = NO_BACKEND;
     else if (c.note?.startsWith(SILENT) && Date.now() - Date.parse(c.note.slice(SILENT.length)) < RETRY_MS) why = c.note;
+    else if (c.note?.startsWith(PAUSED) && Date.parse(c.note.slice(PAUSED.length)) > Date.now()) why = c.note;
     if (why && c.state === "queued") {
       parkCell(db, c.id, why);
       parked++;
@@ -60,11 +62,12 @@ export function parkHopeless(db: DatabaseSync, run: RunRow, scope: ScopeConfig):
 export async function addAccountHosts(db: DatabaseSync, run: RunRow, scope: ScopeConfig, test = answers): Promise<string[]> {
   const up: string[] = [];
   const all = loadAccounts(scope.accounts_file);
-  for (const host of [...new Set(all.map((a) => a.host))]) {
+  for (const host of [...new Set(all.flatMap((a) => a.hosts))]) {
     if (!checkHost(host, scope).allowed || !(await test(host))) continue;
+    if (!accountsForHost(scope.accounts_file, host).length) continue;
     const row = listHosts(db, run.id).find((h) => h.host === host);
     if (row?.status !== "live") upsertHost(db, run.id, { host, ip: row?.ip, tech: row?.tech, notes: `answers now | ${row?.notes ?? ""}`.slice(0, 400), status: "live" });
-    const names = all.filter((a) => a.host === host).map((a) => a.name);
+    const names = accountsForHost(scope.accounts_file, host).map((a) => a.name);
     upsertFeature(db, run.id, { host, name: "signed-in-app", endpoint: "/", method: "GET", auth: `our accounts: ${names.join(", ")}`, about: `Signed-in part of the application; ${names.length} account(s) of ours` });
     up.push(host);
   }
@@ -77,8 +80,20 @@ export async function dropSilentHosts<T extends { id: number; run_id: number; ho
   const seen = new Map(cells.length ? listHosts(db, cells[0].run_id).map((h) => [h.host, [...String(h.notes ?? "").matchAll(/https?:\/\/[^\s/:]+:(\d+)/g)].map((m) => Number(m[1]))]) : []);
   await Promise.all([...new Set(cells.map((c) => c.host))].map(async (h) => up.set(h, await test(h, seen.get(h)))));
   return cells.filter((c) => {
+    const until = pausedUntil(c.host);
+    if (until) {
+      parkCell(db, c.id, PAUSED + new Date(until).toISOString());
+      return false;
+    }
     if (up.get(c.host)) return true;
     parkCell(db, c.id, SILENT + new Date().toISOString());
     return false;
   });
+}
+
+/** Do we have an account for a host that a check finished at `since` could not use yet? */
+export function newAccountSince(scope: ScopeConfig, host: string, since: string | null, wasSignedIn: boolean): boolean {
+  const list = accountsForHost(scope.accounts_file, host);
+  if (!wasSignedIn) return list.length > 0;
+  return list.some((a) => String(sessionFor(a, host)?.saved_at ?? "") > String(since ?? ""));
 }

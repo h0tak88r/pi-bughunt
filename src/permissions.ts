@@ -3,7 +3,7 @@ import { skipPermissions } from "./settings.ts";
 /**
  * Permission questions: the planner asks the operator "may workers do X on our own accounts?".
  *
- * With permissions.skip on (the default; the operator turned it on so that a hunt runs on its own)
+ * With permissions.skip on (off by default; an operator turns it on so that a hunt runs on its own)
  * a permission question is answered yes at once and the operator sees no question. Every other
  * question still goes to the operator: a missing credential, an account that must be made by hand,
  * a fact only the operator knows. Those are never guessed.

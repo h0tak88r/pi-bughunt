@@ -6,6 +6,7 @@ import path from "node:path";
 import { parseAsmCorpus, applyAsmPlan, previewAsmApply } from "./asmrecon.ts";
 import { syncRun } from "./autoar.ts";
 import { runBrowserChecks, runSafetyChecks } from "./checks.ts";
+import { runMustChecks } from "./mustchecks.ts";
 import { runNewChecks } from "./newchecks.ts";
 import { runSignupChecks } from "./signupchecks.ts";
 import { dreamDue } from "./cli.ts";
@@ -16,7 +17,7 @@ import { addBlocker, addFinding, createRun, finishCell, getBlocker, getCell, get
 import { buildMatrix } from "./matrix.ts";
 import { applyRecon, Shown } from "./smartrecon.ts";
 import { notify } from "./notify.ts";
-import { boardText } from "./planner.ts";
+import { boardText, reconLeads } from "./planner.ts";
 import { runPool } from "./pool.ts";
 import { runDir, runState } from "./runs.ts";
 import { reconRootsFromScope } from "./recon.ts";
@@ -292,6 +293,7 @@ export async function runSelftest(opts: { offline?: boolean; verbose?: boolean; 
   if (part("safety")) for (const c of await runSafetyChecks()) add(c.name, c.ok, c.detail);
   if (part("scripts")) for (const c of await runNewChecks()) add(c.name, c.ok, c.detail);
   if (part("signup")) for (const c of await runSignupChecks()) add(c.name, c.ok, c.detail);
+  if (part("more")) for (const c of await runMustChecks()) add(c.name, c.ok, c.detail);
   if (part("browser")) for (const c of await runBrowserChecks()) add(c.name, c.ok, c.detail);
   if (part("run")) {
 
@@ -355,9 +357,13 @@ export async function runSelftest(opts: { offline?: boolean; verbose?: boolean; 
       const page = (host: string, endpoint: string) => ({ host, name: "orders API", endpoint, method: "GET", kind: "json-api", classes: ["idor"], why: "takes an id" });
       const r = applyRecon(tdb, id, sc, { pages: [page("api.example.test", "/v1/orders/{id}"), page("api.example.test", "/made/up"), page("evil.test", "/v1/orders/{id}"), page("dead.example.test", "/v1/orders/{id}")], junk: [junk] }, shown);
       const cells = buildMatrix(listHosts(tdb, id), listFeatures(tdb, id));
+      const lead = (host: string) => ({ host, title: `v0 orders on ${host}`, class: "auth-bypass", facts: "400 without login", steps: "GET /v0/orders/0", proof: "an order" });
+      const more = applyRecon(tdb, id, sc, { pages: [], leads: [lead("https://api.example.test:443/"), lead("evil.test")], junk: [] }, shown);
+      const ready = reconLeads(tdb, getRun(tdb, id)!, sc, 12);
+      const leadsOk = more.leads === 1 && ready.length === 1 && ready[0].host === "api.example.test";
       tdb.prepare("DELETE FROM runs WHERE id = ?").run(id);
       const got = cells.map((c) => `${c.host} ${c.cls}`).join();
-      return { ok: ids && r.kept === 1 && r.junk === 1 && r.dropped.length === 3 && got === "api.example.test idor", detail: `${JSON.stringify(r)} ${got}` };
+      return { ok: ids && leadsOk && r.kept === 1 && r.junk === 1 && r.dropped.length === 3 && got === "api.example.test idor", detail: `${JSON.stringify(r)} ${got}` };
     });
 
     await attempt("a stopped run whose process still works is stopping, not hunting", () => {

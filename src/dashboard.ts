@@ -246,15 +246,36 @@ function evidencePage(db: DatabaseSync, run: RunRow, cellId: number): { status: 
   return { status: 200, html };
 }
 
+/**
+ * The dashboard has no password, so it must know who asks. Any page the operator opens can send
+ * requests to 127.0.0.1, and a name that an attacker points at 127.0.0.1 makes its page the same origin.
+ */
+export function refuseForeign(req: Pick<http.IncomingMessage, "method" | "headers">): string | undefined {
+  const own = (h: string): boolean => /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(h);
+  const host = String(req.headers.host ?? "");
+  if (!own(host)) return "this dashboard answers only on 127.0.0.1 and localhost";
+  const site = String(req.headers["sec-fetch-site"] ?? "");
+  const origin = req.headers.origin;
+  if (origin !== undefined && String(origin).replace(/^https?:\/\//i, "") !== host) return "another page may not use this dashboard";
+  // A link from elsewhere may open a page to look at, but never reach the api.
+  if (site && site !== "same-origin" && site !== "none" && !(req.method === "GET" && req.headers["sec-fetch-mode"] === "navigate" && req.headers["sec-fetch-dest"] === "document")) return "another page may not use this dashboard";
+  return undefined;
+}
+
 export function createDashboardServer(db: DatabaseSync, run: RunRow): http.Server {
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url || "/", "http://127.0.0.1");
       const method = req.method || "GET";
       const send = (status: number, type: string, body: string) => {
-        res.writeHead(status, { "content-type": type, "cache-control": "no-store", "x-content-type-options": "nosniff" });
+        res.writeHead(status, { "content-type": type, "cache-control": "no-store", "x-content-type-options": "nosniff", "x-frame-options": "DENY", "content-security-policy": "frame-ancestors 'none'; form-action 'self'", "referrer-policy": "no-referrer" });
         res.end(body);
       };
+      const foreign = refuseForeign(req);
+      if (foreign) {
+        send(403, "text/plain; charset=utf-8", foreign);
+        return;
+      }
       if (method === "GET" && url.pathname === "/api/status") {
         const data = dashboardData(db, run, { state: url.searchParams.get("state") ?? "", host: url.searchParams.get("host") ?? "" });
         send(200, "application/json; charset=utf-8", JSON.stringify(data, null, 2));
@@ -265,7 +286,7 @@ export function createDashboardServer(db: DatabaseSync, run: RunRow): http.Serve
         send(200, "text/html; charset=utf-8", renderHtml(db, run, filters));
         return;
       }
-      if ((method === "POST" || method === "GET") && url.pathname === "/api/answer-auto") {
+      if (method === "POST" && url.pathname === "/api/answer-auto") {
         // Permissions skip: every open question that only asks permission is answered yes at once.
         const answered: number[] = [];
         for (const b of listBlockers(db, run.id)) {
@@ -294,7 +315,7 @@ export function createDashboardServer(db: DatabaseSync, run: RunRow): http.Serve
         send(200, "application/json; charset=utf-8", JSON.stringify(out, null, 2));
         return;
       }
-      if ((method === "POST" || method === "GET") && url.pathname === "/api/hunt/start") {
+      if (method === "POST" && url.pathname === "/api/hunt/start") {
         // Start the hunt loop again when nothing works on the run any more (the watch asks for this).
         const pid = liveLoop(run.id);
         if (pid) {

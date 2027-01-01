@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { insertCells, listFeatures, listHosts, type FeatureRow, type HostRow } from "./ledger.ts";
+import { insertCells, listCells, listFeatures, listHosts, type FeatureRow, type HostRow } from "./ledger.ts";
 
 export interface BugClass {
   id: string;
@@ -218,7 +218,7 @@ function hostPriority(h: HostRow): number {
 }
 
 /** Build ranked cells from live hosts and features; never dispatches excluded classes; caps at maxCells (default 40). */
-export function buildMatrix(hosts: HostRow[], features: FeatureRow[], opts: { maxCells?: number; maxPerHost?: number; allowedHost?: (h: string) => boolean } = {}): CellCandidate[] {
+export function buildMatrix(hosts: HostRow[], features: FeatureRow[], opts: { maxCells?: number; maxPerHost?: number; allowedHost?: (h: string) => boolean; have?: Set<string> } = {}): CellCandidate[] {
   const maxCells = Math.max(1, Math.min(40, opts.maxCells ?? 40));
   const maxPerHost = opts.maxPerHost ?? 8;
   const live = new Map(hosts.filter((h) => h.status === "live").map((h) => [h.host, h]));
@@ -245,6 +245,7 @@ export function buildMatrix(hosts: HostRow[], features: FeatureRow[], opts: { ma
         const key = `${host}|${f.name}|${plan.cls}`;
         if (seen.has(key)) continue;
         seen.add(key);
+        if (opts.have?.has(key)) continue;
         const score = chosen.length ? Math.round(108 - Math.min(40, f.rank ?? 40) / 2 - (100 - plan.weight)) : Math.round(((kind === "signed-in" ? 110 : hp) * plan.weight) / 100);
         candidates.push({ host, feature: f.name, cls: plan.cls, hint: plan.hint(host, f), score, kind, chosen: chosen.length > 0 });
       }
@@ -290,7 +291,8 @@ export function applyMatrix(
 ): { inserted: number[]; candidates: CellCandidate[] } {
   const hosts = listHosts(db, runId);
   const features = listFeatures(db, runId);
-  const candidates = buildMatrix(hosts, features, opts);
+  const have = new Set(listCells(db, runId).map((c) => `${c.host}|${c.feature}|${c.cls}`));
+  const candidates = buildMatrix(hosts, features, { ...opts, have });
   if (opts.dryRun) return { inserted: [], candidates };
   const ids = insertCells(
     db,

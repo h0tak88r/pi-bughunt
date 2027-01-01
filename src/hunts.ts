@@ -18,6 +18,8 @@ export interface Hunt {
   waiting: number;
   findings: number;
   questions: number;
+  /** Number of the newest open question, 0 without one. */
+  newest_question: number;
 }
 
 /** Run `fn` as if `config` were the config in use. Only for code that does not wait: others read the same variable. */
@@ -83,6 +85,7 @@ export function allHunts(configs = configFiles()): Hunt[] {
               waiting: n("cells WHERE run_id = ? AND state = 'queued'"),
               findings: n("findings WHERE run_id = ? AND COALESCE(report_state,'') <> 'duplicate' AND validator_state IN ('passed','downgraded','look')"),
               questions: n("blockers WHERE run_id = ? AND status = 'open'"),
+              newest_question: Number((db.prepare("SELECT COALESCE(MAX(id), 0) AS m FROM blockers WHERE run_id = ? AND status = 'open'").get(run.id) as { m: number }).m),
             });
           }
         } finally {
