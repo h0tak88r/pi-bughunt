@@ -4,9 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { accountsForHost, loadAccounts } from "./accounts.ts";
-import { listCells, listFeatures, rankFeature, upsertFeature, type CellRow, type FeatureRow, type RunRow } from "./ledger.ts";
+import { listCells, listFeatures, rankFeature, upsertFeature, upsertHost, type CellRow, type FeatureRow, type RunRow } from "./ledger.ts";
 import { runDir } from "./runs.ts";
 import { checkHost, reserveRequest, type ScopeConfig } from "./scope.ts";
+import { saveSession } from "./sessions.ts";
 import { researchHeader, userAgent } from "./settings.ts";
 
 /**
@@ -154,9 +155,29 @@ export function findAppFiles(run: Pick<RunRow, "brief_path">, scope: ScopeConfig
   return [...apps, ...out.filter((f) => !APP_FILE.test(f)).slice(0, 5)];
 }
 
+/**
+ * An app talks to several API servers of its own with one token. Where the scope has them too, our
+ * accounts get them as well: only servers the app names, under the same domain, with "api" in the name.
+ */
+export function linkApiHosts(db: DatabaseSync, run: RunRow, scope: ScopeConfig, named: string[]): string[] {
+  const site = (h: string): string => h.split(".").slice(-2).join(".");
+  const linked: string[] = [];
+  for (const a of loadAccounts(scope.accounts_file)) {
+    if (!a.session || !Object.keys(a.session.headers).some((k) => /^authorization$/i.test(k))) continue;
+    const more = named.filter((h) => !a.hosts.includes(h) && /(?:^|-)api(?:-|$)/.test(h.split(".")[0]) && a.hosts.some((x) => site(x) === site(h)) && checkHost(h, scope).allowed);
+    if (!more.length) continue;
+    saveSession(db, run, a.name, undefined, [...a.hosts, ...more]);
+    scope.accounts_file = (JSON.parse(run.scope_json || "{}") as ScopeConfig).accounts_file ?? scope.accounts_file;
+    for (const h of more) upsertHost(db, run.id, { host: h, status: "live", notes: "API server of the app" });
+    linked.push(...more);
+  }
+  return [...new Set(linked)];
+}
+
 /** Add what the app can do and the scripts did not show. Returns the new spots. */
 export function addAppRoutes(db: DatabaseSync, run: RunRow, scope: ScopeConfig, file: string, only: string[] = []): string[] {
   const r = routesInApp(file);
+  const linked = linkApiHosts(db, run, scope, r.hosts);
   const mine = [...new Set(loadAccounts(scope.accounts_file).flatMap((a) => a.hosts))].filter((h) => checkHost(h, scope).allowed);
   const named = mine.filter((h) => r.hosts.includes(h));
   const targets = only.length ? mine.filter((h) => only.includes(h)) : named.length ? named : mine.length === 1 ? mine : [];
@@ -164,13 +185,16 @@ export function addAppRoutes(db: DatabaseSync, run: RunRow, scope: ScopeConfig, 
   for (const host of targets) {
     const names = accountsForHost(scope.accounts_file, host).map((a) => a.name);
     const known = new Set(listFeatures(db, run.id).filter((f) => f.host === host).flatMap((f) => `${f.endpoint ?? ""} ${f.about ?? ""}`.match(/\/[\w\-./{}]+/g) ?? []).map((x) => x.replace(/[.,]+$/, "")));
+    // The other servers of the app answer for some of its services only; the common routes belong to the main one.
+    const second = linked.includes(host);
     const spots = r.groups
+      .map((g) => ({ ...g, routes: second ? g.routes.filter((x) => /^\/[a-z0-9-]+\/api\//i.test(x)) : g.routes }))
       .map((g) => ({ name: g.name, routes: g.routes.filter((x) => !known.has(x) && !known.has(x.replace(/\/\{id\}$/, ""))) }))
       .filter((g) => g.routes.length)
       .map((g) => ({ ...g, ...classesFor(g) }))
       .filter((g) => g.classes.length)
       .sort((a, b) => a.rank - b.rank)
-      .slice(0, 30);
+      .slice(0, second ? 10 : 30);
     for (const g of spots) {
       const id = upsertFeature(db, run.id, { host, name: `${SIGNED_PREFIX}app ${g.name}`, endpoint: g.routes[0], method: "GET", auth: `our accounts: ${names.join(", ")}`, about: `Routes of the mobile app: ${g.routes.slice(0, 16).join(", ")}. Signed in as ${names.slice(0, 2).join(" and ")}. Methods and fields are not known: read first (GET, OPTIONS); an error names the missing field. Then make or find an object of one account and ask for it as the other.` });
       rankFeature(db, id, { kind: "signed-in", classes: g.classes, rank: g.rank });

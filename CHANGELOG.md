@@ -34,6 +34,7 @@ Fixed:
 - A stopped hunt ends without asking the dreamer first.
 - A search in a large script could return megabytes and fill the model; it is cut, and a conversation that got too long is shortened and goes on.
 - Workers hear what the checks near theirs found, with where it is saved, and do not search for it.
+- The other API servers an app names, under the same domain and in scope, get the sessions of our accounts by themselves.
 - Real orders, payments and messages to people are refused in code (`scope --real on` allows them), and so are a logout and a token refresh that would end the session of all checks.
 - Workers read the evidence of the other checks of their run.
 - An address that is ruled out next to one that is needed below it is blocked alone.

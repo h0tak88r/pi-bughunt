@@ -15,7 +15,7 @@ import { boardText, retryable } from "./planner.ts";
 import { applySignedIn, buildMatrix } from "./matrix.ts";
 import { parkHopeless } from "./preflight.ts";
 import { crawlSkips } from "./recon.ts";
-import { addSignedInRoutes, giveScripts, laneOf, signedInLeft } from "./routes.ts";
+import { addAppRoutes, addSignedInRoutes, giveScripts, laneOf, signedInLeft } from "./routes.ts";
 import { readRulings } from "./rulings.ts";
 import { burst, runRace } from "./race.ts";
 import { draftReport, redact } from "./report.ts";
@@ -613,6 +613,18 @@ export async function runMustChecks(): Promise<Check[]> {
     for (const [id, text] of [[one, "WALLET-SUMMARY"], [far, "FAR-SUMMARY"]] as const) done(id, "partial", { summary: text, leads: ["NEAR-SIGN"] });
     const near = nearbyLines(db, r, getCell(db, two)!).join("\n");
     return (all < 2_000 && near.includes("WALLET-SUMMARY") && near.includes("NEAR-SIGN") && !near.includes("FAR-SUMMARY")) || `${all} ${near}`;
+  });
+
+  await check("the other API servers of an app get our sessions, and only those", () => {
+    const r = newRun("link");
+    saveSession(db, r, "A", readSession("Authorization: Bearer token-of-account-a"), ["api.example.test"]);
+    const now = getRun(db, r.id)!;
+    const sc = scopeFromRun(now);
+    const file = path.join(tmp, "link-routes.txt");
+    fs.writeFileSync(file, "https://api.example.test https://food-api-prod.example.test https://www.example.test https://api.other.test https://no.example.test https://api-no.other-example.test\n/api/receivers\n/food-service/api/v1/favorites/{id}\n");
+    const added = addAppRoutes(db, now, sc, file).sort().join();
+    const hosts = loadAccounts(scopeFromRun(getRun(db, r.id)!).accounts_file).find((a) => a.name === "A")!.hosts.sort().join();
+    return (hosts === "api.example.test,food-api-prod.example.test" && added === "api.example.test favorites,api.example.test receivers,food-api-prod.example.test favorites") || `${hosts} | ${added}`;
   });
 
   await check("no real order, payment, message to a person or end of the shared session", () => {
