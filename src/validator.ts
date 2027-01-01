@@ -104,7 +104,9 @@ export function provenAt(runId: number, cellId: number | null): string | undefin
   if (!cellId) return undefined;
   try {
     const answer = fs.readFileSync(path.join(runDirFor(runId), "answers", `validate-cell-${cellId}.md`), "utf8");
-    const file = path.basename(parseProof(answer).attack || "none");
+    const proof = parseProof(answer);
+    // For a change the request that made it counts, not the look at its result.
+    const file = path.basename((proof.kind === "state_change" && proof.action) || proof.attack || "none");
     const q = (JSON.parse(fs.readFileSync(path.join(evidenceRootFor(runId), `cell-${cellId}`, "validator", file), "utf8")) as { request: { method: string; url: string } }).request;
     const u = new URL(q.url);
     return `${q.method} ${u.hostname}${normalEndpoint(u.pathname)}`;
