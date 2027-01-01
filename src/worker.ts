@@ -386,7 +386,7 @@ ${requestRules()}
 - No sweeps: guess at most three values; never loop over ids, tokens or codes.
 - No DoS or load testing, no brute force, no credential guessing, no WAF bypass work, no signup with a domain we do not control.
 - Stop at ONE record of someone else's data. Never list other customers.
-- No rate-limit, username/email-enumeration, blind/DNS-only SSRF, version/banner-disclosure or low-severity findings. Only High/Critical impact counts.
+- No rate-limit, username/email-enumeration, blind/DNS-only SSRF, version/banner-disclosure or low-severity findings. Look for High and Critical; a Medium counts too when it is proven: another account's data read or changed, or data the application hides from this role on purpose. What the application shows everybody (a shelf price, a brand, a public menu) is no leak, whatever its field is called.
 - No passwords, tokens or cookies in your answer, evidence or record_cell.
 - Never submit or comment on any platform; never start other workers.
 - Use the scope_check tool if unsure about a host.`;
@@ -533,7 +533,7 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
   );
   lines.push(`- If the test needs credentials you were not given, do not guess or create accounts: record BLOCKED with the exact reason.`);
   lines.push(`- Call record_cell(host, feature, class, verdict, evidence_path, summary) before your final answer.`);
-  lines.push(`- Your final answer must use the VERDICT lines below. CONFIRMED only if you reproduced real High/Critical impact. A validator repeats it, and code checks the saved requests: it wants our other account's value, at least two named sensitive fields, or a change that the wrong account made.`);
+  lines.push(`- Your final answer must use the VERDICT lines below. CONFIRMED only if you reproduced real impact of Medium or more. A validator repeats it, and code checks the saved requests: it wants our other account's value, at least two named sensitive fields, or a change that the wrong account made.`);
   lines.push(``, ENDING);
   if (skill) {
     lines.push(``, `# Skill: ${skill.name}`);

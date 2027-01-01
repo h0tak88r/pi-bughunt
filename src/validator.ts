@@ -9,6 +9,7 @@ import { normalEndpoint, earlierNotes, endpointsOf } from "./notes.ts";
 import { closeBrowsers } from "./browser.ts";
 import { effortFor } from "./settings.ts";
 import { checkProof, parseProof } from "./proof.ts";
+import { extraFields } from "./report.ts";
 import { validatorChatOf } from "./workerchat.ts";
 import { decidedLines, sessionChat, accountLines, cellScope, allowedTools, evidenceRootFor, POWER_TOOLS, requestRules, runDirFor, runPiSession } from "./worker.ts";
 import { skillMain } from "./skills.ts";
@@ -122,13 +123,41 @@ function sameRoute(a: string, b: string): boolean {
   return a === b || ((x.startsWith(`${y}/`) || y.startsWith(`${x}/`) || x === y) && Math.min(x.split("/").length, y.split("/").length) > 2);
 }
 
+/** Names of the fields that the proof of a finding shows, without where they stand. */
+function shownBy(runId: number, cellId: number | null): { host: string; names: Set<string> } | undefined {
+  try {
+    const proof = parseProof(fs.readFileSync(path.join(runDirFor(runId), "answers", `validate-cell-${cellId}.md`), "utf8"));
+    const load = (f: string): { request: { url: string }; response?: { body?: string } } => JSON.parse(fs.readFileSync(path.join(evidenceRootFor(runId), `cell-${cellId}`, "validator", path.basename(f)), "utf8"));
+    const attack = load(proof.attack || "none");
+    let control = "{}";
+    try {
+      control = load(proof.control || "none").response?.body ?? "{}";
+      JSON.parse(control);
+    } catch {
+      control = "{}";
+    }
+    // An entry of a list and the thing itself have the same names at the end.
+    return { host: new URL(attack.request.url).hostname, names: new Set(extraFields(attack.response?.body, control).map((x) => x.split(".").pop()!)) };
+  } catch {
+    return undefined;
+  }
+}
+
+/** The same record of the same server, leaked through another address: one missing check, one reward. */
+function sameRecord(runId: number, a: number | null, b: number | null): boolean {
+  const [x, y] = [shownBy(runId, a), shownBy(runId, b)];
+  if (!x || !y || x.host !== y.host) return false;
+  const shared = [...x.names].filter((n) => y.names.has(n) && !/^(?:id|name|status|description|type|total|createdAt|updatedAt)$/i.test(n)).length;
+  return shared >= 5 && shared >= 0.6 * Math.min(x.names.size, y.names.size);
+}
+
 /** An earlier finding of this run that the same request proved, or a read of the same things. */
 export function sameFinding(db: DatabaseSync, run: RunRow, findingId: number): FindingRow | undefined {
   const all = listFindings(db, run.id);
   const at = provenAt(run.id, all.find((f) => f.id === findingId)?.cell_id ?? null);
   // Only reads are taken together: a change is a bug of its own, also next to a read.
   const matches = (x: string | undefined): boolean => Boolean(x) && (x === at || (x!.startsWith("GET ") && at!.startsWith("GET ") && sameRoute(x!, at!)));
-  return at ? all.find((f) => f.id < findingId && f.report_state !== "duplicate" && f.validator_state !== "killed" && matches(provenAt(run.id, f.cell_id))) : undefined;
+  return at ? all.find((f) => f.id < findingId && f.report_state !== "duplicate" && f.validator_state !== "killed" && (matches(provenAt(run.id, f.cell_id)) || (at.startsWith("GET ") && provenAt(run.id, f.cell_id)?.startsWith("GET ") && sameRecord(run.id, all.find((x) => x.id === findingId)!.cell_id, f.cell_id)))) : undefined;
 }
 
 export async function runValidator(
