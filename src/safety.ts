@@ -218,7 +218,9 @@ export function checkSafety(req: SafetyRequest, scope: ScopeConfig | null, accou
       if (isOwnMail(mail)) namesUs = true;
       else if (!own.has(mail.toLowerCase()) && !SAFE_EMAIL.test(mail)) return deny(`the email address in "${r.key}" is not one of our accounts or mailboxes; use {{A.login}}, our own mailbox with a +tag, or an example.com address`);
     }
-    if (/phone|mobile|msisdn|imei/i.test(r.key) && r.value.replace(/\D/g, "").length >= 7 && !own.has(r.value.trim().toLowerCase())) {
+    // Our own number is ours with and without its country code.
+    const digits = r.value.replace(/\D/g, "");
+    if (/phone|mobile|msisdn|imei/i.test(r.key) && digits.length >= 7 && !own.has(r.value.trim().toLowerCase()) && !(digits.length >= 9 && [...own].some((o) => /^\+?[\d ()-]{9,20}$/.test(o) && o.replace(/\D/g, "").endsWith(digits.slice(-9))))) {
       return deny(`the number in "${r.key}" is not one of our test numbers`);
     }
   }
