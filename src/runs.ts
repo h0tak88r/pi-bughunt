@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { getRun } from "./ledger.ts";
+import { getRun, statusWord } from "./ledger.ts";
 import { stateDir } from "./scope.ts";
 
 export function runDir(runId: number): string {
@@ -23,11 +23,13 @@ export function liveLoop(runId: number): number | undefined {
 /**
  * What happens on this run now. A stop lets the checks that already started finish, so for some
  * minutes the run is stopped while its process still works: that is "stopping", not "hunting".
+ * A hunt whose planner saw nothing left to do is "finished"; "stopped" has another reason, or was you.
  */
-export function runState(db: DatabaseSync, runId: number): "hunting" | "stopping" | "stopped" | "idle" {
+export function runState(db: DatabaseSync, runId: number): "hunting" | "stopping" | "stopped" | "finished" | "idle" {
   const stopped = isRunStopped(db, runId);
   if (liveLoop(runId)) return stopped ? "stopping" : "hunting";
-  return stopped ? "stopped" : "idle";
+  const run = getRun(db, runId);
+  return run && statusWord(run) === "finished" ? "finished" : stopped ? "stopped" : "idle";
 }
 
 export function isRunStopped(db: DatabaseSync, runId: number): boolean {

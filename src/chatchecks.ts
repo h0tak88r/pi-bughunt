@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -124,6 +125,12 @@ export async function runChatChecks(): Promise<Check[]> {
     return (r.asks.length === 2 && said(r.asks[0]).includes("HELLO") && said(r.asks[0]).includes("# Your cell") && said(r.asks[1]).includes("has not written again") && r.outcome.verdict === "blocked") || JSON.stringify({ n: r.asks.length, verdict: r.outcome.verdict });
   });
 
+  await check("a model that stops without a word is asked for its answer", async () => {
+    const mute = insertCells(db, run.id, [{ host: "a.example.test", feature: "mute", cls: "idor" }])[0];
+    const r = await work(mute, [() => ({ tool: ["scope_check", look] }), () => ({}), () => ({ text: "VERDICT: PARTIAL\nSEVERITY: Low\nSUMMARY: a sign" })]);
+    return (r.asks.length === 3 && said(r.asks[2]).includes("stopped without your final answer") && r.outcome.verdict === "partial" && r.outcome.state === "done") || JSON.stringify({ n: r.asks.length, o: r.outcome });
+  });
+
   await check("the planner reads what you write, and open questions stand at the end of its chat", async () => {
     const one = addBlocker(db, { run_id: run.id, question: "QUESTION-ONE" });
     addBlocker(db, { run_id: run.id, question: "QUESTION-TWO" });
@@ -134,6 +141,14 @@ export async function runChatChecks(): Promise<Check[]> {
     const last = lines[lines.length - 1];
     finishCell(db, quiet, { state: "done", verdict: "blocked" });
     return (board.includes("(new) Look at the API first") && lines.some((l) => l.text === "ANSWER-ONE") && last.text === "QUESTION-TWO" && last.open === true) || JSON.stringify(lines);
+  });
+
+  await check("the command line prints a chat and writes to a worker", async () => {
+    const cli = (...a: string[]): string => execFileSync(process.execPath, ["--no-warnings", path.join(import.meta.dirname, "..", "bin", "pi-bughunt.mjs"), ...a], { encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe"] });
+    const printed = cli("chat", String(id), "--run", String(run.id));
+    const planner = cli("chat", "planner", "--run", String(run.id));
+    const wrote = cli("say", String(id), "FROM-THE-SHELL", "--run", String(run.id));
+    return (printed.includes("you: FIRST-WORDS") && printed.includes("worker: Understood") && planner.includes("QUESTION-TWO") && wrote.includes("SAID to check") && messagesFor(db, run.id, chatOf(id), "waiting").some((m) => m.text === "FROM-THE-SHELL")) || JSON.stringify({ printed: printed.slice(0, 500), planner: planner.slice(0, 300), wrote });
   });
 
   db.close();

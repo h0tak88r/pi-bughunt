@@ -60,6 +60,8 @@ This opens the terminal chat. Its home screen lists all your hunts with a number
  >  2  example-two   hunting   4 running, 12 done, 9 waiting     1 question for you
 ```
 
+`finished` means that the planner saw nothing left worth a check; `stopped` that you or a limit ended it. Write to the planner (`ctrl+q`) and start it again when you want more.
+
 The chat works on one hunt at a time, marked with `>`. `/hunt-board 2` opens hunt 2 and switches the chat to it. New findings of every hunt show up in the chat, whichever one is on screen. **A question of any hunt opens by itself above the keys: type the answer and press enter**, or `esc` for later. It never comes up while you write; a click on the line with your questions opens it again.
 
 The mouse works too: click a question, a worker, a hunt in the list, a chat or a row of the board, and scroll with the wheel.

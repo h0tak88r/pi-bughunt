@@ -183,7 +183,7 @@ export function featuresFromUrls(urls: string[], scope: ScopeConfig | null | und
 export function crawlSkips(scope: ScopeConfig): string {
   return (scope.forbidden ?? [])
     .filter((b) => (!b.method || b.method === "GET") && b.path !== "/")
-    .map((b) => ` -cos ${sq(`(?i)^https?://${b.host === "*" ? "[^/]+" : `${b.host.replace(/[.]/g, "\\.").replaceAll("*", "[^/]*")}(:\\d+)?`}${banPattern(b.path.split(/[?#]/)[0]).replace("(?:/|$)", "([/?#]|$)")}`)}`)
+    .map((b) => ` -cos ${sq(`(?i)^https?://${b.host === "*" ? "[^/]+" : `${b.host.replace(/[.]/g, "\\.").replaceAll("*", "[^/]*")}(:\\d+)?`}${banPattern(b.path.split(/[?#]/)[0]).replace("(?:/|$)", "([/?#]|$)").replace(/\$$/, "/?([?#]|$)")}`)}`)
     .join("");
 }
 

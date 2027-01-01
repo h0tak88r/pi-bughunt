@@ -276,6 +276,12 @@ export async function runPiSession(opts: PiRunOptions): Promise<PiRunResult> {
   try {
     await ask(opts.prompt);
     await answered();
+    // Some models stop after a tool call without a word. What they found must not be lost.
+    for (let i = 0; i < 2 && opts.lastWords && !timedOut && !isFinal(text); i++) {
+      chat?.log.add("note", "Ended without a final answer; asked for it.");
+      await ask(FINISH);
+      await answered();
+    }
     if (timedOut && opts.lastWords && !isFinal(text)) {
       session.setActiveToolsByName([]);
       const end = setTimeout(() => void session.abort().catch(() => {}), 90_000);
@@ -318,6 +324,7 @@ export function usageOfMessages(messages: ReadonlyArray<unknown>): Usage {
   return out;
 }
 
+const FINISH = "You stopped without your final answer. If the check is not finished and you have requests left, go on with it now. Then write the final answer, with the VERDICT, SEVERITY, SUMMARY, NEED and LEADS lines.";
 const LAST_WORDS = "Your time is up. You have no tools any more and send no more requests. Write your final answer now from what you already have: what you proved, what you ruled out, and the exact next step for whoever continues. End it with the VERDICT, SEVERITY, SUMMARY, NEED and LEADS lines. Not finished is PARTIAL when you saw a real sign, else BLOCKED.";
 
 export function parseVerdict(answer: string): { verdict: CellVerdict | null; severity: string; summary: string; leads: string[]; need: string } {
@@ -374,7 +381,8 @@ export function decidedLines(db: DatabaseSync, run: RunRow, cell: Pick<CellRow, 
   const host = cell.host.toLowerCase();
   const answers = listBlockers(db, run.id).filter((b) => {
     if (!b.answer?.trim()) return false;
-    const named = hostsNamed(run, `${b.question ?? ""} ${b.answer}`);
+    // "T1@api.example.com" names an account on that host: better one answer too many here than one too few.
+    const named = hostsNamed(run, `${b.question ?? ""} ${b.answer}`, true);
     return b.cell_id === cell.id || named.includes(host) || (!named.length && (!b.cell_id || getCell(db, b.cell_id)?.host.toLowerCase() === host));
   });
   const banned = listForbidden(db, run.id).filter((b) => b.host === "*" || hostMatches(host, b.host));

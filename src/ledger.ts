@@ -554,6 +554,8 @@ const NEEDS_SESSION = /\b(?:account|session|credential|signed.?in|log.?in|token|
 export function listRetryable(db: DatabaseSync, runId: number, hasAccount: (host: string, since: string | null, wasSignedIn: boolean) => boolean = () => false): Array<CellRow & { again: string }> {
   const answered = listBlockers(db, runId).filter((b) => b.status === "answered" && b.cell_id);
   const out: Array<CellRow & { again: string }> = [];
+  // A worker that ended without an answer has settled nothing.
+  for (const c of listCells(db, runId, "failed")) if (c.cls !== "signup" && !c.verdict && (c.tries ?? 0) < MAX_TRIES) out.push({ ...c, again: "its worker ended without an answer" });
   for (const c of listCells(db, runId, "done")) {
     if (c.cls === "signup" || (c.verdict !== "blocked" && c.verdict !== "partial") || (c.tries ?? 0) >= MAX_TRIES) continue;
     const need = c.need ?? "";
@@ -717,6 +719,14 @@ export function usageText(u: Usage): string {
 }
 
 /** Why a run is not being worked on, in words for the operator; null while it is. */
+/** Why a hunt ends when its planner is done. */
+export const NOTHING_LEFT = "the planner sees nothing left worth a check";
+
+/** The status as the operator reads it: a hunt that came to its end was not stopped by anybody. */
+export function statusWord(run: Pick<RunRow, "status" | "why">): string {
+  return run.status === "stopped" && run.why === NOTHING_LEFT ? "finished" : String(run.status ?? "");
+}
+
 export function setWhy(db: DatabaseSync, runId: number, why: string | null): void {
   db.prepare("UPDATE runs SET why = ? WHERE id = ?").run(why, runId);
 }
@@ -804,15 +814,15 @@ export function removeForbidden(db: DatabaseSync, runId: number, id: number): bo
   return Number(db.prepare("DELETE FROM forbidden WHERE run_id = ? AND id = ?").run(runId, id).changes) > 0;
 }
 
-/** The hosts of the run's scope that a text names. The domain of a mail address is not one. */
-export function hostsNamed(run: Pick<RunRow, "scope_json"> | undefined, text: string): string[] {
+/** The hosts of the run's scope that a text names. The domain of a mail address is one only with `withMail`. */
+export function hostsNamed(run: Pick<RunRow, "scope_json"> | undefined, text: string, withMail = false): string[] {
   let rules: string[] = [];
   try {
     rules = (JSON.parse(run?.scope_json || "{}") as { in_scope?: string[] }).in_scope ?? [];
   } catch {
     /* no scope, no names */
   }
-  const names = String(text).toLowerCase().match(/(?<![@\w.-])(?:(?:[a-z0-9-]+\.)+[a-z]{2,}|\d{1,3}(?:\.\d{1,3}){3})/g) ?? [];
+  const names = (withMail ? String(text).replaceAll("@", " ") : String(text)).toLowerCase().match(/(?<![@\w.-])(?:(?:[a-z0-9-]+\.)+[a-z]{2,}|\d{1,3}(?:\.\d{1,3}){3})/g) ?? [];
   return [...new Set(names.map(normalizeHost))].filter((h) => rules.some((r) => hostMatches(h, r)));
 }
 
@@ -843,7 +853,7 @@ export function markSynced(db: DatabaseSync, kind: string, refId: string): void 
 
 export function renderStatus(db: DatabaseSync, run: RunRow): string {
   const lines: string[] = [];
-  lines.push(`RUN #${run.id}  target=${run.target}  program=${run.program}  status=${run.status}`);
+  lines.push(`RUN #${run.id}  target=${run.target}  program=${run.program}  status=${statusWord(run)}`);
   lines.push(`  goal: ${run.goal}`);
   lines.push(`  brief: ${run.brief_path}`);
   lines.push(`  created: ${run.created_at}${run.ended_at ? `  ended: ${run.ended_at}` : ""}`);
@@ -876,7 +886,7 @@ export function renderStatus(db: DatabaseSync, run: RunRow): string {
   const findings = listFindings(db, run.id);
   const used = usageOf(db, run.id);
   if (used.tokens_in || used.tokens_cached || used.cost) lines.push(`USAGE: ${usageText(used)}`);
-  if (run.why) lines.push(`NOT RUNNING: ${run.why}`);
+  if (run.why) lines.push(`${statusWord(run) === "finished" ? "FINISHED" : "NOT RUNNING"}: ${run.why}`);
   lines.push(`FINDINGS (${findings.length})`);
   for (const f of findings) lines.push(`  F#${f.id} [${f.severity ?? "-"} / validator=${f.validator_state ?? "-"} / report=${f.report_state ?? "-"}] ${f.title ?? "(untitled)"} @ ${f.host ?? "-"} (cell #${f.cell_id ?? "-"})`);
   const rounds = listRounds(db, run.id);

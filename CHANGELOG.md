@@ -20,12 +20,18 @@ Fixed:
 - Sign-ups are also offered when you gave accounts for other hosts, and a sign-up that made no account no longer uses up one of the three.
 - Your answers reached the planner only. Workers and the validator now see the ones about their check, its host or no host at all, and they stand above the check's idea.
 - "Do not call /x" in an answer was a wish. It is now refused in code for every check, also for those that already run, in any spelling of the address and for the crawler. Under a condition ("unless ...") it is only shown to the workers, and you are told so.
+- A hunt that came to its end was shown as "stopped", like one you stopped. It is now "finished".
+- Checks went to scripts, style sheets and manifests. Files that are only handed out get none any more.
+- The routes that a signed-in user has (orders, cart, cards, addresses) were not known, so they were hardly tested. They are now read from the applications' scripts, get checks of their own, come first, and the hunt is not over before they ran.
+- A worker that stopped without an answer was lost. It is now asked for the answer, and the check is worth another try.
+- Requests that a page broke off counted as a failing host, which was then left alone for 30 minutes. They no longer count, and a first pause is 5 minutes.
+- `run --cell N` runs a check again that has ended.
 
 New:
 
 - Chats with the team in the terminal (`ctrl+q`, `/hunt-chat`): follow every worker and validator live and write to them while they work, go on with a check that ended, and write to the planner. On the command line: `chat` and `say`.
 - Questions open by themselves in the terminal chat. Type the answer and press enter; no command and no number needed. Questions, workers, hunts, chats and the rows of the board can be clicked.
-- `forbid [METHOD] [HOST]/path` rules an address out by hand; `forbid` lists them and `forbid rm N` takes one back.
+- `forbid [METHOD] [HOST]/path` rules an address out by hand; `/path$` means only that address, not what is below it; `forbid` lists them and `forbid rm N` takes one back.
 - Sessions: `session add` and `/hunt-session` take a cURL command, headers, cookies, a token or a HAR file.
 - `/hunt-answer 3 14 yes` answers a question of any hunt, and its full text shows up in the chat.
 - Leads (`leads`, `dig`, a tab in the board), report drafts with a script (`report`), tokens, cost and limits (`usage`, `--max-cost`, `--max-tokens`).

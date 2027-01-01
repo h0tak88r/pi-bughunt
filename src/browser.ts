@@ -24,6 +24,7 @@ const SCRIPT_CAP = 60;
 const THIRD_PARTY_CAP = 40;
 const SLOTS = 8;
 const MAX_BODY = 200_000;
+export const HOST_TROUBLE = /^(?:TimedOut|Connection\w*|AddressUnreachable|NameNotResolved)$/;
 /** Read on each use: another hunt can have another one (setting browser.interceptor). */
 const interceptor = (): string => process.env.PI_BUGHUNT_INTERCEPTOR || expandHome(settings().browser?.interceptor || "/usr/local/bin/interceptor");
 const EXTENSION = process.env.PI_BUGHUNT_INTERCEPTOR_EXTENSION || "/Library/Application Support/Interceptor/extension";
@@ -356,9 +357,9 @@ export class Browser {
     };
     // A page can drop a request without telling us; the host's queue must not hang on it.
     entry.timer = setTimeout(() => {
+      // That says nothing about the host: most often the page went on without the answer.
       this.pending.delete(p.requestId);
       this.done(entry);
-      noteHostResult(u.hostname, false);
     }, 30_000);
     this.pending.set(p.requestId, entry);
     this.lastActivity = Date.now();
@@ -386,7 +387,8 @@ export class Browser {
     const url = new URL(e.request.url);
     const status: number = p.responseStatusCode ?? 0;
     const error: string | null = p.responseErrorReason ?? null;
-    noteHostResult(url.hostname, !error && status !== 429 && status !== 503);
+    // A request that the page or the browser broke off is no sign of a host in trouble.
+    if (!error || HOST_TROUBLE.test(error)) noteHostResult(url.hostname, !error && status !== 429 && status !== 503);
     const headers: Record<string, string> = {};
     for (const h of p.responseHeaders ?? []) headers[h.name.toLowerCase()] = headers[h.name.toLowerCase()] ? `${headers[h.name.toLowerCase()]}\n${h.value}` : h.value;
     let raw = Buffer.alloc(0);

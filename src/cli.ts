@@ -6,7 +6,10 @@ import {
   digDeeper,
   openLeads,
   setOutcome,
+  NOTHING_LEFT,
+  reopenCell,
   setWhy,
+  statusWord,
   usageByRole,
   usageOf,
   usageText,
@@ -66,6 +69,7 @@ import { chatOf, PLANNER, plannerLines, readChat, writeTo, writeToCheck, written
 import { applyAsmPlan, fetchAsmCorpus, parseAsmCorpus, previewAsmApply } from "./asmrecon.ts";
 import { applyMatrix, CLASS_BY_ID } from "./matrix.ts";
 import { clampAllowance, permitted, runPlannerRound, reconLeads } from "./planner.ts";
+import { addSignedInRoutes } from "./routes.ts";
 import { runDreamRound, type DreamResult } from "./dreamer.ts";
 import { evidenceRootFor, runCellWorker, runDirFor, scopeFromRun, parseVerdict } from "./worker.ts";
 import { runValidator } from "./validator.ts";
@@ -707,7 +711,7 @@ function cmdRuns(db: DatabaseSync): void {
     const cells = Number((db.prepare("SELECT COUNT(*) AS c FROM cells WHERE run_id = ?").get(r.id) as { c: number }).c);
     const findings = Number((db.prepare("SELECT COUNT(*) AS c FROM findings WHERE run_id = ?").get(r.id) as { c: number }).c);
     console.log(
-      `${String(r.id).padEnd(4)} ${String(r.target ?? "").slice(0, 28).padEnd(28)} ${String(r.program ?? "").slice(0, 28).padEnd(28)} ${String(r.status ?? "").padEnd(9)} ${String(r.created_at ?? "").slice(0, 10)} ${String(cells).padStart(5)} ${String(findings).padStart(8)}  ${humanBytes(runDisk(r.id))}`,
+      `${String(r.id).padEnd(4)} ${String(r.target ?? "").slice(0, 28).padEnd(28)} ${String(r.program ?? "").slice(0, 28).padEnd(28)} ${statusWord(r).padEnd(9)} ${String(r.created_at ?? "").slice(0, 10)} ${String(cells).padStart(5)} ${String(findings).padStart(8)}  ${humanBytes(runDisk(r.id))}`,
     );
   }
   console.log(`\nremove: pi-bughunt rm --run N | rm --stopped | rm --all  (add --force for an active run)`);
@@ -794,6 +798,9 @@ function cmdDig(db: DatabaseSync, parsed: Parsed): void {
   const made = digDeeper(db, id, /^\d+$/.test(rest) ? texts[Number(rest) - 1] : rest || undefined);
   console.log(`QUEUED check #${made}: a closer look at #${id}`);
 }
+
+/** `chat 59` prints the chat of a check; `chat` alone opens the terminal. */
+const READS_CHAT = /^(?:#?\d+|validate-\d+|planner)$/;
 
 /** The chat of a check, its validator (validate-12) or the planner. */
 function cmdChat(db: DatabaseSync, parsed: Parsed): void {
@@ -1070,6 +1077,11 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
   const withAccounts = [...new Set(loadAccounts(scope.accounts_file).flatMap((a) => a.hosts))];
   if (withAccounts.length) console.log(`accounts: ${accountHosts.length} of ${withAccounts.length} hosts with our accounts answer (${accountHosts.join(", ") || "none"})`);
 
+  if (withAccounts.length) {
+    const routes = await addSignedInRoutes(db, run, scope);
+    if (routes.length) console.log(`signed-in spots from the applications' scripts: ${routes.join(", ")}`);
+  }
+
   if (hadExplicitFlag && ["script", "blind-xss", "race", "callback", "requests"].some((k) => parsed.flags[k] !== undefined)) {
     // Checks the operator names himself get what he says, inside the run's own limits.
     const may = await permitted(scope);
@@ -1110,6 +1122,11 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
       console.log(`ROUND ${round}/${totalRounds}: ${told.length} checks you wrote to, no planner needed`);
     } else if (wasExplicit) {
       cellIds = explicitCells.slice();
+      // The operator names a check that ended: it runs again and goes on from its earlier answer.
+      for (const id of cellIds) {
+        const c = getCell(db, id);
+        if (c?.run_id === run.id && (c.state === "done" || c.state === "failed")) reopenCell(db, id);
+      }
       explicitCells = [];
       console.log(`ROUND ${round}/${totalRounds} explicit cells: ${cellIds.map((id) => `#${id}`).join(", ")} workers=${workers}`);
     } else if ((leads = reconLeads(db, run, scope, maxCells)).length) {
@@ -1125,7 +1142,7 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
       for (const s of plan.selected) console.log(`  picked #${s.cell_id} ${s.cell.host} :: ${s.cell.feature} :: ${s.cell.cls} (${allowText(s.allow)}): ${s.why}`);
       if (plan.done) {
         console.log("PLANNER: done=true — stopping");
-        why = "the planner sees nothing left worth a check";
+        why = NOTHING_LEFT;
         break;
       }
       cellIds = plan.selected.map((s) => s.cell_id);
@@ -1387,7 +1404,7 @@ Your decisions
   allow --host HOST --ids 1[,2] [--cell N] --reason "..." | allow | allow rm N
        your yes for up to 3 real records; without it workers use 0, -1 and our own ids
   forbid [METHOD] [HOST]/path | forbid HOST | forbid | forbid rm N
-       addresses no check may call, for checks that run now too. An answer such as "do not call /x" adds one by itself
+       addresses no check may call, for checks that run now too; /path$ means this path only, not what is below it. An answer such as "do not call /x" adds one by itself
   dup list | dup pull | dup add --host GLOB --cls CLASS|'*' [--feature GLOB] --ref ID --reason "..." | dup rm N
        bugs that are known already
 
@@ -1460,7 +1477,7 @@ async function main(argv: string[]): Promise<number> {
     if (!hunt) throw new Error(`no hunt "${huntName}"; pi-bughunt runs lists them`);
     if (argv[0] === "init" || argv.includes("--run")) throw new Error("--hunt names an existing hunt; leave out --run, and do not use it with init");
     if (argv[0] !== "questions") process.env.PI_BUGHUNT_CONFIG = hunt.config;
-    if (argv.length && argv[0] !== "chat" && argv[0] !== "questions") argv.push("--run", String(hunt.run.id));
+    if (argv.length && (argv[0] !== "chat" || READS_CHAT.test(argv[1] ?? "")) && argv[0] !== "questions") argv.push("--run", String(hunt.run.id));
   }
   if (background) {
     if (!IN_BACKGROUND.has(argv[0])) throw new Error(`--background works with ${[...IN_BACKGROUND].join(", ")}`);
@@ -1469,7 +1486,7 @@ async function main(argv: string[]): Promise<number> {
   }
   // No command: the terminal chat. Options without a command (-p "...", --model ...) are Pi's own.
   const first = argv[0] ?? "";
-  if (first === "chat" || !argv.length || (first.startsWith("-") && !["--help", "-h"].includes(first))) {
+  if ((first === "chat" && !READS_CHAT.test(argv[1] ?? "")) || !argv.length || (first.startsWith("-") && !["--help", "-h"].includes(first))) {
     return (await import("./chat.ts")).startChat(first === "chat" ? argv.slice(1) : argv);
   }
   const parsed = parseArgs(argv);
