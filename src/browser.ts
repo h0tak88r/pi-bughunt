@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import dns from "node:dns/promises";
 import fs from "node:fs";
@@ -7,8 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import { cookieHeader, jarCookies, setJar, type Account } from "./accounts.ts";
 import { checkSafety, learnOwnIds } from "./safety.ts";
-import { checkUrl, noteHostResult, reserveRequest, stateDir, type ScopeConfig } from "./scope.ts";
-import { researchHeader } from "./settings.ts";
+import { checkUrl, noteHostResult, reserveRequest, stateDir, type ScopeConfig, signinHosts } from "./scope.ts";
+import { expandHome, researchHeader, settings } from "./settings.ts";
 
 /**
  * A hidden Chrome for one check and one account, driven through Interceptor (open, read, act).
@@ -24,7 +24,8 @@ const SCRIPT_CAP = 60;
 const THIRD_PARTY_CAP = 40;
 const SLOTS = 8;
 const MAX_BODY = 200_000;
-const INTERCEPTOR = process.env.PI_BUGHUNT_INTERCEPTOR || "/usr/local/bin/interceptor";
+/** Read on each use: another hunt can have another one (setting browser.interceptor). */
+const interceptor = (): string => process.env.PI_BUGHUNT_INTERCEPTOR || expandHome(settings().browser?.interceptor || "/usr/local/bin/interceptor");
 const EXTENSION = process.env.PI_BUGHUNT_INTERCEPTOR_EXTENSION || "/Library/Application Support/Interceptor/extension";
 const HOME_DIR = path.join(stateDir(), "browser");
 
@@ -93,7 +94,7 @@ export function chromePath(): string | undefined {
 
 /** Why there is no browser here, or undefined when there is one. */
 export function browserMissing(): string | undefined {
-  if (!fs.existsSync(INTERCEPTOR)) return `Interceptor is not installed (${INTERCEPTOR})`;
+  if (!fs.existsSync(interceptor())) return `Interceptor is not installed (${interceptor()})`;
   if (!fs.existsSync(path.join(EXTENSION, "manifest.json"))) return `Interceptor's extension folder is missing (${EXTENSION})`;
   if (!chromePath()) return "Chrome for Testing is missing; install it with: npx playwright install chromium";
   return undefined;
@@ -101,7 +102,7 @@ export function browserMissing(): string | undefined {
 
 function runInterceptor(args: string[], timeoutMs = 30_000): Promise<{ code: number; text: string }> {
   return new Promise((resolve) => {
-    const p = spawn(INTERCEPTOR, args, { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, INTERCEPTOR_TEXT_MAX_CHARS: "8000", INTERCEPTOR_TREE_MAX_CHARS: "8000" } });
+    const p = spawn(interceptor(), args, { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, INTERCEPTOR_TEXT_MAX_CHARS: "8000", INTERCEPTOR_TREE_MAX_CHARS: "8000" } });
     let text = "";
     const add = (d: Buffer) => {
       if (text.length < 60_000) text += d.toString();
@@ -530,11 +531,18 @@ export class Browser {
   }
 }
 
+/** The local port Interceptor's daemon listens on; it is not always the default one. */
+function interceptorPort(): string {
+  const r = spawnSync("lsof", ["-a", "-c", "intercept", "-nP", "-iTCP", "-sTCP:LISTEN"], { encoding: "utf8", timeout: 5000 });
+  return /127\.0\.0\.1:(\d+)/.exec(r.stdout ?? "")?.[1] ?? "19222";
+}
+
 async function launch(owner: Owner): Promise<Browser> {
   const missing = browserMissing();
   if (missing) throw new Error(missing);
   const slot = takeSlot();
-  const names = owner.scope.in_scope.map((r) => r.replace(/^[a-z]+:\/\//i, "").split("/")[0].split(":")[0]).filter((r) => /^[\w.*-]+$/.test(r));
+  const names = [...owner.scope.in_scope, ...(owner.scope.allow?.signup ? signinHosts(owner.scope) : [])].map((r) => r.replace(/^[a-z]+:\/\//i, "").split("/")[0].split(":")[0]).filter((r) => /^[\w.*-]+$/.test(r));
+  const port = interceptorPort();
   const proc = spawn(
     chromePath()!,
     [
@@ -543,7 +551,8 @@ async function launch(owner: Owner): Promise<Browser> {
       "--remote-debugging-pipe",
       `--disable-extensions-except=${EXTENSION}`,
       `--load-extension=${EXTENSION}`,
-      `--host-resolver-rules=MAP * ~NOTFOUND , ${names.map((n) => `EXCLUDE ${n}`).join(" , ")}`,
+      // Only the scope resolves, plus the one local port where Interceptor's daemon listens.
+      `--host-resolver-rules=MAP 127.0.0.1:${port} 127.0.0.1:${port} , MAP * ~NOTFOUND , ${names.map((n) => `EXCLUDE ${n}`).join(" , ")}`,
       "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
       "--no-first-run",
       "--no-default-browser-check",
@@ -603,6 +612,13 @@ export function killBrowsers(): number {
   for (const p of running) p.kill("SIGKILL");
   running.clear();
   return n;
+}
+
+/** Close every hidden browser of this process: the chat moves to another hunt. */
+export async function closeAllBrowsers(): Promise<void> {
+  const all = [...open.values()];
+  open.clear();
+  await Promise.all(all.map(async (b) => (await b.catch(() => undefined))?.close()));
 }
 
 /** Close the browsers of a check that has ended. */

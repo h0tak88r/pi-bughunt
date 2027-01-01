@@ -6,8 +6,13 @@ import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-c
 import { matchesKey, truncateToWidth, wrapTextWithAnsi, type Component, type TUI } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { allowanceOf, answerBlocker, getRun, latestRun, listBlockers, listCells, listFindings, openDb, type RunRow } from "../src/ledger.ts";
-import { liveLoop, runDir } from "../src/runs.ts";
-import { dbPath, stateDir } from "../src/scope.ts";
+import { loadAccounts } from "../src/accounts.ts";
+import { accountsFromText, cleanPath, looksLikePath, readPolicy, readScope } from "../src/program.ts";
+import { allHunts, findHunt, type Hunt } from "../src/hunts.ts";
+import { runDir, runState } from "../src/runs.ts";
+import { dbPath, stateDir, signinHosts } from "../src/scope.ts";
+import { closeAllBrowsers } from "../src/browser.ts";
+import { settingsFile } from "../src/settings.ts";
 
 /**
  * The terminal side of pi-bughunt: commands, a live line above the editor, a full-screen board, and
@@ -23,13 +28,32 @@ const ASKS = new Set(["hunt", "run", "recon", "init", "scope", "allow", "answer"
 
 interface View {
   run: RunRow;
+  /** A process works on the run; while it is "stopping" that process only finishes its last checks. */
   live: boolean;
+  state: ReturnType<typeof runState>;
   cells: ReturnType<typeof listCells>;
   findings: ReturnType<typeof listFindings>;
   questions: ReturnType<typeof listBlockers>;
 }
 
 let chosen: number | undefined;
+/** The config this terminal was started with; a new run is made there. */
+const HOME_CONFIG = path.resolve(settingsFile());
+
+/**
+ * Work on another hunt. Its config comes with it: ledger, header, user agent and limits of that program
+ * then hold for every tool and every command of this terminal.
+ */
+function switchTo(config: string, run: number | undefined): void {
+  if (path.resolve(settingsFile()) !== config) {
+    // An open browser still sends the header of the other program.
+    void closeAllBrowsers().catch(() => {});
+    process.env.PI_BUGHUNT_CONFIG = config;
+  }
+  chosen = run;
+}
+
+const isOnScreen = (h: Hunt, v = look()): boolean => Boolean(v) && h.config === path.resolve(settingsFile()) && h.run.id === v!.run.id;
 
 function withDb<T>(fn: (db: ReturnType<typeof openDb>) => T): T | undefined {
   if (!fs.existsSync(dbPath())) return undefined;
@@ -45,13 +69,14 @@ function look(): View | undefined {
   return withDb((db) => {
     const run = (chosen ? getRun(db, chosen) : undefined) ?? latestRun(db);
     if (!run) return undefined;
-    return { run, live: Boolean(liveLoop(run.id)), cells: listCells(db, run.id), findings: listFindings(db, run.id), questions: listBlockers(db, run.id).filter((b) => b.status === "open") };
+    const state = runState(db, run.id);
+    return { run, state, live: state === "hunting" || state === "stopping", cells: listCells(db, run.id), findings: listFindings(db, run.id), questions: listBlockers(db, run.id).filter((b) => b.status === "open") };
   });
 }
 
-function command(args: string[]): Promise<{ ok: boolean; text: string }> {
+function command(args: string[], config = process.env.PI_BUGHUNT_CONFIG): Promise<{ ok: boolean; text: string }> {
   return new Promise((resolve) => {
-    execFile(process.execPath, ["--no-warnings", LAUNCHER, ...args], { timeout: 120_000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => resolve({ ok: !err, text: `${stdout}${stderr}`.trim() }));
+    execFile(process.execPath, ["--no-warnings", LAUNCHER, ...args], { timeout: 120_000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, ...(config ? { PI_BUGHUNT_CONFIG: config } : {}) } }, (err, stdout, stderr) => resolve({ ok: !err, text: `${stdout}${stderr}`.trim() }));
   });
 }
 
@@ -84,12 +109,12 @@ const minutes = (from: string | null | undefined): string => (from ? `${Math.max
 /** Text from the ledger can hold bytes of a target; none of them may steer the terminal. */
 const clean = (s: unknown): string => String(s ?? "").replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ");
 
-function summary(v: View, theme: Theme): string {
+function summary(v: View, theme: Theme, n = allHunts().find((h) => isOnScreen(h, v))?.n): string {
   const parts = [`${count(v, "running")} running`, `${count(v, "done")} done`, `${count(v, "queued")} waiting`];
   const found = proven(v).length;
   return [
-    theme.fg("accent", theme.bold(`#${v.run.id} ${clean(v.run.target)}`)),
-    v.live ? theme.fg("success", "hunting") : theme.fg("muted", v.run.status === "stopped" ? "stopped" : "idle"),
+    theme.fg("accent", theme.bold(`${n ? `${n}. ` : ""}${clean(v.run.target)}`)),
+    v.state === "hunting" ? theme.fg("success", "hunting") : v.state === "stopping" ? theme.fg("warning", "stopping, last checks finish") : theme.fg("muted", v.state),
     theme.fg("muted", parts.join(", ")),
     found ? theme.fg("warning", theme.bold(`${found} finding${found > 1 ? "s" : ""}`)) : theme.fg("muted", "no finding"),
     v.questions.length ? theme.fg("warning", `${v.questions.length} question${v.questions.length > 1 ? "s" : ""} for you`) : "",
@@ -98,11 +123,32 @@ function summary(v: View, theme: Theme): string {
     .join(theme.fg("dim", "  |  "));
 }
 
+/** The open questions as the chat shows them: number, then the whole question, so it can be answered here. */
+function questionList(v: View): string {
+  return v.questions.map((q, i) => `${i + 1}. #${q.id}${q.cell_id ? ` (cell ${q.cell_id})` : ""}  ${clean(q.question)}`).join("\n\n");
+}
+
+function questionsText(v: View): string {
+  return `Run #${v.run.id} ${clean(v.run.target)} waits for your answers (${v.questions.length}):\n\n${questionList(v)}\n\nAnswer with /hunt-answer NUMBER your answer, for example /hunt-answer ${v.questions[0].id} no. /hunt-questions shows this list again; /hunt-board has it in the questions tab.`;
+}
+
 type Tab = "checks" | "findings" | "questions";
-type BoardResult = { do: "answer"; id: number } | { do: "stop" } | undefined;
+type BoardResult = { do: "answer"; id: number } | { do: "stop" } | { do: "start" } | undefined;
+const STATE_COLOR = { hunting: "success", stopping: "warning", idle: "muted", stopped: "muted" } as const;
+
+/** One hunt as a line of the list: state, program, what it did, what it needs from you. */
+function huntLine(h: Hunt, t: Theme): string {
+  const bits = [`${h.running} running`, `${h.done} done`, `${h.waiting} waiting`].join(", ");
+  return [
+    t.bold(`${String(h.n).padStart(2)}  ${clean(h.run.target)}`.slice(0, 28).padEnd(28)),
+    t.fg(STATE_COLOR[h.state], h.state.padEnd(9)),
+    t.fg("muted", bits.padEnd(36)),
+    h.findings ? t.fg("warning", `${h.findings} finding${h.findings > 1 ? "s" : ""}`) : "",
+    h.questions ? t.fg("warning", `${h.questions} question${h.questions > 1 ? "s" : ""} for you`) : "",
+  ].filter(Boolean).join(" ");
+}
 
 class Board implements Component {
-  private tab: Tab = "checks";
   private at = 0;
   private open = false;
   private scroll = 0;
@@ -113,6 +159,7 @@ class Board implements Component {
     private tui: TUI,
     private theme: Theme,
     private done: (r: BoardResult) => void,
+    private tab: Tab = "checks",
   ) {
     this.timer = setInterval(() => {
       this.view = look();
@@ -163,8 +210,9 @@ class Board implements Component {
     if (!this.view) return [cut(t.fg("muted", "No run yet. Close with esc and type /hunt-new."))];
     const rows = this.rows();
     this.at = Math.max(0, Math.min(this.at, rows.length - 1));
-    const names: Array<[Tab, string]> = [["checks", `Checks ${this.view.cells.length}`], ["findings", `Findings ${this.view.findings.length}`], ["questions", `Questions ${this.view.questions.length}`]];
-    const head = [cut(summary(this.view, t)), cut(names.map(([k, n]) => (k === this.tab ? t.fg("accent", t.bold(`[${n}]`)) : t.fg("muted", ` ${n} `))).join(" ")), t.fg("dim", "─".repeat(width))];
+    const v = this.view;
+    const names: Array<[Tab, string]> = [["checks", `Checks ${v.cells.length}`], ["findings", `Findings ${v.findings.length}`], ["questions", `Questions ${v.questions.length}`]];
+    const head = [cut(summary(v, t)), cut(names.map(([k, n]) => (k === this.tab ? t.fg("accent", t.bold(`[${n}]`)) : t.fg("muted", ` ${n} `))).join(" ")), t.fg("dim", "─".repeat(width))];
     let body: string[];
     if (this.open && rows[this.at]) {
       const all = [rows[this.at].line, "", ...rows[this.at].detail].flatMap((l) => (l ? wrapTextWithAnsi(l, width) : [""]));
@@ -173,10 +221,10 @@ class Board implements Component {
     } else {
       const from = Math.max(0, Math.min(this.at - Math.floor(height / 2), rows.length - height));
       body = rows.slice(from, from + height).map((r, i) => cut(`${from + i === this.at ? t.fg("accent", ">") : " "} ${r.line}`));
-      if (!rows.length) body = [t.fg("muted", "  nothing here yet")];
+      if (!rows.length) body = [v.live ? t.fg("muted", "  nothing here yet") : t.fg("warning", "  Not hunting. Press s to start.")];
     }
     while (body.length < height) body.push("");
-    const keys = this.open ? "up/down scroll   esc back" : `tab next list   up/down   enter open${this.tab === "questions" ? "   a answer" : ""}${this.view.live ? "   s stop the hunt" : ""}   esc close`;
+    const keys = this.open ? "up/down scroll   esc back" : `tab next list   up/down   enter open${this.tab === "questions" ? "   a answer" : ""}${v.state === "hunting" ? "   s stop the hunt" : v.state === "stopping" ? "" : "   s start the hunt"}   esc close`;
     return [...head, ...body, cut(t.fg("dim", keys))];
   }
 
@@ -186,7 +234,7 @@ class Board implements Component {
       if (!this.open) return this.done(undefined);
       this.open = false;
     } else if (matchesKey(data, "tab") || matchesKey(data, "right")) this.go(1);
-    else if (matchesKey(data, "shift+tab") || matchesKey(data, "left")) this.go(2);
+    else if (matchesKey(data, "shift+tab") || matchesKey(data, "left")) this.go(-1);
     else if (matchesKey(data, "down") || data === "j") step(1);
     else if (matchesKey(data, "up") || data === "k") step(-1);
     else if (matchesKey(data, "pageDown")) step(15);
@@ -197,7 +245,7 @@ class Board implements Component {
     } else if (data === "a" && this.tab === "questions") {
       const row = this.rows()[this.at];
       if (row) return this.done({ do: "answer", id: row.id });
-    } else if (data === "s" && this.view?.live) return this.done({ do: "stop" });
+    } else if (data === "s" && this.view && this.view.state !== "stopping") return this.done({ do: this.view.live ? "stop" : "start" });
     this.at = Math.max(0, this.at);
     this.scroll = Math.max(0, this.scroll);
     this.tui.requestRender();
@@ -205,7 +253,7 @@ class Board implements Component {
 
   private go(n: number): void {
     const all: Tab[] = ["checks", "findings", "questions"];
-    this.tab = all[(all.indexOf(this.tab) + n) % 3];
+    this.tab = all[(all.indexOf(this.tab) + n + all.length) % all.length];
     this.at = 0;
     this.open = false;
   }
@@ -214,6 +262,30 @@ class Board implements Component {
 export default function bughunt(pi: ExtensionAPI) {
   let timer: ReturnType<typeof setInterval> | undefined;
   let known: Set<string> | undefined;
+  const waiting = new Map<string, Hunt>();
+  /**
+   * The list on the home screen. It follows the hunts until you send a message; after that it has
+   * scrolled away, and a change up there would make the terminal draw the whole chat again.
+   */
+  let home: Hunt[] = [];
+  let atHome = true;
+  let shown = "";
+  const isShown = (h: Hunt): boolean => `${h.config}#${h.run.id}` === shown;
+
+  /** Put another hunt on screen. Not while the model works: its next request would go under other rules. */
+  const open = (ctx: ExtensionContext, config: string, run: number | undefined): boolean => {
+    if (config !== path.resolve(settingsFile()) || run !== chosen) {
+      if (!ctx.isIdle()) {
+        say(ctx, "The model is still working on the hunt on screen. Press esc to stop it, then change.", "warning");
+        return false;
+      }
+      switchTo(config, run);
+      known = undefined;
+      useScope();
+    }
+    refresh(ctx, true);
+    return true;
+  };
 
   const say = (ctx: ExtensionContext, text: string, type: "info" | "warning" | "error" = "info") => (ctx.hasUI ? ctx.ui.notify(text, type) : console.log(text));
 
@@ -238,27 +310,46 @@ export default function bughunt(pi: ExtensionAPI) {
     }
   };
 
-  const refresh = (ctx: ExtensionContext) => {
+  const refresh = (ctx: ExtensionContext, force = false) => {
     let v: View | undefined;
     try {
       v = look();
     } catch {
       return;
     }
-    if (!v) return ctx.ui.setWidget("pi-bughunt", undefined);
-    const now = new Set([...proven(v).map((f) => `F${v!.run.id}/${f.id}`), ...v.questions.map((q) => `Q${v!.run.id}/${q.id}`)]);
-    if (known) {
+    // The other hunts: one line each while they work or wait for you, and a word when that is new.
+    const all = allHunts();
+    const mineInList = all.find((h) => isOnScreen(h, v));
+    const number = mineInList?.n;
+    if (atHome || force) {
+      home = all;
+      shown = mineInList ? `${mineInList.config}#${mineInList.run.id}` : "";
+    }
+    const others = all.filter((h) => !isOnScreen(h, v) && (h.state === "hunting" || h.state === "stopping" || (IN_CHAT && h.questions > 0)));
+    for (const h of others) {
+      const key = `${h.config}#${h.run.id}`;
+      const before = waiting.get(key);
+      waiting.set(key, h);
+      if (before && h.questions > before.questions) ctx.ui.notify(`${clean(h.run.target)}: the planner has ${h.questions - before.questions} new question${h.questions - before.questions > 1 ? "s" : ""} for you. Open it with /hunt-board ${h.n}`, "info");
+      if (before && h.findings > before.findings) ctx.ui.notify(`${clean(h.run.target)}: new finding. Open it with /hunt-board ${h.n}`, "warning");
+    }
+    if (!v && !others.length) return ctx.ui.setWidget("pi-bughunt", undefined);
+    const now = !v ? new Set<string>() : new Set([...proven(v).map((f) => `F${v!.run.id}/${f.id}`), ...v.questions.map((q) => `Q${v!.run.id}/${q.id}`)]);
+    if (known && v) {
       for (const f of proven(v)) if (!known.has(`F${v.run.id}/${f.id}`)) ctx.ui.notify(`Finding F${f.id} (${clean(f.severity)}): ${clean(f.title)}. Open it with /hunt-board`, "warning");
-      for (const q of v.questions) if (!known.has(`Q${v.run.id}/${q.id}`)) ctx.ui.notify(`The planner asks: ${clean(q.question)}. Answer in /hunt-board`, "info");
+      for (const q of v.questions) if (!known.has(`Q${v.run.id}/${q.id}`)) ctx.ui.notify(`The planner asks (#${q.id}): ${clean(q.question)}  —  answer: /hunt-answer ${q.id} yes|no|<your answer>`, "info");
     }
     known = new Set([...(known ?? []), ...now]);
-    if (!v.live && !IN_CHAT) return ctx.ui.setWidget("pi-bughunt", undefined);
+    if (!v?.live && !IN_CHAT && !others.length) return ctx.ui.setWidget("pi-bughunt", undefined);
     const theme = ctx.ui.theme;
-    const running = v.cells.filter((c) => c.state === "running");
+    const mine = v && (v.live || IN_CHAT) ? v : undefined;
+    const running = mine?.live ? mine.cells.filter((c) => c.state === "running") : [];
     ctx.ui.setWidget("pi-bughunt", (_tui, t) => ({
       render: (w: number) => [
-        truncateToWidth(summary(v!, theme), w, "…"),
-        ...(v!.live ? running.slice(0, 6) : []).map((c) => truncateToWidth(`  ${t.fg("dim", `#${c.id}`)} ${clean(c.cls)} ${t.fg("muted", clean(c.host))} ${t.fg("accent", clean(c.doing ?? "starting"))}`, w, "…")),
+        ...(mine ? [truncateToWidth(summary(mine, theme, number), w, "…")] : []),
+        ...running.slice(0, 6).map((c) => truncateToWidth(`  ${t.fg("dim", `#${c.id}`)} ${clean(c.cls)} ${t.fg("muted", clean(c.host))} ${t.fg("accent", clean(c.doing ?? "starting"))}`, w, "…")),
+        // In the chat the home screen lists them.
+        ...(IN_CHAT ? [] : others.slice(0, 5)).map((h) => truncateToWidth(huntLine(h, t), w, "…")),
       ],
       invalidate() {},
     }));
@@ -270,11 +361,31 @@ export default function bughunt(pi: ExtensionAPI) {
     if (IN_CHAT) {
       ctx.ui.setTitle("pi-bughunt");
       ctx.ui.setHeader((_tui, t) => ({
-        render: (w: number) => ["", ` ${t.fg("accent", t.bold("pi-bughunt"))}  ${t.fg("muted", "a bug bounty hunting team")}`, ` ${t.fg("dim", "/hunt-new make a run   /hunt start   /hunt-board watch   /hunt-stop   or ask in your own words")}`, ""].map((l) => truncateToWidth(l, w, "…")),
+        render: (w: number) => [
+          "",
+          ` ${t.fg("accent", t.bold("pi-bughunt"))}  ${t.fg("muted", "a bug bounty hunting team")}`,
+          "",
+          ...(home.length ? home.map((h) => ` ${isShown(h) ? t.fg("accent", ">") : " "} ${huntLine(h, t)}`) : [` ${t.fg("muted", "No hunt yet. Make one with /hunt-new.")}`]),
+          "",
+          ` ${t.fg("dim", "/hunt-board 2 open hunt 2   /hunt-rm 2 remove it   /hunt-new make one")}`,
+          ` ${t.fg("dim", "for the hunt on screen (>):  /hunt start   /hunt-stop   /hunt-questions   /hunt-answer 8 yes")}`,
+          "",
+        ].map((l) => truncateToWidth(l, w, "…")),
         invalidate() {},
       }));
     }
     refresh(ctx);
+    if (IN_CHAT) {
+      // Every open question is put in the chat when it starts, so it can be answered right there.
+      const v = look();
+      if (v && v.questions.length) {
+        try {
+          pi.sendMessage({ customType: "pi-bughunt", content: questionsText(v), display: true }, { triggerTurn: false });
+        } catch {
+          /* the chat is closing */
+        }
+      }
+    }
     clearInterval(timer);
     timer = setInterval(() => refresh(ctx), 2000);
     timer.unref?.();
@@ -282,6 +393,7 @@ export default function bughunt(pi: ExtensionAPI) {
   pi.on("session_shutdown", async () => clearInterval(timer));
   // Each of your messages is a check of its own, with its own request cap and evidence folder.
   pi.on("before_agent_start", async (event) => {
+    atHome = false;
     if (event.messageType === "user") useScope();
   });
 
@@ -300,67 +412,150 @@ export default function bughunt(pi: ExtensionAPI) {
 
   const which = (args: string[]): string[] => (args.includes("--run") || ["init", "practice", "help"].includes(args[0]) ? args : [...args, ...(look() ? ["--run", String(look()!.run.id)] : [])]);
 
+  const startHunt = async (ctx: ExtensionContext, line: string): Promise<void> => {
+    const v = look();
+    if (!v) return say(ctx, "There is no run yet. Make one with /hunt-new.", "warning");
+    if (v.state === "stopping") return say(ctx, `Run #${v.run.id} is stopping: its last checks finish first. Start it again when the line above says "stopped".`);
+    if (v.live) return say(ctx, `Run #${v.run.id} is already hunting. Watch it with /hunt-board.`);
+    const args = words(line).filter((a) => a !== "start");
+    const scope = JSON.parse(v.run.scope_json || "{}");
+    if (!(await ctx.ui.confirm(`Hunt on ${v.run.target}?`, `In scope: ${(scope.in_scope ?? []).join(", ")}\nOut of scope: ${(scope.out_of_scope ?? []).join(", ") || "nothing named"}${scope.may?.signup && signinHosts(scope).length ? `\nFor sign-up and sign-in only: ${signinHosts(scope).join(", ")}` : ""}\nWorkers send real requests to these hosts until the planner is done or you type /hunt-stop.`))) return;
+    startLong(ctx, which(["hunt", ...args]));
+    say(ctx, "Hunting. It goes on when you close this terminal.");
+  };
   pi.registerCommand("hunt", {
     description: "Start hunting on the current run, e.g. /hunt --workers 4 --rounds 10",
-    handler: async (line, ctx) => {
-      const v = look();
-      if (!v) return say(ctx, "There is no run yet. Make one with /hunt-new.", "warning");
-      if (v.live) return say(ctx, `Run #${v.run.id} is already hunting. Watch it with /hunt-board.`);
-      const args = words(line);
-      const scope = JSON.parse(v.run.scope_json || "{}");
-      if (!(await ctx.ui.confirm(`Hunt on ${v.run.target}?`, `In scope: ${(scope.in_scope ?? []).join(", ")}\nOut of scope: ${(scope.out_of_scope ?? []).join(", ") || "nothing named"}\nWorkers send real requests to these hosts until the planner is done or you type /hunt-stop.`))) return;
-      startLong(ctx, which(["hunt", ...args]));
-      say(ctx, "Hunting. It goes on when you close this terminal.");
-    },
+    handler: async (line, ctx) => startHunt(ctx, line),
   });
 
   pi.registerCommand("hunt-new", {
-    description: "Make a run for a program: name, scope, goal, accounts",
+    description: "Make a run for a program: name, scope or CSV, policy, test accounts",
     handler: async (_line, ctx) => {
-      const ask = async (title: string, hint: string) => (await ctx.ui.input(title, hint))?.trim();
-      const target = await ask("Name of the program", "example");
+      /** Ask until the answer can be used; esc leaves. */
+      const ask = async <T>(title: string, read: (text: string) => T): Promise<T | undefined> => {
+        let text: string | undefined = "";
+        for (;;) {
+          text = await ctx.ui.editor(title, text);
+          if (text === undefined) return undefined;
+          try {
+            return read(text.trim());
+          } catch (e) {
+            say(ctx, e instanceof Error ? e.message : String(e), "error");
+          }
+        }
+      };
+      // A new run never takes over the header and limits that another program's config holds.
+      if (path.resolve(settingsFile()) !== HOME_CONFIG && !open(ctx, HOME_CONFIG, undefined)) return;
+      const target = (await ctx.ui.input("1/4  Program name"))?.trim();
       if (!target) return;
-      const inScope = await ask("Hosts in scope, separated by commas (or the path of a brief in Markdown)", "*.example.com, api.example.net");
-      if (!inScope) return;
-      const args = ["init", "--target", target];
-      if (/\.md$/i.test(inScope)) args.push("--brief", inScope.replace(/^~/, process.env.HOME ?? "~"));
-      else {
-        args.push("--in-scope", inScope);
-        const out = await ask("Hosts out of scope, separated by commas (empty: none)", "blog.example.com");
-        if (out === undefined) return;
-        if (out) args.push("--out-of-scope", out);
-      }
-      const accounts = await ask("File with your own test accounts (empty: none)", "~/targets/example/auth.json");
+      const scope = await ask("2/4  Scope: path of the scope CSV, or hosts (*.example.com api.example.net !blog.example.com)", (t) => ({ raw: t, ...readScope(t) }));
+      if (!scope) return;
+      const policy = await ask("3/4  Program policy: paste the text, or the path of a file (empty: none)", readPolicy);
+      if (policy === undefined) return;
+      const exact = scope.scope.in_scope.find((h) => !h.includes("*"));
+      const accounts = await ask("4/4  Test accounts, optional: one \"login password\" per line, or the path of a file (empty: none)", (t) => {
+        if (!t) return "";
+        if (looksLikePath(t)) {
+          const file = cleanPath(t);
+          if (!loadAccounts(file).length) throw new Error(`no accounts could be read from ${file}`);
+          return file;
+        }
+        const json = accountsFromText(t, exact ? `https://${exact}` : "");
+        const file = path.join(stateDir(), "accounts", `${target.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${Date.now()}.json`);
+        fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(file, json, { mode: 0o600 });
+        return file;
+      });
       if (accounts === undefined) return;
-      if (accounts) args.push("--accounts", accounts.replace(/^~/, process.env.HOME ?? "~"));
-      const blind = await ctx.ui.select("Does the program allow blind XSS payloads that report to your own server?", ["No, or not sure", "Yes"]);
-      if (!blind) return;
-      if (blind === "Yes") args.push("--blind-xss", "on");
-      const r = await command(args);
-      say(ctx, r.text, r.ok ? "info" : "error");
-      if (!r.ok) return;
+      const r = await command(["init", `--target=${target}`, `--scope=${scope.raw}`, ...(policy ? [`--policy=${policy}`] : []), ...(accounts ? [`--accounts=${accounts}`] : [])]);
+      if (!r.ok) return say(ctx, r.text, "error");
       chosen = Number(/run #(\d+)/.exec(r.text)?.[1]) || undefined;
       useScope();
       refresh(ctx);
-      if (await ctx.ui.confirm("Is this scope right? Look for hosts now?", `${r.text}\n\nThis reads recon data and sends one request to each host in scope.`)) startLong(ctx, which(["recon"]));
+      say(ctx, r.text);
+      if (await ctx.ui.confirm("Is this scope right? Look for hosts now?", `In scope: ${scope.scope.in_scope.join(", ")}\nOut of scope: ${(scope.scope.out_of_scope ?? []).join(", ") || "nothing named"}${scope.warnings.map((w) => `\nNote: ${w}`).join("")}\n\nThis reads recon data and sends one request to each host in scope.`)) startLong(ctx, which(["recon"]));
     },
   });
 
-  pi.registerCommand("hunt-board", {
-    description: "Watch the run: checks, findings, questions",
-    handler: async (_line, ctx) => {
-      if (ctx.mode !== "tui") return say(ctx, (await command(which(["status"]))).text);
-      for (;;) {
-        const r = await ctx.ui.custom<BoardResult>((tui, theme, _keys, done) => new Board(tui, theme, done));
-        if (!r) return;
-        if (r.do === "stop") {
-          if (await ctx.ui.confirm("Stop the hunt?", "Checks that already run are finished first.")) say(ctx, (await command(which(["stop"]))).text);
-          continue;
-        }
-        const q = look()?.questions.find((b) => b.id === r.id);
-        const text = q && (await ctx.ui.input(clean(q.question), "your answer"));
-        if (text?.trim()) withDb((db) => answerBlocker(db, r.id, text.trim()));
+  const board = async (ctx: ExtensionContext): Promise<void> => {
+    let tab: Tab = "checks";
+    for (;;) {
+      const r = await ctx.ui.custom<BoardResult>((tui, theme, _keys, done) => new Board(tui, theme, done, tab));
+      if (!r) return;
+      if (r.do === "start" || r.do === "stop") {
+        if (r.do === "start") await startHunt(ctx, "");
+        else if (await ctx.ui.confirm(`Stop the hunt on ${clean(look()?.run.target)}?`, "Checks that already run are finished first.")) say(ctx, (await command(which(["stop"]))).text);
+        continue;
       }
+      tab = "questions";
+      const q = look()?.questions.find((b) => b.id === r.id);
+      const text = q && (await ctx.ui.input(clean(q.question), "your answer"));
+      if (text?.trim()) withDb((db) => answerBlocker(db, r.id, text.trim()));
+    }
+  };
+  /** The hunt the operator names by number or name; without one, the numbered list to choose from. */
+  const pick = async (ctx: ExtensionContext, line: string, title: string): Promise<Hunt | undefined> => {
+    const all = allHunts();
+    if (!all.length) {
+      say(ctx, "There is no run yet. Make one with /hunt-new.", "warning");
+      return undefined;
+    }
+    const rows = all.map((h) => `${h.n}. ${clean(h.run.target)}   ${h.state}, ${h.running} running, ${h.done} done, ${h.waiting} waiting${h.findings ? `, ${h.findings} finding${h.findings > 1 ? "s" : ""}` : ""}${h.questions ? `, ${h.questions} question${h.questions > 1 ? "s" : ""} for you` : ""}${isOnScreen(h) ? "   (on screen)" : ""}`);
+    if (line.trim()) {
+      const hit = findHunt(all, line);
+      if (!hit) say(ctx, `There is no hunt "${clean(line.trim())}". There are:\n${rows.join("\n")}`, "warning");
+      return hit;
+    }
+    const picked = await ctx.ui.select(title, rows);
+    return picked === undefined ? undefined : all[rows.indexOf(picked)];
+  };
+  pi.registerCommand("hunt-board", {
+    description: "Open a hunt and watch it, e.g. /hunt-board 2. Without a number: the list of your hunts",
+    handler: async (line, ctx) => {
+      if (ctx.mode !== "tui") return say(ctx, (await command(which(["status"]))).text);
+      const hunt = await pick(ctx, line, "Open which hunt?");
+      if (hunt && open(ctx, hunt.config, hunt.run.id)) await board(ctx);
+    },
+  });
+
+  /** Save one answer in the ledger; the planner reads it in its next round. */
+  const answerOne = async (ctx: ExtensionContext, id: number, title: string, text = ""): Promise<void> => {
+    const answer = text.trim() || (await ctx.ui.input(title || `Answer for question #${id}`, "your answer"))?.trim();
+    if (!answer) return;
+    let ok = false;
+    try {
+      ok = Boolean(withDb((db) => answerBlocker(db, id, answer)));
+    } catch {
+      ok = false;
+    }
+    say(ctx, ok ? `ANSWER saved for question #${id}; the planner reads it in its next round.` : `question #${id} not found`, ok ? "info" : "error");
+    refresh(ctx);
+  };
+
+  pi.registerCommand("hunt-questions", {
+    description: "List the questions the planner waits for, with their numbers",
+    handler: async (_line, ctx) => {
+      const v = look();
+      if (!v) return say(ctx, "There is no run yet. Make one with /hunt-new.", "warning");
+      if (!v.questions.length) return say(ctx, `Run #${v.run.id}: no open questions for you.`);
+      pi.sendMessage({ customType: "pi-bughunt", content: questionsText(v), display: true }, { triggerTurn: false });
+    },
+  });
+
+  pi.registerCommand("hunt-answer", {
+    description: "Answer a question the planner waits for, e.g. /hunt-answer 8 yes",
+    handler: async (line, ctx) => {
+      const v = look();
+      if (!v) return say(ctx, "There is no run yet. Make one with /hunt-new.", "warning");
+      const m = /^\s*#?(\d+)\s*([\s\S]*)$/.exec(line.trim());
+      if (!m) {
+        if (!v.questions.length) return say(ctx, `Run #${v.run.id}: no open questions for you.`);
+        pi.sendMessage({ customType: "pi-bughunt", content: questionsText(v), display: true }, { triggerTurn: false });
+        return;
+      }
+      const q = v.questions.find((b) => b.id === Number(m[1]));
+      if (!q) return say(ctx, `Question #${m[1]} is not open. /hunt-questions lists the open ones.`, "warning");
+      await answerOne(ctx, q.id, clean(q.question), m[2]);
     },
   });
 
@@ -373,16 +568,34 @@ export default function bughunt(pi: ExtensionAPI) {
   });
 
   pi.registerCommand("hunt-run", {
-    description: "Choose the run to work on, e.g. /hunt-run 2",
+    description: "Switch to another hunt: pick it from the list, or name it, e.g. /hunt-run example",
     handler: async (line, ctx) => {
-      const id = Number(line.trim());
-      const run = id > 0 ? withDb((db) => getRun(db, id)) : undefined;
-      if (!run) return say(ctx, "Which run? /hunt-run NUMBER", "warning");
-      chosen = id;
-      known = undefined;
-      useScope();
-      refresh(ctx);
-      say(ctx, `Run #${id}: ${run.target}`);
+      const hunt = await pick(ctx, line, "Switch to which hunt?");
+      if (hunt && open(ctx, hunt.config, hunt.run.id)) say(ctx, `Now on ${hunt.n}. ${clean(hunt.run.target)}.`);
+    },
+  });
+
+  pi.registerCommand("hunt-rm", {
+    description: "Remove a hunt for good, e.g. /hunt-rm 2. It asks first",
+    handler: async (line, ctx) => {
+      const hunt = await pick(ctx, line, "Remove which hunt?");
+      if (!hunt) return;
+      const name = `${hunt.n}. ${clean(hunt.run.target)}`;
+      if (hunt.state === "hunting" || hunt.state === "stopping") return say(ctx, `${name} is ${hunt.state}. Stop it first (/hunt-board ${hunt.n}, then s) and wait until it says "stopped".`, "warning");
+      // "No" comes first: one enter too many must not delete anything.
+      const yes = "Yes, delete it";
+      const facts = `Run #${hunt.run.id} of ${clean(hunt.run.created_at).slice(0, 10)}: ${hunt.done} checks done, ${hunt.waiting} waiting, ${hunt.findings} finding${hunt.findings === 1 ? "" : "s"}. Its results, answers and evidence files are deleted. This cannot be undone.`;
+      if ((await ctx.ui.select(`Remove ${name} for good?\n${facts}`, ["No, keep it", yes])) !== yes) return;
+      const wasOn = isOnScreen(hunt);
+      if (wasOn && !ctx.isIdle()) return say(ctx, "The model is still working on this hunt. Press esc to stop it first.", "warning");
+      const r = await command(["rm", "--run", String(hunt.run.id), "--force"], hunt.config);
+      if (r.ok && wasOn) {
+        switchTo(HOME_CONFIG, undefined);
+        known = undefined;
+        useScope();
+      }
+      refresh(ctx, true);
+      say(ctx, r.text, r.ok ? "info" : "error");
     },
   });
 
@@ -401,6 +614,7 @@ export default function bughunt(pi: ExtensionAPI) {
       const text = (t: string, isError = false) => ({ isError, content: [{ type: "text" as const, text: t.slice(0, 40_000) }], details: {} });
       const args = params.args.map(String);
       const name = args[0] ?? "status";
+      if (name === "init" && path.resolve(settingsFile()) !== HOME_CONFIG) return text("The hunt on screen has a config of its own, so a new run would get its header. The operator makes a new run with /hunt-new.", true);
       if (!args.length) args.push("status");
       if (!READS.has(name) && !ASKS.has(name)) return text(`"${name}" is not available here. Available: ${[...READS, ...ASKS].join(", ")}`, true);
       const quiet = READS.has(name) && !(name === "dup" && ["add", "rm"].includes(args[1])) || (name === "plan" && args.includes("--dry-run"));

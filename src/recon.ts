@@ -76,6 +76,13 @@ export function exactHosts(scope: ScopeConfig): string[] {
 }
 
 /** One GET / per host (at the address you listed, if it has a port of its own), through the same checks and spacing as every other request. */
+async function runInTurns<T>(items: T[], width: number, job: (item: T) => Promise<unknown>): Promise<void> {
+  const queue = [...items];
+  await Promise.all(Array.from({ length: width }, async () => {
+    for (let item = queue.shift(); item !== undefined; item = queue.shift()) await job(item);
+  }));
+}
+
 export async function probeHosts(hosts: string[], scope: ScopeConfig, o: { runDir: string; urls?: string[]; log?: (line: string) => void }): Promise<{ hosts: FoundHost[]; features: FoundFeature[] }> {
   const out: FoundHost[] = [];
   const features: FoundFeature[] = [];
@@ -83,8 +90,9 @@ export async function probeHosts(hosts: string[], scope: ScopeConfig, o: { runDi
   fs.mkdirSync(evidenceDir, { recursive: true });
   const scopeFile = path.join(evidenceDir, "scope.json");
   fs.writeFileSync(scopeFile, JSON.stringify({ ...scope, max_requests: 2 }), { mode: 0o600 });
-  await Promise.all(
-    hosts.filter((h) => checkHost(h, scope).allowed).map((host) =>
+  const todo = hosts.filter((h) => checkHost(h, scope).allowed);
+  // Five hosts at a time: a whole program at once looks like an attack.
+  await runInTurns(todo, 5, (host) =>
       runWithCellContext({ scopeFile, evidenceDir, cellId: `recon-${host}`, worker: true }, async () => {
         const listed = (o.urls ?? []).map((u) => new URL(u)).find((u) => u.hostname.toLowerCase() === host && u.port);
         let base = listed?.origin ?? `https://${host}`;
@@ -109,7 +117,6 @@ export async function probeHosts(hosts: string[], scope: ScopeConfig, o: { runDi
         });
         features.push(...featuresFromUrls(links.filter((u) => !/\.(?:css|png|jpe?g|svg|ico|woff2?|gif|webp)(?:\?|$)/i.test(u)), scope, "the first page"));
       }),
-    ),
   );
   o.log?.(`probe: ${out.filter((h) => h.status === "live").length} of ${out.length} hosts answer`);
   return { hosts: out, features };

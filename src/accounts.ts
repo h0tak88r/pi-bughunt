@@ -13,7 +13,7 @@ export interface Account {
   fields: Record<string, string>;
 }
 
-const FIELDS = ["login", "client_email", "company_id", "company_domain", "phone", "imei", "device_id", "employee_id", "name"];
+const FIELDS = ["login", "alt_login", "client_email", "company_id", "company_domain", "phone", "imei", "device_id", "employee_id", "name", "username"];
 
 export function loadAccounts(file?: string): Account[] {
   if (!file) return [];
@@ -23,7 +23,8 @@ export function loadAccounts(file?: string): Account[] {
   } catch {
     return [];
   }
-  const out: Account[] = [];
+  // A run's own file adds to the operator's file.
+  const out: Account[] = typeof raw.base === "string" && raw.base !== file ? loadAccounts(raw.base) : [];
   const push = (name: string, e: any) => {
     if (!e || typeof e !== "object" || !e.portal || !e.login || !e.password) return;
     let host = "";

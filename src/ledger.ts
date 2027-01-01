@@ -271,8 +271,37 @@ export function getRun(db: DatabaseSync, id: number): RunRow | undefined {
   return db.prepare("SELECT * FROM runs WHERE id = ?").get(id) as RunRow | undefined;
 }
 
+export function listRuns(db: DatabaseSync): RunRow[] {
+  return db.prepare("SELECT * FROM runs ORDER BY id").all() as unknown as RunRow[];
+}
+
+const RUN_TABLES = ["hosts", "features", "cells", "findings", "rounds", "blockers", "approvals", "blind_payloads"];
+
+/** Remove a run and every row that belongs to it. The files of the run are left to the caller. */
+export function deleteRun(db: DatabaseSync, id: number): Record<string, number> {
+  const removed: Record<string, number> = {};
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    for (const t of RUN_TABLES) {
+      const res = db.prepare(`DELETE FROM ${t} WHERE run_id = ?`).run(id);
+      removed[t] = Number(res.changes ?? 0);
+    }
+    const res = db.prepare("DELETE FROM runs WHERE id = ?").run(id);
+    removed.runs = Number(res.changes ?? 0);
+    db.exec("COMMIT");
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+  return removed;
+}
+
 export function updateRunStatus(db: DatabaseSync, id: number, status: string, ended = false): void {
   db.prepare("UPDATE runs SET status = ?, ended_at = CASE WHEN ? = 1 THEN ? ELSE ended_at END WHERE id = ?").run(status, ended ? 1 : 0, nowIso(), id);
+}
+
+export function setBrief(db: DatabaseSync, runId: number, file: string): void {
+  db.prepare("UPDATE runs SET brief_path = ? WHERE id = ?").run(file, runId);
 }
 
 export function setRunScope(db: DatabaseSync, id: number, scopeJson: string): void {
@@ -356,7 +385,8 @@ export function insertDreamCells(
         break;
       }
     }
-    if (!ref) continue;
+    // A sign-up is never repeated from an idea: each one makes accounts on the target.
+    if (!ref || ref.cls === "signup") continue;
     const quotes = (idea.evidence ?? []).map((e) => `"${String(e.quote).replace(/\s+/g, " ").slice(0, 180)}" (${e.test})`).join(" ; ");
     const hint = `[dreamer:${idea.kind}] ${String(idea.text).replace(/\s+/g, " ").slice(0, 600)} | grounded in ${quotes}`;
     if (existingHints.has(hint) || findHint.get(runId, hint)) continue;
@@ -410,7 +440,7 @@ export function setDoing(db: DatabaseSync, id: number, text: string | null): voi
 
 /** Finished checks that only lacked an allowance: the planner may give them one more try. */
 export function listRetryable(db: DatabaseSync, runId: number): CellRow[] {
-  return listCells(db, runId, "done").filter((c) => (c.verdict === "blocked" || c.verdict === "partial") && /\ballowance\b/i.test(c.need ?? "") && !c.tries);
+  return listCells(db, runId, "done").filter((c) => c.cls !== "signup" && (c.verdict === "blocked" || c.verdict === "partial") && /\ballowance\b/i.test(c.need ?? "") && !c.tries);
 }
 
 export function reopenCell(db: DatabaseSync, id: number): void {

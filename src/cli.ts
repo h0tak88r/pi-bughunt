@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -5,6 +6,8 @@ import {
   addApproval,
   addFinding,
   createRun,
+  deleteRun,
+  setBrief,
   finishCell,
   getBlocker,
   getCell,
@@ -12,6 +15,7 @@ import {
   insertDreamCells,
   latestRun,
   listApprovals,
+  listRuns,
   answerBlocker,
   listBlind,
   listBlockers,
@@ -34,16 +38,20 @@ import {
 } from "./ledger.ts";
 import { checkHost, dbPath, stateDir, type Allowance, type ScopeConfig } from "./scope.ts";
 import { scopeFromBrief } from "./brief.ts";
+import { readPolicy, readScope } from "./program.ts";
 import { killBrowsers } from "./browser.ts";
 import { blindMissing, pollBlind } from "./blind.ts";
 import { exactHosts, featuresFromUrls, probeHosts, readHostsFile, reconRootsFromScope, toolInventory, toolRecon } from "./recon.ts";
+import { allHunts, findHunt, withConfig } from "./hunts.ts";
+import { killMcp } from "./mcp.ts";
 import { isRunStopped, liveLoop } from "./runs.ts";
-import { effortFor, researchHeader, saveSetting, settings, settingsFile } from "./settings.ts";
+import { activeProfileName, effortFor, profileNames, rawSettings, removeProfile, researchHeader, saveProfile, saveSetting, settings, settingsFile, type ProfileSpec } from "./settings.ts";
+import { autoAnswer } from "./permissions.ts";
 import { applyAsmPlan, fetchAsmCorpus, parseAsmCorpus, previewAsmApply } from "./asmrecon.ts";
 import { applyMatrix, CLASS_BY_ID } from "./matrix.ts";
 import { clampAllowance, permitted, runPlannerRound } from "./planner.ts";
 import { runDreamRound, type DreamResult } from "./dreamer.ts";
-import { runCellWorker, runDirFor, scopeFromRun } from "./worker.ts";
+import { evidenceRootFor, runCellWorker, runDirFor, scopeFromRun } from "./worker.ts";
 import { runValidator } from "./validator.ts";
 import { runPool } from "./pool.ts";
 import { addDupRule, formatDupRule, listDupRules, reconcileDuplicates, removeDupRule } from "./dedup.ts";
@@ -53,6 +61,7 @@ import { loadAccounts } from "./accounts.ts";
 import { listKnown, matchKnown, saveKnown } from "./known.ts";
 import { endpointsOf } from "./notes.ts";
 import { addAccountHosts, dropSilentHosts, parkHopeless } from "./preflight.ts";
+import { runSignup, SIGNUP, signupMissing, useRunAccounts } from "./signup.ts";
 import { runPractice } from "./practice.ts";
 import { createDashboardServer } from "./dashboard.ts";
 
@@ -150,26 +159,31 @@ const onOff = (flags: Parsed["flags"], key: string): boolean | undefined => {
   throw new Error(`--${key} takes on or off`);
 };
 
-function applyMay(scope: ScopeConfig, flags: Parsed["flags"]): void {
+function applyMay(scope: ScopeConfig, flags: Parsed["flags"], signupDefault = false): void {
   const script = onOff(flags, "scripts");
   const blind = onOff(flags, "blind-xss");
-  scope.may = { script: script ?? scope.may?.script ?? true, blind_xss: blind ?? scope.may?.blind_xss ?? false };
+  scope.may = { script: script ?? scope.may?.script ?? true, blind_xss: blind ?? scope.may?.blind_xss ?? false, signup: onOff(flags, "signup") ?? scope.may?.signup ?? signupDefault };
 }
 
 async function cmdInit(db: DatabaseSync, parsed: Parsed): Promise<void> {
   const list = (key: string) => (Array.isArray(parsed.flags[key]) ? (parsed.flags[key] as string[]) : undefined);
   const rawBrief = strFlag(parsed.flags, "brief", "");
+  const rawScope = strFlag(parsed.flags, "scope", "");
+  if (rawScope && (rawBrief || list("in-scope"))) throw new Error("--scope replaces --in-scope and --brief; use one of them");
+  const given_scope = rawScope ? readScope(rawScope) : undefined;
+  const policy = readPolicy(strFlag(parsed.flags, "policy", ""));
+  if (policy && rawBrief) throw new Error("the brief is the policy here; use --brief or --policy");
   const target = strFlag(parsed.flags, "target", "") || (rawBrief ? path.basename(path.dirname(path.resolve(rawBrief))) : (list("in-scope")?.[0] ?? "").replace(/^\*\./, ""));
-  if (!target) throw new Error("name the program: pi-bughunt init --target NAME --in-scope '*.example.com' (or --brief FILE)");
+  if (!target) throw new Error("name the program: pi-bughunt init --target NAME --in-scope '*.example.com' (or --scope FILE.csv)");
   const goal = strFlag(parsed.flags, "goal", DEFAULT_GOAL);
   const briefPath = rawBrief ? path.resolve(rawBrief) : "";
   if (briefPath && !(fs.existsSync(briefPath) && fs.statSync(briefPath).isFile())) throw new Error(`brief not found: ${briefPath}`);
-  const scope: ScopeConfig = briefPath ? scopeFromBrief(briefPath) : { in_scope: [], out_of_scope: [], third_party: [], max_requests: 10, min_interval_ms: 2000 };
+  const scope: ScopeConfig = given_scope ? given_scope.scope : briefPath ? scopeFromBrief(briefPath) : { in_scope: [], out_of_scope: [], third_party: [], max_requests: 10, min_interval_ms: 2000 };
   if (list("in-scope")) scope.in_scope = list("in-scope")!;
   if (list("out-of-scope")) scope.out_of_scope = [...new Set([...(scope.out_of_scope ?? []), ...list("out-of-scope")!])];
   if (list("third-party")) scope.third_party = list("third-party")!;
   if (list("test-hosts")) scope.test_hosts = list("test-hosts")!;
-  applyMay(scope, parsed.flags);
+  applyMay(scope, parsed.flags, Boolean(settings().signup?.email));
   const given = strFlag(parsed.flags, "accounts", "");
   const accountsFile = given ? path.resolve(given) : briefPath ? path.join(path.dirname(briefPath), "auth.json") : "";
   if (given && !loadAccounts(accountsFile).length) throw new Error(`no accounts could be read from ${accountsFile}`);
@@ -177,24 +191,31 @@ async function cmdInit(db: DatabaseSync, parsed: Parsed): Promise<void> {
   if (!scope.in_scope.length) throw new Error(`no in-scope hosts ${briefPath ? `could be read from ${briefPath}` : "given"}; pass --in-scope a,b`);
   const program = strFlag(parsed.flags, "program", target);
   const runId = createRun(db, { target, program, goal, brief_path: briefPath, scope_json: JSON.stringify(scope) });
+  if (policy || given_scope?.notes.length) {
+    const file = path.join(runDirFor(runId), "POLICY.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `# ${program}\n\n${given_scope?.notes.length ? `## Assets\n${given_scope.notes.join("\n")}\n\n` : ""}${policy ? `## Policy\n${policy}\n` : ""}`, { mode: 0o600 });
+    setBrief(db, runId, file);
+  }
   const run = getRun(db, runId)!;
   writeScopeFile(run, scope);
   console.log(`INIT run #${runId} target=${target} program=${program}`);
   console.log(`  goal: ${goal}`);
-  console.log(`  brief: ${briefPath || "(none)"}`);
+  console.log(`  policy: ${run.brief_path || "(none: the team knows only the scope)"}`);
   console.log(`  in scope: ${scope.in_scope.join(", ")}`);
   console.log(`  out of scope: ${(scope.out_of_scope ?? []).join(", ") || "(nothing named)"}`);
   console.log(`  third party, never tested: ${(scope.third_party ?? []).join(", ") || "(none)"}`);
-  printSafety(scope);
+  for (const w of given_scope?.warnings ?? []) console.log(`  NOTE: ${w}`);
+  printSafety(scope, run);
   console.log(`  requests: one at a time per host, ${scope.min_interval_ms} ms apart, ${scope.max_requests} per check; header ${researchHeader().name}: ${researchHeader().value}`);
   console.log(`  ledger: ${dbPath()}`);
   console.log(`Check the scope above against the program's page. Next: pi-bughunt recon`);
 }
 
-function printSafety(scope: ScopeConfig): void {
+function printSafety(scope: ScopeConfig, run: RunRow): void {
   console.log(`  test hosts: ${(scope.test_hosts ?? []).join(", ") || "(none: every host is treated as production)"}`);
   const accounts = loadAccounts(scope.accounts_file);
-  console.log(`  our accounts: ${accounts.map((a) => `${a.name}@${a.host}`).join(", ") || "(none)"}`);
+  console.log(`  our accounts: ${accounts.map((a) => `${a.name}@${a.host}`).join(", ") || `(none; ${signupMissing(run, scope) ? `sign-up by a worker: no, ${signupMissing(run, scope)}` : "a worker signs up two of ours if the policy allows it"})`}`);
   console.log(`  the planner may hand out: scripts ${scope.may?.script === false ? "off" : "on"}, blind XSS ${scope.may?.blind_xss ? "on" : "off"}`);
 }
 
@@ -210,10 +231,11 @@ function cmdScope(db: DatabaseSync, parsed: Parsed): void {
   }
   applyMay(scope, parsed.flags);
   setRunScope(db, run.id, JSON.stringify(scope));
+  useRunAccounts(db, run, scope);
   writeScopeFile(run, scope);
   console.log(`SCOPE run #${run.id} target=${run.target}`);
   console.log(`  in scope: ${(scope.in_scope ?? []).join(", ")}`);
-  printSafety(scope);
+  printSafety(scope, run);
 }
 
 /** The operator's yes for one real record on production. */
@@ -307,14 +329,18 @@ async function cmdRecon(db: DatabaseSync, parsed: Parsed): Promise<void> {
   }
   const listed = hostsFile ? readHostsFile(hostsFile) : { hosts: [], urls: [] };
   const known = new Set(listHosts(db, run.id).filter((h) => h.status === "live").map((h) => h.host));
-  const probe = [...new Set([...exactHosts(scope), ...listed.hosts])].filter((h) => checkHost(h, scope).allowed && !known.has(h));
+  // A source that only names hosts (AutoAR without crawl data) leaves nothing to test: take a first look at those.
+  const seen = new Set(listFeatures(db, run.id).map((f) => f.host));
+  const bare = [...known].filter((h) => !seen.has(h));
+  const probe = [...new Set([...[...exactHosts(scope), ...listed.hosts].filter((h) => !known.has(h)), ...bare])].filter((h) => checkHost(h, scope).allowed);
   const dropped = listed.hosts.filter((h) => !checkHost(h, scope).allowed);
   if (dropped.length) console.log(`  not in scope, left out: ${dropped.slice(0, 10).join(", ")}${dropped.length > 10 ? ` and ${dropped.length - 10} more` : ""}`);
   if (dryRun) console.log(`  would send one GET / to: ${probe.join(", ") || "(no host)"}`);
   else {
     if (probe.length) {
       const res = await probeHosts(probe, scope, { runDir: runDirFor(run.id), urls: listed.urls, log: (l) => console.log(`  ${l}`) });
-      for (const h of res.hosts) upsertHost(db, run.id, { ...h, tech: h.tech || null });
+      const before = new Map(listHosts(db, run.id).map((h) => [h.host, h]));
+      for (const h of res.hosts) upsertHost(db, run.id, { ...h, ip: before.get(h.host)?.ip, tech: h.tech || before.get(h.host)?.tech || null });
       for (const f of res.features) upsertFeature(db, run.id, f);
     }
     for (const f of featuresFromUrls(listed.urls, scope, "your list")) upsertFeature(db, run.id, f);
@@ -458,6 +484,15 @@ async function processCell(
     return { blocked: true };
   }
   console.log(`WORKER cell #${fresh.id}: ${fresh.host} :: ${fresh.feature} :: ${fresh.cls}`);
+  if (fresh.cls === SIGNUP) {
+    const s = await runSignup({ db, dbPath: file, run, scope, briefPath: run.brief_path, briefText }, fresh);
+    finishCell(db, fresh.id, { state: "done", verdict: s.saved.length > 1 ? "confirmed" : s.saved.length ? "partial" : "blocked" });
+    printWorkerOutcome(s.outcome);
+    console.log(`  ACCOUNTS on ${fresh.host}: ${s.saved.length ? `${s.saved.join(" and ")} registered and signed in` : "none"}`);
+    if (s.saved.length) await addAccountHosts(db, run, scope);
+    if (s.question) await notify(`[pi-bughunt] new blocker (run #${run.id}): ${s.question}`);
+    return {};
+  }
   const outcome = await runCellWorker({ db, dbPath: file, run, scope, briefPath: run.brief_path, briefText }, fresh);
   printWorkerOutcome(outcome);
   if (outcome.verdict === "confirmed") {
@@ -521,10 +556,226 @@ async function cmdBlind(db: DatabaseSync, parsed: Parsed): Promise<void> {
 }
 
 function cmdAnswer(db: DatabaseSync, parsed: Parsed): void {
+  if (boolFlag(parsed.flags, "auto")) {
+    // Sweep the open questions of the run: the ones that only ask permission are answered yes at once.
+    const run = resolveRun(db, parsed.flags);
+    let done = 0;
+    for (const b of listBlockers(db, run.id)) {
+      if (b.status === "closed" || b.status === "answered") continue;
+      const a = autoAnswer(b.question);
+      if (a && answerBlocker(db, b.id, a)) {
+        done++;
+        console.log(`ANSWERED #${b.id} automatically (permission): ${b.question.slice(0, 100)}`);
+      }
+    }
+    console.log(`AUTO answer: ${done} permission question(s) answered on run #${run.id}`);
+    return;
+  }
   const id = Number(parsed.positional[0]);
   const text = parsed.positional.slice(1).join(" ").trim();
-  if (!(id > 0) || !text) throw new Error('usage: pi-bughunt answer NUMBER "your answer"');
+  if (!(id > 0) || !text) throw new Error('usage: pi-bughunt answer NUMBER "your answer" | answer --auto');
   console.log(answerBlocker(db, id, text) ? `ANSWER saved for question #${id}; the planner reads it in its next round` : `question #${id} not found`);
+}
+
+function dirSize(dir: string): number {
+  let total = 0;
+  try {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) total += dirSize(p);
+      else if (e.isFile()) total += fs.statSync(p).size;
+    }
+  } catch {
+    /* missing folder counts as empty */
+  }
+  return total;
+}
+
+function humanBytes(n: number): string {
+  if (n >= 1 << 30) return `${(n / (1 << 30)).toFixed(1)} GB`;
+  if (n >= 1 << 20) return `${(n / (1 << 20)).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+  return `${n} B`;
+}
+
+function runDisk(runId: number): number {
+  return dirSize(runDirFor(runId)) + dirSize(evidenceRootFor(runId));
+}
+
+/** Every run in the ledger with what it holds and how much disk it takes. */
+function cmdRuns(db: DatabaseSync): void {
+  const runs = listRuns(db);
+  if (!runs.length) {
+    console.log("no runs in the ledger");
+    return;
+  }
+  console.log(`#    target                       program                      status    created     cells findings disk`);
+  for (const r of runs) {
+    const cells = Number((db.prepare("SELECT COUNT(*) AS c FROM cells WHERE run_id = ?").get(r.id) as { c: number }).c);
+    const findings = Number((db.prepare("SELECT COUNT(*) AS c FROM findings WHERE run_id = ?").get(r.id) as { c: number }).c);
+    console.log(
+      `${String(r.id).padEnd(4)} ${String(r.target ?? "").slice(0, 28).padEnd(28)} ${String(r.program ?? "").slice(0, 28).padEnd(28)} ${String(r.status ?? "").padEnd(9)} ${String(r.created_at ?? "").slice(0, 10)} ${String(cells).padStart(5)} ${String(findings).padStart(8)}  ${humanBytes(runDisk(r.id))}`,
+    );
+  }
+  console.log(`\nremove: pi-bughunt rm --run N | rm --stopped | rm --all  (add --force for an active run)`);
+}
+
+/** The hunts of every config, as the terminal's home screen numbers them. */
+function printHunts(): void {
+  console.log("\nall hunts (add --hunt NUMBER or --hunt NAME to any command):");
+  for (const h of allHunts()) console.log(`${String(h.n).padStart(3)}  ${h.run.target.slice(0, 28).padEnd(28)} ${h.state.padEnd(9)} ${h.running} running, ${h.done} done, ${h.waiting} waiting, ${h.findings} findings, ${h.questions} questions`);
+}
+
+/** Every open question of every hunt (or of one), in full, with the command that answers it. */
+function cmdQuestions(only: string | undefined): void {
+  const all = allHunts();
+  const one = only === undefined ? undefined : findHunt(all, only);
+  let n = 0;
+  for (const h of one ? [one] : all) {
+    if (!h.questions) continue;
+    const open = withConfig(h.config, () => {
+      const db = openDb(dbPath());
+      try {
+        return listBlockers(db, h.run.id).filter((b) => b.status === "open");
+      } finally {
+        db.close();
+      }
+    });
+    console.log(`${h.n}. ${h.run.target} waits for ${open.length} answer${open.length === 1 ? "" : "s"}:`);
+    for (const b of open) {
+      n++;
+      console.log(`\n#${b.id}${b.cell_id ? ` (cell ${b.cell_id})` : ""}  ${b.question.replace(/\s+/g, " ").trim()}\n    pi-bughunt answer ${b.id} "..." --hunt ${h.n}`);
+    }
+    console.log("");
+  }
+  if (!n) console.log("no open questions");
+}
+
+const IN_BACKGROUND = new Set(["hunt", "run", "recon", "plan", "practice", "dream", "serve"]);
+
+/** Start the command as a process of its own: it goes on when the app or terminal that started it closes. */
+function startInBackground(argv: string[]): void {
+  const dir = path.join(stateDir(), "logs");
+  fs.mkdirSync(dir, { recursive: true });
+  const log = path.join(dir, `${argv[0]}-${new Date().toISOString().replace(/[:.]/g, "-")}.log`);
+  const fd = fs.openSync(log, "w", 0o600);
+  const child = spawn(process.execPath, ["--no-warnings", path.resolve(import.meta.dirname, "..", "bin", "pi-bughunt.mjs"), ...argv], { detached: true, stdio: ["ignore", fd, fd] });
+  fs.closeSync(fd);
+  child.unref();
+  console.log(`STARTED in the background (process ${child.pid}): pi-bughunt ${argv.join(" ")}\n  output: ${log}`);
+}
+
+/** Remove runs: their rows in the ledger, their run folder and their evidence. */
+function cmdRm(db: DatabaseSync, parsed: Parsed): void {
+  const all = listRuns(db);
+  const ids: number[] = [];
+  const one = Number(strFlag(parsed.flags, "run", ""));
+  if (Number.isFinite(one) && one > 0) {
+    if (!getRun(db, one)) throw new Error(`no run #${one} in the ledger; pi-bughunt runs lists them`);
+    ids.push(one);
+  } else if (boolFlag(parsed.flags, "stopped")) ids.push(...all.filter((r) => r.status !== "active").map((r) => r.id));
+  else if (boolFlag(parsed.flags, "all")) ids.push(...all.map((r) => r.id));
+  else throw new Error("usage: pi-bughunt rm --run N [--force] | rm --stopped [--force] | rm --all [--force]");
+  if (!ids.length) {
+    console.log("nothing to remove");
+    return;
+  }
+  const force = boolFlag(parsed.flags, "force") || boolFlag(parsed.flags, "yes");
+  const kept: number[] = [];
+  for (const id of ids) {
+    const run = getRun(db, id);
+    if (!run) continue;
+    if (run.status === "active" && !force) {
+      kept.push(id);
+      continue;
+    }
+    const pid = liveLoop(id);
+    if (pid) throw new Error(`run #${id} (${run.target}) is being worked on (process ${pid}); stop it first and wait until it ends`);
+    const dirs = [runDirFor(id), evidenceRootFor(id)];
+    const freed = dirs.reduce((n, d) => n + dirSize(d), 0);
+    const removed = deleteRun(db, id);
+    for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+    const counts = Object.entries(removed)
+      .filter(([, n]) => n)
+      .map(([k, n]) => `${k} ${n}`)
+      .join(", ");
+    console.log(`REMOVED run #${id} (${run.target}): ${counts}; folders ${humanBytes(freed)}`);
+  }
+  if (kept.length) console.log(`kept, still active (add --force to remove it anyway): ${kept.map((n) => `#${n}`).join(", ")}`);
+}
+
+/** Named sets of models and effort: list, use, save, rm. */
+function cmdProfile(parsed: Parsed): void {
+  const [sub, name, ...rest] = parsed.positional;
+  const raw = rawSettings();
+  const active = activeProfileName();
+  const show = (n: string): string => {
+    const p = raw.profiles?.[n] ?? {};
+    const m = p.models ?? {};
+    const effort = p.effort && Object.keys(p.effort).length ? ` | effort ${Object.entries(p.effort).map(([k, v]) => `${k} ${v}`).join(", ")}` : "";
+    return `${n === active ? "*" : " "} ${n}: worker ${m.worker ?? "-"} | planner ${(m.planner ?? []).join(" -> ") || "-"} | dreamer ${(m.dreamer ?? []).join(" -> ") || "-"}${effort}`;
+  };
+  if (!sub || sub === "list") {
+    const names = profileNames();
+    if (!names.length) console.log("no profiles saved");
+    for (const n of names) console.log(show(n));
+    console.log(active ? `\nin use: ${active} (PI_BUGHUNT_PROFILE or --profile wins for one command)` : "\nin use: none, the top-level models and effort are used");
+    return;
+  }
+  if (sub === "use" || sub === "on") {
+    if (!name) throw new Error("usage: pi-bughunt profile use NAME | profile use off");
+    if (/^(off|none|default)$/i.test(name)) {
+      saveSetting("profile", "");
+      console.log("profile cleared: the top-level models and effort are used");
+      return;
+    }
+    if (!raw.profiles?.[name]) throw new Error(`no profile "${name}"; have: ${profileNames().join(", ") || "none"}`);
+    saveSetting("profile", name);
+    console.log(`profile in use: ${name}`);
+    console.log(show(name));
+    return;
+  }
+  if (sub === "save") {
+    if (!name) throw new Error("usage: pi-bughunt profile save NAME [worker=MODEL] [planner=M1,M2] [dreamer=M1,M2] [effort=role:level,...]");
+    const spec: ProfileSpec = {};
+    const effort: Record<string, string> = {};
+    for (const kv of rest) {
+      const i = kv.indexOf("=");
+      if (i < 0) throw new Error(`"${kv}": write name=value`);
+      const k = kv.slice(0, i);
+      const v = kv.slice(i + 1);
+      if (k === "worker") spec.worker = v;
+      else if (k === "planner" || k === "dreamer") spec[k] = v.split(",").map((s) => s.trim()).filter(Boolean);
+      else if (k === "effort") {
+        for (const part of v.split(",")) {
+          const [role, level] = part.split(":");
+          if (!role || !level) throw new Error(`"${part}": write role:level, for example planner:high`);
+          effort[role.trim()] = level.trim();
+        }
+      } else throw new Error(`unknown field ${k}: worker, planner, dreamer or effort`);
+    }
+    if (!rest.length) {
+      // Copy what the file holds now, so a profile can be saved before changing the top-level settings.
+      const models = raw.models ?? {};
+      spec.worker = models.worker;
+      spec.planner = models.planner;
+      spec.dreamer = models.dreamer;
+      if (raw.effort && Object.keys(raw.effort).length) spec.effort = raw.effort;
+    }
+    if (Object.keys(effort).length) spec.effort = { ...(spec.effort ?? {}), ...effort };
+    saveProfile(name, spec);
+    console.log(`saved profile ${name}`);
+    console.log(show(name).replace(/^\*/, " "));
+    return;
+  }
+  if (sub === "rm" || sub === "remove" || sub === "delete") {
+    if (!name) throw new Error("usage: pi-bughunt profile rm NAME");
+    if (!raw.profiles?.[name]) throw new Error(`no profile "${name}"; have: ${profileNames().join(", ") || "none"}`);
+    removeProfile(name);
+    console.log(`removed profile ${name}`);
+    return;
+  }
+  throw new Error(`unknown: profile ${sub} (use list, use, save or rm)`);
 }
 
 function cmdConfig(parsed: Parsed): void {
@@ -536,12 +787,14 @@ function cmdConfig(parsed: Parsed): void {
   const shown = { ...settings(), ...(settings().discord_webhook ? { discord_webhook: "(set)" } : {}) };
   console.log(`${settingsFile()}\n${JSON.stringify(shown, null, 2)}`);
   console.log(`Effort in use: ${(["chat", "planner", "dreamer", "worker", "script_worker", "validator"] as const).map((r) => `${r} ${effortFor(r) ?? "(as in Pi)"}`).join(", ")}`);
-  console.log("Names: header.name, header.value, user_agent, models.worker, models.planner, models.dreamer, effort.(chat|planner|dreamer|worker|script_worker|validator), autoar.url, autoar.token_file, autoar.platform, discord_webhook, skills_dirs, state_dir, recon.ssh, recon.ssh_key, python");
+  console.log("Names: header.name, header.value, user_agent, models.worker, models.planner, models.dreamer, effort.(chat|planner|dreamer|worker|script_worker|validator), profile, profiles.NAME.models.(worker|planner|dreamer), profiles.NAME.effort.ROLE, autoar.url, autoar.token_file, autoar.platform, discord_webhook, signup.email, signup.fallback_email, signup.mail_command, skills_dirs, state_dir, recon.ssh, recon.ssh_key, python, mcp.files, mcp.allow, mcp.deny, captcha.api_key, captcha.api_key_file, browser.chrome, browser.operator_context, browser.background_window");
+  console.log(`Profile in use: ${activeProfileName() || "(none)"} — saved: ${profileNames().join(", ") || "none"}`);
 }
 
 async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run" | "hunt"): Promise<void> {
   const file = dbPath();
   const scope = scopeFromRun(run);
+  useRunAccounts(db, run, scope);
   const briefText = run.brief_path && fs.existsSync(run.brief_path) ? fs.readFileSync(run.brief_path, "utf8") : "";
   const workers = clampWorkers(numFlag(parsed.flags, "workers", mode === "hunt" ? 4 : 1));
   const maxRounds = Math.max(1, Math.floor(numFlag(parsed.flags, "rounds", mode === "hunt" ? 10 : 1)));
@@ -659,6 +912,9 @@ async function startLoop(db: DatabaseSync, parsed: Parsed, mode: "run" | "hunt")
   fs.mkdirSync(path.dirname(lock), { recursive: true });
   fs.writeFileSync(lock, String(process.pid));
   try {
+    // Nothing else works on this run: a check that still says "running" lost its process.
+    const lost = resetRunningCells(db, run.id);
+    if (lost) console.log(`${lost} check(s) were cut off last time; they are back in the queue`);
     if (run.status === "stopped") {
       updateRunStatus(db, run.id, "active");
       console.log(`run #${run.id} was stopped; it starts again`);
@@ -775,9 +1031,11 @@ function usage(): void {
 Usage: pi-bughunt [command] [options]      without a command: the terminal chat
 
 A run
-  init --target NAME --in-scope '*.example.com,api.example.net' [--out-of-scope a,b] [--brief FILE]
+  init --target NAME --scope SCOPE.csv|'*.example.com api.example.net !blog.example.com' [--policy FILE|TEXT]
        [--goal "..."] [--test-hosts a,b] [--accounts FILE] [--scripts on|off] [--blind-xss on|off]
-       make a run. The scope comes from --in-scope or from the headings "In scope" and "Out of scope" of the brief
+       [--signup on|off]  without accounts, a worker signs up two (needs the setting signup.email)
+       make a run. The CSV is the scope export of the program's page; ! marks a host out of scope.
+       Also: --in-scope a,b --out-of-scope a,b, or --brief FILE.md with the headings "In scope" and "Out of scope"
   recon [--source auto|autoar|tools|hosts] [--hosts FILE] [--dry-run]
        find hosts and features: AutoAR's data, subfinder/httpx/katana, or one GET / per named host
   plan [--dry-run]                 build the list of checks and ask the planner; --dry-run asks no model
@@ -787,9 +1045,14 @@ A run
        a small round, or only the checks you name and what they may do
   status [--json] | serve [--port 4790] | stop
        the ledger as text, as a local web page, or stop starting new checks
+  runs                            every run in the ledger: cells, findings and disk it takes; then the hunts of all configs
+  rm --run N [--force] | rm --stopped [--force] | rm --all [--force]
+       remove a run: its rows in the ledger, its run folder and its evidence. An active run needs --force
 
 Your decisions
+  questions                       every open question of every hunt, in full
   answer NUMBER "..."              answer a question of the planner
+  answer --auto                    answer every open question that only asks permission (permissions.skip, on by default)
   scope [--test-hosts a,b] [--accounts FILE] [--scripts on|off] [--blind-xss on|off]
        hosts that are test systems, our own accounts, and what the planner may hand out
   allow --host HOST --ids 1[,2] [--cell N] --reason "..." | allow | allow rm N
@@ -803,15 +1066,64 @@ More
   dream                            ask the dreamer for ideas from the workers' answers
   sync [--outbox] | notify "..."   send results to AutoAR, a message to Discord
   config [set NAME VALUE | unset NAME]
-  selftest [--offline] [--verbose] [--only core|safety|scripts|browser|run]
+  profile [list] | profile use NAME|off
+  profile save NAME [worker=MODEL] [planner=M1,M2] [dreamer=M1,M2] [effort=role:level,...]
+       named sets of models and effort. "profile save NAME" with no field copies what the file has now
+  profile rm NAME
+       every command takes --profile NAME for one command (or PI_BUGHUNT_PROFILE=NAME in the environment)
+  selftest [--offline] [--verbose] [--only core|safety|scripts|browser|run|signup]
        checks on this machine; --offline uses no model
   practice [TASK]                  real workers against a local server with 4 bugs and 4 fakes
 
-Most commands take --run N; without it the newest run is used.
+Most commands take --run N; without it the newest run is used. --hunt NUMBER or --hunt NAME picks a hunt of any
+config (pi-bughunt runs lists them) and uses that config. --background lets hunt, run, recon, plan, practice, dream
+and serve go on when this terminal or app closes, and prints where the output is.
 Environment: PI_BUGHUNT_CONFIG, PI_BUGHUNT_STATE_DIR, PI_BUGHUNT_DB, PI_BUGHUNT_NODE`);
 }
 
 async function main(argv: string[]): Promise<number> {
+  // --profile NAME picks the profile for this command only (the setting profile is the default).
+  const argvRest: string[] = [];
+  let huntName: string | undefined;
+  let background = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--profile") {
+      const v = argv[i + 1];
+      if (!v) throw new Error("--profile needs a name; pi-bughunt profile list shows them");
+      process.env.PI_BUGHUNT_PROFILE = v;
+      i++;
+      continue;
+    }
+    if (a.startsWith("--profile=")) {
+      process.env.PI_BUGHUNT_PROFILE = a.slice("--profile=".length);
+      continue;
+    }
+    if (a === "--hunt" || a.startsWith("--hunt=")) {
+      huntName = a === "--hunt" ? argv[++i] : a.slice("--hunt=".length);
+      if (!huntName) throw new Error("--hunt needs a number or a name; pi-bughunt runs lists them");
+      continue;
+    }
+    if (a === "--background") {
+      background = true;
+      continue;
+    }
+    argvRest.push(a);
+  }
+  argv = argvRest;
+  if (huntName !== undefined) {
+    // The hunt's config comes with it: its ledger, header and limits.
+    const hunt = findHunt(allHunts(), huntName);
+    if (!hunt) throw new Error(`no hunt "${huntName}"; pi-bughunt runs lists them`);
+    if (argv[0] === "init" || argv.includes("--run")) throw new Error("--hunt names an existing hunt; leave out --run, and do not use it with init");
+    if (argv[0] !== "questions") process.env.PI_BUGHUNT_CONFIG = hunt.config;
+    if (argv.length && argv[0] !== "chat" && argv[0] !== "questions") argv.push("--run", String(hunt.run.id));
+  }
+  if (background) {
+    if (!IN_BACKGROUND.has(argv[0])) throw new Error(`--background works with ${[...IN_BACKGROUND].join(", ")}`);
+    startInBackground(argv);
+    return 0;
+  }
   // No command: the terminal chat. Options without a command (-p "...", --model ...) are Pi's own.
   const first = argv[0] ?? "";
   if (first === "chat" || !argv.length || (first.startsWith("-") && !["--help", "-h"].includes(first))) {
@@ -824,6 +1136,14 @@ async function main(argv: string[]): Promise<number> {
   }
   if (parsed.command === "config") {
     cmdConfig(parsed);
+    return 0;
+  }
+  if (parsed.command === "profile") {
+    cmdProfile(parsed);
+    return 0;
+  }
+  if (parsed.command === "questions") {
+    cmdQuestions(huntName);
     return 0;
   }
   if (parsed.command === "practice") return runPractice(parsed.positional[0]);
@@ -885,6 +1205,13 @@ async function main(argv: string[]): Promise<number> {
       case "stop":
         cmdStop(db, parsed);
         return 0;
+      case "runs":
+        cmdRuns(db);
+        printHunts();
+        return 0;
+      case "rm":
+        cmdRm(db, parsed);
+        return 0;
       default:
         console.error(`unknown command: ${parsed.command}`);
         usage();
@@ -903,9 +1230,11 @@ export async function start(argv: string[]): Promise<void> {
   try {
     process.exitCode = await main(argv);
     killBrowsers();
+    killMcp();
   } catch (e) {
     console.error(`pi-bughunt: ${e instanceof Error ? e.message : String(e)}`);
     process.exitCode = 1;
     killBrowsers();
+    killMcp();
   }
 }

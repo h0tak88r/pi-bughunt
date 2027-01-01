@@ -26,6 +26,8 @@ export interface Settings {
   effort?: Partial<Record<EffortRole, string>>;
   /** Optional: an AutoAR server (known bugs, recon data, blind XSS, sync). */
   autoar?: { url: string; token_file?: string; platform?: string };
+  /** Optional: how to make test accounts when a run has none. email: your own address, each account gets its own +tag. fallback_email: a second one, for sites that refuse the first. */
+  signup?: { email?: string; fallback_email?: string; mail_command?: string; aliases?: string[] };
   /** Optional: messages about new questions and validated findings. */
   discord_webhook?: string;
   /** More folders with skills (each skill is a folder with a SKILL.md). */
@@ -34,6 +36,24 @@ export interface Settings {
   recon?: { ssh?: string; ssh_key?: string };
   /** Python for exploit scripts; "python3" when missing. */
   python?: string;
+  /** MCP servers the workers may call (the operator's own, from opencode.json and ~/.claude.json). allow/deny filter server names. */
+  mcp?: { files?: string[]; allow?: string[]; deny?: string[] };
+  /** Captcha solving (2captcha) for sign-up forms behind a captcha. */
+  captcha?: { api_key?: string; api_key_file?: string };
+  /** Browser: "operator" uses the operator's own Chrome (Interceptor) instead of the hidden one. interceptor: another path for its command, for example a wrapper a program's rules need. */
+  browser?: { chrome?: "hidden" | "operator"; operator_context?: string; background_window?: boolean; interceptor?: string };
+  /** Permissions: skip answers the planner's permission questions ("may workers do X on our own accounts?") yes at once, so a hunt runs without the operator. Never skips a question about an account, a credential or a fact only the operator knows. */
+  permissions?: { skip?: boolean };
+  /** Name of the profile in use (models and effort of it win over the top-level ones). PI_BUGHUNT_PROFILE or --profile overrides it. */
+  profile?: string;
+  /** Named sets of models and effort, for example "deepseek" or "mix". */
+  profiles?: Record<string, Profile>;
+}
+
+/** One saved set of models and effort. Keys missing here keep the top-level setting. */
+export interface Profile {
+  models?: Settings["models"];
+  effort?: Settings["effort"];
 }
 
 const home = (): string => process.env.HOME || os.homedir();
@@ -48,7 +68,8 @@ export function settingsFile(): string {
 
 let cache: { file: string; mtime: number; value: Settings } | undefined;
 
-export function settings(): Settings {
+/** The file as written, with no profile applied: what `config set` and the profile commands change. */
+export function rawSettings(): Settings {
   const file = settingsFile();
   let mtime = 0;
   try {
@@ -67,6 +88,41 @@ export function settings(): Settings {
   return value;
 }
 
+/** The profile in force: --profile / PI_BUGHUNT_PROFILE first, then the setting profile. */
+export function activeProfileName(): string {
+  return (process.env.PI_BUGHUNT_PROFILE || rawSettings().profile || "").trim();
+}
+
+let merged: { raw: Settings; name: string; value: Settings } | undefined;
+
+/** Settings with the active profile's models and effort laid over the top-level ones. */
+export function settings(): Settings {
+  const raw = rawSettings();
+  const name = activeProfileName();
+  if (merged?.raw === raw && merged.name === name) return merged.value;
+  const p = name ? raw.profiles?.[name] : undefined;
+  const value: Settings = p
+    ? { ...raw, models: { ...raw.models, ...(p.models ?? {}) }, effort: { ...raw.effort, ...(p.effort ?? {}) } }
+    : raw;
+  merged = { raw, name, value };
+  return value;
+}
+
+export function profileNames(): string[] {
+  return Object.keys(rawSettings().profiles ?? {});
+}
+
+/**
+ * Auto-approve the planner's permission questions (see permissions.ts). On unless the settings
+ * turn it off (permissions.skip: false) or PI_BUGHUNT_SKIP_PERMISSIONS=0.
+ */
+export function skipPermissions(): boolean {
+  const env = String(process.env.PI_BUGHUNT_SKIP_PERMISSIONS ?? "").trim().toLowerCase();
+  if (env === "0" || env === "false" || env === "off" || env === "no") return false;
+  const v = settings().permissions?.skip;
+  return v === undefined ? true : Boolean(v);
+}
+
 const isEffort = (v: unknown): v is Effort => EFFORTS.includes(v as Effort);
 
 /** The effort of a role; for the chat undefined means Pi's own setting. */
@@ -78,26 +134,70 @@ export function effortFor(role: EffortRole): Effort | undefined {
   return set ?? (role === "chat" ? undefined : DEFAULT_EFFORT[role]);
 }
 
-/** Change one setting by its dotted name, for example models.worker. */
+const EFFORT_ROLES = ["chat", ...Object.keys(DEFAULT_EFFORT)];
+
+function writeSettings(next: Settings): Settings {
+  const file = settingsFile();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+  cache = undefined;
+  merged = undefined;
+  return next;
+}
+
+/** Change one setting by its dotted name, for example models.worker or profiles.deepseek.models.worker. */
 export function saveSetting(name: string, raw: string): Settings {
-  const next = JSON.parse(JSON.stringify(settings())) as Record<string, any>;
+  const next = JSON.parse(JSON.stringify(rawSettings())) as Record<string, any>;
   const keys = name.split(".");
-  if (keys.some((k) => !/^[a-z_]+$/.test(k))) throw new Error(`"${name}" is not a setting`);
+  if (keys.some((k) => !/^[a-z0-9_]+$/.test(k))) throw new Error(`"${name}" is not a setting`);
   if (keys[0] === "effort") {
-    const roles = ["chat", ...Object.keys(DEFAULT_EFFORT)];
-    if (keys.length !== 2 || !roles.includes(keys[1])) throw new Error(`use effort.NAME with one of ${roles.join(", ")}`);
+    if (keys.length !== 2 || !EFFORT_ROLES.includes(keys[1])) throw new Error(`use effort.NAME with one of ${EFFORT_ROLES.join(", ")}`);
     if (raw !== "" && !isEffort(raw)) throw new Error(`effort is one of ${EFFORTS.join(", ")}`);
   }
   let at = next;
   for (const k of keys.slice(0, -1)) at = at[k] = typeof at[k] === "object" && at[k] ? at[k] : {};
   const last = keys[keys.length - 1];
-  const list = name === "models.planner" || name === "models.dreamer" || name === "skills_dirs";
+  const list = ["planner", "dreamer", "skills_dirs"].includes(last);
   if (raw === "") delete at[last];
   else at[last] = list ? raw.split(",").map((s) => s.trim()).filter(Boolean) : raw;
-  const file = settingsFile();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
-  return next as Settings;
+  return writeSettings(next as Settings);
+}
+
+export interface ProfileSpec {
+  worker?: string;
+  planner?: string[];
+  dreamer?: string[];
+  effort?: Partial<Record<EffortRole, string>>;
+}
+
+/** Save (or replace) a profile. */
+export function saveProfile(name: string, spec: ProfileSpec): Settings {
+  if (!/^[a-z0-9_-]+$/i.test(name)) throw new Error(`profile name "${name}": use letters, digits, - and _`);
+  for (const [role, level] of Object.entries(spec.effort ?? {})) {
+    if (!EFFORT_ROLES.includes(role)) throw new Error(`effort role ${role}: use one of ${EFFORT_ROLES.join(", ")}`);
+    if (level && !isEffort(level)) throw new Error(`effort.${role} is "${level}"; use one of ${EFFORTS.join(", ")}`);
+  }
+  const next = JSON.parse(JSON.stringify(rawSettings())) as Settings;
+  const models: Settings["models"] = {};
+  if (spec.worker) models.worker = spec.worker;
+  if (spec.planner?.length) models.planner = spec.planner;
+  if (spec.dreamer?.length) models.dreamer = spec.dreamer;
+  next.profiles = { ...(next.profiles ?? {}) };
+  next.profiles[name] = {
+    ...(Object.keys(models).length ? { models } : {}),
+    ...(spec.effort && Object.keys(spec.effort).length ? { effort: spec.effort } : {}),
+  };
+  return writeSettings(next);
+}
+
+export function removeProfile(name: string): Settings {
+  const next = JSON.parse(JSON.stringify(rawSettings())) as Settings;
+  if (next.profiles) {
+    delete next.profiles[name];
+    if (!Object.keys(next.profiles).length) delete next.profiles;
+  }
+  if (next.profile === name) delete next.profile;
+  return writeSettings(next);
 }
 
 export const VERSION: string = (() => {

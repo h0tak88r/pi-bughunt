@@ -3,7 +3,7 @@ import type { ScopeConfig } from "./scope.ts";
 
 const HOST = /(?:\*\.)?(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]+/gi;
 /** File names and the like that look like a host. */
-const NOT_A_HOST = /\.(?:md|json|txt|html?|js|ts|py|php|aspx?|ashx|pdf|png|jpe?g|zip|ya?ml|csv|log)$/i;
+export const NOT_A_HOST = /\.(?:md|json|txt|html?|js|ts|py|php|aspx?|ashx|pdf|png|jpe?g|zip|ya?ml|csv|log)$/i;
 /** Services other people run. They stay out unless the scope names them. */
 const THIRD_PARTY = ["*.okta.com", "*.auth0.com", "*.office365.com", "*.microsoftonline.com", "*.zendesk.com", "*.hubspot.com", "*.intercom.io", "*.salesforce.com", "*.force.com", "*.statuspage.io", "*.atlassian.net", "*.stripe.com", "*.google.com", "*.googleapis.com", "*.cloudflare.com"];
 
@@ -38,6 +38,10 @@ export function scopeFromBrief(file: string): ScopeConfig {
     else if (found.length) inside.add(found[0]);
   }
   const in_scope = [...inside].filter((h) => !outside.has(h));
-  const third_party = THIRD_PARTY.filter((t) => !in_scope.some((h) => h === t || h.endsWith(t.slice(1))));
-  return { in_scope, out_of_scope: [...outside], third_party, max_requests: 10, min_interval_ms: 2000 };
+  return withThirdParty({ in_scope, out_of_scope: [...outside], max_requests: 10, min_interval_ms: 2000 });
+}
+
+/** Add the usual services of others, except those the scope names itself. */
+export function withThirdParty(scope: ScopeConfig): ScopeConfig {
+  return { ...scope, third_party: THIRD_PARTY.filter((t) => !scope.in_scope.some((h) => h === t || h.endsWith(t.slice(1)))) };
 }

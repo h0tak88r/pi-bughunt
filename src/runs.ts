@@ -20,6 +20,18 @@ export function liveLoop(runId: number): number | undefined {
   }
 }
 
+/**
+ * What happens on this run now. A stop lets the checks that already started finish, so for some
+ * minutes the run is stopped while its process still works: that is "stopping", not "hunting".
+ */
+export function runState(db: DatabaseSync, runId: number): "hunting" | "stopping" | "stopped" | "idle" {
+  const stopped = isRunStopped(db, runId);
+  if (liveLoop(runId)) return stopped ? "stopping" : "hunting";
+  return stopped ? "stopped" : "idle";
+}
+
 export function isRunStopped(db: DatabaseSync, runId: number): boolean {
-  return getRun(db, runId)?.status === "stopped" || fs.existsSync(path.join(runDir(runId), "STOP")) || fs.existsSync(path.join(stateDir(), "STOP"));
+  const run = getRun(db, runId);
+  // A removed run must not be started again by a dashboard that still shows it.
+  return !run || run.status === "stopped" || fs.existsSync(path.join(runDir(runId), "STOP")) || fs.existsSync(path.join(stateDir(), "STOP"));
 }
