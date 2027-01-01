@@ -1,5 +1,5 @@
 import { getMarkdownTheme, type Theme } from "@earendil-works/pi-coding-agent";
-import { Input, Markdown, matchesKey, truncateToWidth, wrapTextWithAnsi, type Component, type Focusable, type TUI } from "@earendil-works/pi-tui";
+import { Input, Markdown, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type Focusable, type TUI, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import type { BlockerRow, CellRow } from "../../src/ledger.ts";
 import { chatOf, PLANNER, readChat, type ChatLine, type MessageRow } from "../../src/workerchat.ts";
 
@@ -66,6 +66,9 @@ export class ChatScreen implements Component, Focusable {
   private kept = new Set<string>();
   private timers: Array<ReturnType<typeof setInterval>> = [];
   private _focused = true;
+  /** What a click meets: the tabs by column, and the question each line of the body belongs to. */
+  private tabAt: Array<{ from: number; to: number; chat: string }> = [];
+  private questionAt: Array<number | undefined> = [];
 
   constructor(tui: TUI, theme: Theme, act: ChatActions, done: () => void, first?: string, question?: number) {
     this.tui = tui;
@@ -245,8 +248,12 @@ export class ChatScreen implements Component, Focusable {
     const q = planner ? s.questions[this.question] : undefined;
 
     const all: string[] = [];
+    const owner: Array<number | undefined> = [];
     if (planner) {
-      s.planner.forEach((l, i) => all.push(...this.block(l, `p${i}-${l.at}`, w)));
+      s.planner.forEach((l, i) => {
+        all.push(...this.block(l, `p${i}-${l.at}`, w));
+        while (owner.length < all.length) owner.push(l.open ? l.question : undefined);
+      });
       if (!s.planner.length) all.push("", t.fg("muted", "The planner has not worked on this hunt yet. What you write here reaches it in its first round."));
     } else {
       this.lines.forEach((l, i) => all.push(...this.block(l, String(i), w)));
@@ -262,11 +269,18 @@ export class ChatScreen implements Component, Focusable {
     this.up = Math.max(0, Math.min(this.up, all.length - height));
     const end = all.length - this.up;
     const body = all.slice(Math.max(0, end - height), end).map(cut);
+    this.questionAt = owner.slice(Math.max(0, end - height), end);
     while (body.length < height) body.push("");
 
     const names = tabs.map((x) => (x === tab ? t.fg("accent", t.bold(`[${x.label}]`)) : t.fg(x.running ? "text" : "muted", ` ${x.label} `)));
     // The open tab is always in sight, also with many workers.
     const from = Math.max(0, tabs.indexOf(tab) - 2);
+    this.tabAt = [];
+    let col = from ? 2 : 0;
+    names.slice(from).forEach((x, i) => {
+      this.tabAt.push({ from: col, to: col + visibleWidth(x), chat: tabs[from + i].chat });
+      col += visibleWidth(x) + 1;
+    });
     const c = tab.cell;
     const about = planner ? t.fg("muted", s.live ? "It reads what you write in its next round." : "The hunt does not run; it reads what you write when it starts again.") : `${t.fg("muted", `${c?.host ?? ""}  ${oneLine(c?.feature)}`)}  ${tab.running ? t.fg("success", `working${c?.started_at && !this.chat.startsWith("validate-") ? ` for ${Math.max(0, Math.round((Date.now() - Date.parse(c.started_at)) / MINUTE))} min` : ""}`) : t.fg("muted", `${(c?.verdict ?? c?.state ?? "").replace("_", " ")}${c?.state === "parked" && c.note ? `: ${oneLine(c.note)}` : ""}`)}`;
     const keys = [`enter send`, "tab next chat", planner && s.questions.length ? q && this.question === s.questions.length - 1 ? "ctrl+n write to the planner instead" : "ctrl+n next question" : "", "up/down scroll", planner ? "" : this.open ? "ctrl+o less" : "ctrl+o all details", "esc close"].filter(Boolean).join("   ");
@@ -281,6 +295,18 @@ export class ChatScreen implements Component, Focusable {
       ...this.input.render(width),
       cut(t.fg("dim", keys)),
     ];
+  }
+
+  handleMouse(e: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (e.type === "wheel") this.up = Math.max(0, this.up - Math.round(e.wheelDelta ?? 0));
+    else if (e.type === "click" && e.button === "left") {
+      const hit = e.y === 1 ? this.tabAt.find((t) => e.x >= t.from && e.x < t.to) : undefined;
+      const q = this.chat === PLANNER ? this.questionAt[e.y - 3] : undefined;
+      if (hit) this.go(hit.chat);
+      else if (q) this.question = Math.max(0, this.state?.questions.findIndex((x) => x.id === q) ?? 0);
+    } else return undefined;
+    this.tui.requestRender();
+    return { handled: true };
   }
 
   handleInput(data: string): void {
@@ -384,7 +410,7 @@ export class QuestionBox implements Component, Focusable {
       ...(text.length > room ? [t.fg("dim", `  … ${CHAT_KEY} shows all of it`)] : []),
       "",
       ...this.input.render(width),
-      cut(t.fg("dim", `enter send${this.list.length > 1 ? "   tab next question" : ""}   esc later (${CHAT_KEY} opens them again)`)),
+      cut(t.fg("dim", `enter send${this.list.length > 1 ? "   tab next question" : ""}   esc later (${CHAT_KEY} opens them again, or click the line above)`)),
     ];
   }
 

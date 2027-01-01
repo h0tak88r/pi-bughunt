@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { matchesKey, truncateToWidth, wrapTextWithAnsi, type Component, type TUI } from "@earendil-works/pi-tui";
+import { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type TUI, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { allowanceOf, answerBlocker, digDeeper, getBlocker, getRun, latestRun, listBlockers, listCells, listFindings, openDb, openLeads, rulingsOf, usageOf, type RunRow } from "../src/ledger.ts";
 import { rulingsText } from "../src/rulings.ts";
@@ -165,6 +165,9 @@ class Board implements Component {
   private at = 0;
   private open = false;
   private scroll = 0;
+  /** The row at the top of the list, and where the names of the lists stand, for clicks. */
+  private top = 0;
+  private tabAt: Array<{ from: number; to: number; tab: Tab }> = [];
   private view = look();
   private timer: ReturnType<typeof setInterval>;
 
@@ -235,6 +238,8 @@ class Board implements Component {
     const v = this.view;
     const names: Array<[Tab, string]> = [["checks", `Checks ${v.cells.length}`], ["leads", `Leads ${v.leads.reduce((n, l) => n + l.texts.length, 0)}`], ["findings", `Findings ${v.findings.length}`], ["questions", `Questions ${v.questions.length}`]];
     const head = [cut(summary(v, t)), cut(names.map(([k, n]) => (k === this.tab ? t.fg("accent", t.bold(`[${n}]`)) : t.fg("muted", ` ${n} `))).join(" ")), t.fg("dim", "─".repeat(width))];
+    let col = 0;
+    this.tabAt = names.map(([tab, n]) => ({ from: col, to: (col += n.length + 3) - 1, tab }));
     let body: string[];
     if (this.open && rows[this.at]) {
       const all = [rows[this.at].line, "", ...rows[this.at].detail].flatMap((l) => (l ? wrapTextWithAnsi(l, width) : [""]));
@@ -242,6 +247,7 @@ class Board implements Component {
       body = all.slice(this.scroll, this.scroll + height).map(cut);
     } else {
       const from = Math.max(0, Math.min(this.at - Math.floor(height / 2), rows.length - height));
+      this.top = from;
       body = rows.slice(from, from + height).map((r, i) => cut(`${from + i === this.at ? t.fg("accent", ">") : " "} ${r.line}`));
       if (!rows.length) body = [v.live ? t.fg("muted", "  nothing here yet") : t.fg("warning", "  Not hunting. Press s to start.")];
     }
@@ -278,6 +284,28 @@ class Board implements Component {
     this.at = Math.max(0, this.at);
     this.scroll = Math.max(0, this.scroll);
     this.tui.requestRender();
+  }
+
+  handleMouse(e: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (e.type === "wheel") {
+      if (this.open) this.scroll = Math.max(0, this.scroll + Math.round(e.wheelDelta ?? 0));
+      else this.at = Math.max(0, this.at + Math.sign(e.wheelDelta ?? 0));
+      this.tui.requestRender();
+      return { handled: true };
+    }
+    if (e.type !== "click" || e.button !== "left") return undefined;
+    const tab = e.y === 1 ? this.tabAt.find((t) => e.x >= t.from && e.x < t.to) : undefined;
+    const row = this.top + e.y - 3;
+    if (tab) {
+      this.tab = tab.tab;
+      this.at = 0;
+      this.open = false;
+      this.tui.requestRender();
+    } else if (!this.open && e.y >= 3 && row < this.rows().length) {
+      this.at = row;
+      this.handleInput("\r");
+    }
+    return { handled: true };
   }
 
   /** Checks from before chats were kept have only their answer, which the details show. */
@@ -365,6 +393,13 @@ export default function bughunt(pi: ExtensionAPI) {
     }
   };
 
+  const onClick = (e: TuiMouseEvent, go: (() => Promise<void>) | undefined): TuiMouseEventResult | undefined => {
+    if (e.type !== "click" || e.button !== "left" || !go || busy) return undefined;
+    // After this event is done: what it opens takes the keyboard.
+    setTimeout(() => void go().catch(() => {}), 0);
+    return { handled: true };
+  };
+
   const refresh = (ctx: ExtensionContext, force = false) => {
     let v: View | undefined;
     try {
@@ -401,11 +436,18 @@ export default function bughunt(pi: ExtensionAPI) {
     const mine = v && (v.live || IN_CHAT) ? v : undefined;
     const running = mine?.live ? mine.cells.filter((c) => c.state === "running") : [];
     const open = IN_CHAT ? all.reduce((n, h) => n + h.questions, 0) : 0;
+    // A click on a line opens what it is about: the board, a worker's chat, the questions.
+    const clicks: Array<(() => Promise<void>) | undefined> = [
+      ...(mine ? [() => (open ? askOpen(ctx, true) : board(ctx))] : []),
+      ...running.slice(0, 6).map((c) => () => openChat(ctx, chatOf(c.id))),
+      () => (open ? askOpen(ctx, true) : openChat(ctx)),
+    ];
     ctx.ui.setWidget("pi-bughunt", (_tui, t) => ({
+      handleMouse: (e: TuiMouseEvent) => onClick(e, IN_CHAT ? clicks[e.y] : undefined),
       render: (w: number) => [
         ...(mine ? [truncateToWidth(summary(mine, theme, number), w, "…")] : []),
         ...running.slice(0, 6).map((c) => truncateToWidth(`  ${t.fg("dim", `#${c.id}`)} ${clean(c.cls)} ${t.fg("muted", clean(c.host))} ${t.fg("accent", clean(c.doing ?? "starting"))}`, w, "…")),
-        ...(IN_CHAT && (running.length || open) ? [truncateToWidth(`  ${open ? t.fg("warning", `${open} question${open > 1 ? "s" : ""} for you  `) : ""}${t.fg("dim", `${CHAT_KEY} ${open ? "answer, and " : ""}read and write in the chats of the workers`)}`, w, "…")] : []),
+        ...(IN_CHAT && (running.length || open) ? [truncateToWidth(`  ${open ? t.fg("warning", `${open} question${open > 1 ? "s" : ""} for you  `) : ""}${t.fg("dim", `${open ? "click here to answer   " : ""}${CHAT_KEY} read and write in the chats of the workers`)}`, w, "…")] : []),
         // In the chat the home screen lists them.
         ...(IN_CHAT ? [] : others.slice(0, 5)).map((h) => truncateToWidth(huntLine(h, t), w, "…")),
       ],
@@ -414,11 +456,25 @@ export default function bughunt(pi: ExtensionAPI) {
   };
 
   pi.on("session_start", async (_event, ctx) => {
+    // The only hunt there is goes on screen, also when a config of its own holds it.
+    if (IN_CHAT && !look()) {
+      const all = allHunts();
+      if (all.length === 1) switchTo(all[0].config, all[0].run.id);
+    }
     useScope();
     if (ctx.mode !== "tui") return;
     if (IN_CHAT) {
       ctx.ui.setTitle("pi-bughunt");
       ctx.ui.setHeader((_tui, t) => ({
+        // The list starts below an empty line, the title and another empty line.
+        handleMouse: (e: TuiMouseEvent) => {
+          const h = home[e.y - 3];
+          const asks = h?.questions ? visibleWidth(` x ${huntLine(h, t)}`) - `${h.questions} question${h.questions > 1 ? "s" : ""} for you`.length : Infinity;
+          return onClick(e, h && (async () => {
+            if (e.x >= asks) await askOpen(ctx, true, h);
+            else if (open(ctx, h.config, h.run.id)) await board(ctx);
+          }));
+        },
         render: (w: number) => [
           "",
           ` ${t.fg("accent", t.bold("pi-bughunt"))}  ${t.fg("muted", "a bug bounty hunting team")}`,
@@ -463,10 +519,10 @@ export default function bughunt(pi: ExtensionAPI) {
   };
 
   /** Put new questions in place of the editor, where the answer can be typed at once. Never while you write or the model works. */
-  const askOpen = async (ctx: ExtensionContext): Promise<void> => {
-    if (!IN_CHAT || busy || !ctx.isIdle() || ctx.ui.getEditorText().trim() || Date.now() - lastKey < 4000) return;
-    const hunts = allHunts().filter((h) => h.questions);
-    const list: Array<Asked & { h: Hunt }> = hunts.flatMap((h) => questionsOf(h).filter((q) => !later.has(questionKey(h, q.id))).map((q) => ({ h, hunt: `${h.n}. ${clean(h.run.target)}`, id: q.id, question: clean(q.question) })));
+  const askOpen = async (ctx: ExtensionContext, clicked = false, only?: Hunt): Promise<void> => {
+    if (!IN_CHAT || busy || (!clicked && (!ctx.isIdle() || ctx.ui.getEditorText().trim() || Date.now() - lastKey < 4000))) return;
+    const hunts = allHunts().filter((h) => h.questions && (!only || (h.config === only.config && h.run.id === only.run.id)));
+    const list: Array<Asked & { h: Hunt }> = hunts.flatMap((h) => questionsOf(h).filter((q) => clicked || !later.has(questionKey(h, q.id))).map((q) => ({ h, hunt: `${h.n}. ${clean(h.run.target)}`, id: q.id, question: clean(q.question) })));
     if (!list.length) return;
     for (const q of list) later.add(questionKey(q.h, q.id));
     busy = true;
@@ -490,21 +546,26 @@ export default function bughunt(pi: ExtensionAPI) {
   /** The chats of the hunt on screen: its planner with the open questions, and every worker. */
   const openChat = async (ctx: ExtensionContext, chat?: string, question?: number): Promise<void> => {
     if (ctx.mode !== "tui") return say(ctx, "The chats need a terminal; here use: pi-bughunt chat CHECK, pi-bughunt say CHECK \"...\"");
-    const h = allHunts().find((x) => isOnScreen(x));
-    if (!h) return say(ctx, "There is no run yet. Make one with /hunt-new.", "warning");
+    let h = allHunts().find((x) => isOnScreen(x));
+    if (!h) {
+      // This config has no hunt of its own, but another one may.
+      h = await pick(ctx, "", "The chats of which hunt?");
+      if (!h || !open(ctx, h.config, h.run.id)) return;
+    }
+    const hunt = h;
     const act: ChatActions = {
       look: () => withDb((db) => {
         const v = look();
         if (!v) return undefined;
-        return { runId: v.run.id, title: `${h.n}. ${clean(v.run.target)}`, live: v.live, cells: v.cells, validating: v.live ? v.findings.filter((f) => f.validator_state === "pending" && f.cell_id).map((f) => Number(f.cell_id)) : [], questions: v.questions, planner: plannerLines(db, v.run.id) };
+        return { runId: v.run.id, title: `${hunt.n}. ${clean(v.run.target)}`, live: v.live, cells: v.cells, validating: v.live ? v.findings.filter((f) => f.validator_state === "pending" && f.cell_id).map((f) => Number(f.cell_id)) : [], questions: v.questions, planner: plannerLines(db, v.run.id) };
       }),
-      messages: (c) => withDb((db) => messagesFor(db, h.run.id, c)) ?? [],
-      answer: (id, text) => answerFor(h, id, text),
-      toPlanner: (text) => `Sent. The planner reads it in its next round.${withDb((db) => writeTo(db, h.run.id, PLANNER, text).note.replace(/^(?=.)/, "\n")) ?? ""}`,
-      toValidator: (c, text) => withDb((db) => writeTo(db, h.run.id, c, text).note) ?? "",
+      messages: (c) => withDb((db) => messagesFor(db, hunt.run.id, c)) ?? [],
+      answer: (id, text) => answerFor(hunt, id, text),
+      toPlanner: (text) => `Sent. The planner reads it in its next round.${withDb((db) => writeTo(db, hunt.run.id, PLANNER, text).note.replace(/^(?=.)/, "\n")) ?? ""}`,
+      toValidator: (c, text) => withDb((db) => writeTo(db, hunt.run.id, c, text).note) ?? "",
       toCheck: (cell, text, start) => {
-        const r = withDb((db) => writeToCheck(db, h.run.id, cell, text))!;
-        if (start && !liveLoop(h.run.id)) startLong(ctx, ["run", "--cell", String(cell), "--run", String(h.run.id)]);
+        const r = withDb((db) => writeToCheck(db, hunt.run.id, cell, text))!;
+        if (start && !liveLoop(hunt.run.id)) startLong(ctx, ["run", "--cell", String(cell), "--run", String(hunt.run.id)]);
         return [!r.ended ? "" : start ? "Starting; the worker answers here in a moment." : "It goes on with your message in the next round.", r.note].filter(Boolean).join("\n");
       },
     };

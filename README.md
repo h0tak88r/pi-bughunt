@@ -60,7 +60,9 @@ This opens the terminal chat. Its home screen lists all your hunts with a number
  >  2  example-two   hunting   4 running, 12 done, 9 waiting     1 question for you
 ```
 
-The chat works on one hunt at a time, marked with `>`. `/hunt-board 2` opens hunt 2 and switches the chat to it. New findings of every hunt show up in the chat, whichever one is on screen. **A question of any hunt opens by itself above the keys: type the answer and press enter**, or `esc` for later. It never comes up while you write.
+The chat works on one hunt at a time, marked with `>`. `/hunt-board 2` opens hunt 2 and switches the chat to it. New findings of every hunt show up in the chat, whichever one is on screen. **A question of any hunt opens by itself above the keys: type the answer and press enter**, or `esc` for later. It never comes up while you write; a click on the line with your questions opens it again.
+
+The mouse works too: click a question, a worker, a hunt in the list, a chat or a row of the board, and scroll with the wheel.
 
 `ctrl+q` (Windows: `alt+w`) opens the chats of the hunt: the planner, and every worker and validator as it works, with what it thinks, sends and gets back. `tab` goes to the next one. Write to a worker and it reads your message at its next step, without losing its work; it answers, and waits a moment for your reply. A message gives it up to 10 more requests and some more time. Write to a check that ended and it goes on with all it knew. What you write to the planner counts from its next round. Scope, rules and "do not call ..." are still enforced in code.
 
