@@ -8,7 +8,7 @@ import { createDashboardServer, refuseForeign } from "./dashboard.ts";
 import { allHunts } from "./hunts.ts";
 import { addBlocker, addFinding, addUsage, answerBlocker, createRun, digDeeper, finishCell, getCell, getRun, insertCells, insertDreamCells, KNOWN_CLASSES, leadsOf, listCells, listFeatures, listFindings, openDb, openLeads, reopenCell, setNeed, setNote, setOutcome, setRunScope, SIGNED_IN, upsertHost, usageOf, type RunRow } from "./ledger.ts";
 import { BUG_CLASSES } from "./matrix.ts";
-import { autoAnswer } from "./permissions.ts";
+import { askedBefore, autoAnswer } from "./permissions.ts";
 import { boardText, retryable } from "./planner.ts";
 import { burst, runRace } from "./race.ts";
 import { draftReport, redact } from "./report.ts";
@@ -83,7 +83,32 @@ export async function runMustChecks(): Promise<Check[]> {
     put({ permissions: { skip: true } });
     const on = autoAnswer(q);
     put({});
-    return (off === undefined && Boolean(on)) || `${off} ${on}`;
+    put({ permissions: { skip: true } });
+    const kind = (t: string) => (autoAnswer(t) ?? "operator").split(/[ ,]/)[0];
+    const got = [
+      "Permission for cells 113/114 to send one request that proves unauthenticated access to an uploaded file.",
+      "Confirm permission for one single request that may return an uploaded document.",
+      "May workers add a product to our own guest cart, without placing an order?",
+      "May workers place a real order on our own account?",
+      "Permission to send a message to support with a payload",
+      "Is it ok to test internal.example.test, which is out of scope?",
+      "Permission to delete one comment of another customer",
+      "Confirm whether the temporary WAF block that stopped a.example.test has expired.",
+      "Two own customer accounts (phone and OTP) for session tests on api.example.test.",
+      "Please provide a session token for the partner portal",
+    ].map(kind).join();
+    put({});
+    return (off === undefined && Boolean(on) && got === "Yes,Yes,Yes,No,No,No,No,Nobody,operator,operator") || `${off} ${on} ${got}`;
+  });
+
+  await check("the same wish in other words is asked once", () => {
+    const at = new Date().toISOString();
+    const q = (question: string, status: string, created_at = at) => ({ question, status, created_at });
+    const token = "A Google ID token (openid/email scope) from a free personal Gmail account that the operator owns, so cell 80 can test the admin sign-in.";
+    const again = "A Google ID token (openid email scope) from a free personal Gmail account the operator owns, so cell 91 can check the audience claim.";
+    const other = "An own test account in the customer realm whose mailbox we can read, to try the password reset once.";
+    const got = [askedBefore(again, [q(token, "answered")]), askedBefore(again, [q(token, "open", "2020-01-01T00:00:00Z")]), askedBefore(again, [q(token, "answered", "2020-01-01T00:00:00Z")]), askedBefore(other, [q(token, "open")])].map(Boolean).join();
+    return got === "true,true,false,false" || got;
   });
 
   await check("the planner sees the newest results in words, also after 60 checks", () => {

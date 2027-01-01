@@ -13,7 +13,7 @@ Fixed:
 - A worker that runs out of time writes down what it has before it ends. That was lost.
 - Ideas of the dreamer are queued on the host they test, not on the one where the sign was seen, and a spot with four results and no sign gets no more.
 - The list of checks is filled up with new spots when it runs low. It used to offer the same 40 again.
-- **Permission questions are no longer answered yes by default.** `config set permissions.skip true` turns that on.
+- **Permission questions are no longer answered yes by default.** `config set permissions.skip true` turns that on. It now knows such questions in any wording, says no to orders, payments, messages to real people and hosts out of scope, and the planner no longer asks for the same thing twice in other words.
 - `rm` and `/hunt-rm` move a hunt to the trash for 30 days; `--now` deletes.
 
 New:

@@ -623,7 +623,7 @@ function cmdAnswer(db: DatabaseSync, parsed: Parsed): void {
       const a = autoAnswer(b.question);
       if (a && answerBlocker(db, b.id, a)) {
         done++;
-        console.log(`ANSWERED #${b.id} automatically (permission): ${b.question.slice(0, 100)}`);
+        console.log(`ANSWERED #${b.id} automatically (${a.split(",")[0]}): ${b.question.slice(0, 100)}`);
       }
     }
     console.log(`AUTO answer: ${done} permission question(s) answered on run #${run.id}`);

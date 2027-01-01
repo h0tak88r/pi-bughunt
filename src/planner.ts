@@ -18,7 +18,7 @@ import {
   type CellRow,
   type RunRow, addUsage, leadsOf } from "./ledger.ts";
 import { knownLines } from "./known.ts";
-import { autoAnswer } from "./permissions.ts";
+import { askedBefore, autoAnswer } from "./permissions.ts";
 import { applyMatrix } from "./matrix.ts";
 import { parkHopeless, newAccountSince } from "./preflight.ts";
 import { skipPermissions } from "./settings.ts";
@@ -40,7 +40,7 @@ How to decide:
 3. Pick ONLY from queued cells listed on the board (their integer id). Do not invent new cells. Pick at most 3 cells for this round, the best first, with a one-sentence "why" each.
 4. Do not repeat a cell that is running, done or failed. If the best next step waits for a running test, it is fine to pick fewer or none.
 5. After a confirmed bug: its sibling cells on the same host/feature and one escalation cell that builds the chain to higher impact come first.
-6. BLOCKED cells: change the approach or put what only a person can do into needs_operator, once. Ask only for what a person must supply: a sign-up made by hand, a credential, an order or an account that is the operator's. A question that merely asks permission ("may workers add a product to our own guest carts and change only our own ids?", "is it ok to ...") goes there too, once. @@PERMISSION@@
+6. BLOCKED cells: change the approach or put what only a person can do into needs_operator, once: read the questions on the board first, and never ask for the same thing in other words. Ask only for what a person must supply: a sign-up made by hand, a credential, an order or an account that is the operator's. A question that merely asks permission ("may workers add a product to our own guest carts and change only our own ids?", "is it ok to ...") goes there too, once. @@PERMISSION@@
 7. Decide for each cell what its worker may do beyond single requests, and give no more than the check needs:
    - script: the worker may write and run Python exploit scripts in a sandbox. Give it for chains of dependent requests, signatures and token forging, comparing answers, or extracting one value blind.
    - blind_xss: the worker may put one blind XSS payload in a field that staff or other users read later. Only for such a field on the board.
@@ -270,7 +270,7 @@ export async function runPlannerRound(
   const roundNumber = prevPlanRounds.length + 1;
   const ask = `\n\n# Your round\nThis is planner round ${roundNumber}. Pick at most ${maxSelect} queued cells by their integer cell_id from the "Queued cells" list. If none is worth a worker now, return cells: [] and done: true only if the goal is met or nothing remains.`;
   const fullText = board + ask;
-  const permission = skipPermissions() ? "It is answered yes at once, so do not wait for it: plan the permissioned work." : "The operator answers it; until then plan other work, and never treat a missing answer as a yes.";
+  const permission = skipPermissions() ? "It is answered at once, yes within limits or no, so never wait for it: plan the work as if the answer is yes, unless it is an order, a payment, a message to a real person, or data that is not ours." : "The operator answers it; until then plan other work, and never treat a missing answer as a yes.";
   const PROMPT = PLANNER_PROMPT.replace("@@PERMISSION@@", permission);
   const systemPrompt = maxSelect === 3 ? PROMPT : PROMPT.replace(/at most 3/g, `at most ${maxSelect}`).replace(/up to 3/g, `up to ${maxSelect}`);
   const roundsDir = path.join(runDirFor(run.id), "rounds");
@@ -302,11 +302,14 @@ export async function runPlannerRound(
   const needs = Array.isArray(answer.needs_operator) ? (answer.needs_operator as string[]).map(String) : [];
   const newBlockers: string[] = [];
   for (const q of needs) {
-    if (!listBlockers(db, run.id).some((b) => b.question === q && b.status !== "closed")) {
-      // A permission question is answered yes at once when permissions.skip is on; the rest wait for the operator.
+    const before = askedBefore(q, listBlockers(db, run.id));
+    if (before) {
+      log(`planner: asked already as question #${before.id} (${before.status}), not asked again: ${q.slice(0, 120)}`);
+    } else {
+      // A question that only asks leave is answered at once when permissions.skip is on; the rest wait for the operator.
       const auto = autoAnswer(q);
       addBlocker(db, { run_id: run.id, kind: "operator", question: q, status: auto ? "answered" : "open", answer: auto ?? null });
-      if (auto) log(`planner: permission question auto-approved: ${q.slice(0, 120)}`);
+      if (auto) log(`planner: answered by itself (${auto.split(",")[0].toLowerCase()}): ${q.slice(0, 120)}`);
       else newBlockers.push(q);
     }
   }
