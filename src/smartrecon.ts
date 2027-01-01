@@ -9,7 +9,7 @@ import { BUG_CLASSES } from "./matrix.ts";
 import { findModel, misfit, workerModel } from "./models.ts";
 import { knownLines } from "./known.ts";
 import { mcpCall, mcpServers, mcpTools } from "./mcp.ts";
-import { HOSTNAME, inferTech, reconRootsFromScope, shell, sq, toolInventory } from "./recon.ts";
+import { crawlSkips, HOSTNAME, inferTech, reconRootsFromScope, shell, sq, toolInventory } from "./recon.ts";
 import { sendRequest } from "./request.ts";
 import { checkHost, HARD_MAX_REQUESTS, runWithCellContext, type ScopeConfig } from "./scope.ts";
 import { effortFor, researchHeader, settings } from "./settings.ts";
@@ -350,7 +350,7 @@ export async function smartRecon(db: DatabaseSync, run: RunRow, scope: ScopeConf
           waybackurls: `waybackurls ${t} | head -2000`,
           httpx: `printf '%s\\n' ${t} | httpx -silent -threads 1 -rate-limit 1 -timeout 8 -status-code -title -server -tech-detect -H ${header} -json`,
           // Its own time limit does not hold when a host never answers, so it is stopped from outside too.
-          katana: `{ katana -u ${sq(`https://${target}/`)} -silent -d 2 -jc -rl 1 -c 1 -p 1 -timeout 8 -ct 45s -fs fqdn -H ${header} & p=$!; (sleep 60; kill $p 2>/dev/null) >/dev/null 2>&1 & w=$!; wait $p; kill $w 2>/dev/null; } | head -400`,
+          katana: `{ katana -u ${sq(`https://${target}/`)} -silent -d 2 -jc -rl 1 -c 1 -p 1 -timeout 8 -ct 45s -fs fqdn${crawlSkips(scope)} -H ${header} & p=$!; (sleep 60; kill $p 2>/dev/null) >/dev/null 2>&1 & w=$!; wait $p; kill $w 2>/dev/null; } | head -400`,
         };
         const r = await shell(line[a.name], a.name === "subfinder" ? 180_000 : 120_000);
         const rows = [...new Set(r.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean))].filter((l) => {

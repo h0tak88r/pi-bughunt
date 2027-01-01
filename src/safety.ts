@@ -1,6 +1,6 @@
 import type { Account } from "./accounts.ts";
 import { isOwnMail } from "./settings.ts";
-import { hostMatches, type ScopeConfig } from "./scope.ts";
+import { bannedBy, hostMatches, type ScopeConfig } from "./scope.ts";
 
 /**
  * What a request may do, decided in code and not in a prompt.
@@ -188,6 +188,19 @@ export function checkSafety(req: SafetyRequest, scope: ScopeConfig | null, accou
   const foreignRefs = refs.filter((r) => !isOurs(r, host, accounts));
   const foreign = [...new Set(foreignRefs.map((r) => r.value.trim()))];
   const deny = (reason: string): SafetyDecision => ({ ok: false, reason, production, foreign });
+
+  // What the operator ruled out, also when another header names the address or the method.
+  const header = (name: RegExp): string[] => Object.entries(req.headers ?? {}).filter(([k]) => name.test(k)).map(([, v]) => String(v).trim());
+  const methods = [req.method, ...header(/^x-(?:http-)?method(?:-override)?$/i)].map((m) => m.toUpperCase());
+  const urls = [new URL(req.url)];
+  for (const p of header(/^x-(?:original|rewrite)-url$/i)) if (URL.canParse(p, req.url)) urls.push(new URL(p, req.url));
+  for (const h of header(/^host$/i)) for (const u of [...urls]) if (URL.canParse(`${u.protocol}//${h}${u.pathname}${u.search}`)) urls.push(new URL(`${u.protocol}//${h}${u.pathname}${u.search}`));
+  for (const u of urls) {
+    for (const m of methods) {
+      const banned = bannedBy(u, scope, m);
+      if (banned) return deny(banned);
+    }
+  }
 
   const own = new Set(accounts.flatMap((a) => Object.values(a.fields)).map((v) => v.toLowerCase()));
   let namesUs = false;

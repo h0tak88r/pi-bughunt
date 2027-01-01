@@ -6,21 +6,23 @@ import { callbackServer } from "./callback-server.mjs";
 import { callbackHits, newCallback } from "./callbacks.ts";
 import { createDashboardServer, refuseForeign } from "./dashboard.ts";
 import { allHunts } from "./hunts.ts";
-import { addBlocker, addFinding, addUsage, answerBlocker, createRun, digDeeper, finishCell, getCell, getRun, insertCells, insertDreamCells, KNOWN_CLASSES, leadsOf, listCells, listFeatures, listFindings, openDb, openLeads, reopenCell, setNeed, setNote, setOutcome, setRunScope, SIGNED_IN, upsertHost, usageOf, type RunRow } from "./ledger.ts";
+import { addBlocker, addFinding, addUsage, answerBlocker, createRun, digDeeper, finishCell, getCell, getRun, insertCells, insertDreamCells, KNOWN_CLASSES, listForbidden, removeForbidden, leadsOf, listCells, listFeatures, listFindings, openDb, openLeads, reopenCell, setNeed, setNote, setOutcome, setRunScope, SIGNED_IN, upsertHost, usageOf, type RunRow } from "./ledger.ts";
 import { BUG_CLASSES } from "./matrix.ts";
 import { askedBefore, autoAnswer } from "./permissions.ts";
 import { boardText, retryable } from "./planner.ts";
+import { crawlSkips } from "./recon.ts";
+import { readRulings } from "./rulings.ts";
 import { burst, runRace } from "./race.ts";
 import { draftReport, redact } from "./report.ts";
 import { sendRequest } from "./request.ts";
-import { resetCounters, runWithCellContext, type ScopeConfig } from "./scope.ts";
+import { checkHost, resetCounters, runWithCellContext, type ScopeConfig } from "./scope.ts";
 import { mayLookUp } from "./smartrecon.ts";
 import { checkSafety } from "./safety.ts";
 import { expiresAt, readSession, saveSession, shellWords } from "./sessions.ts";
 import { importTraffic, routeOf } from "./traffic.ts";
 import { exportRun, importRun, listTrash, restoreRun, trashRun } from "./trash.ts";
 import { checkHunts, launchAgent, needsStart, ROUNDS_USED, systemdUnits } from "./watchdog.ts";
-import { evidenceRootFor, runDirFor } from "./worker.ts";
+import { buildWorkerPrompt, cellScope, evidenceRootFor, runDirFor, scopeFromRun } from "./worker.ts";
 
 interface Check {
   name: string;
@@ -458,6 +460,92 @@ export async function runMustChecks(): Promise<Check[]> {
     await draftReport(db, r, { ...f, validator_state: "killed" }, ask).catch((e: Error) => (refused = e.message));
     const ok = !/token-of-account-a|cookievalue1234/.test(text + poc + asked) && text.includes("GET /orders/2?q=it%27s HTTP/1.1") && text.includes("$TOKEN_A") && text.includes("/orders/1") && d.warnings.some((w) => w.includes("could lead to")) && kept && args.includes("Authorization: Bearer tok") && args.includes("orders/2?q=it's") && refused.includes("killed") && redact(`x ${jwt(1)}`, []) === "x $JWT";
     return ok || JSON.stringify({ text, poc, args, warnings: d.warnings, kept, refused });
+  });
+
+  await check("an answer rules out the addresses it plainly names, and nothing else", () => {
+    const read = (t: string) => {
+      const r = readRulings(t, { inScope: (h) => h.endsWith("example.test") });
+      return `${r.bans.map((b) => `${b.method}${b.host}${b.path}`).join(" ")}${r.unclear.length ? "?" : ""}`;
+    };
+    const cases: Array<[string, string]> = [
+      ["Allowed: test /api/google. Do NOT call /api/google/request; stop at proof.", "*/api/google/request"],
+      ["do NOT call /api/google/request, do not request access, stop at proof.", "*/api/google/request"],
+      ["Don't touch https://shop.example.test/checkout or /api/pay.", "shop.example.test/checkout */api/pay"],
+      ["Do not POST to /api/orders.", "POST*/api/orders"],
+      ["Do not call /a, /b and /c. Go on with /d", "*/a */b */c"],
+      ["Do not call /a and test /b", "*/a"],
+      ["No requests to admin.example.test please. Keep away from `/internal`.", "admin.example.test/ */internal"],
+      ["do not call api.example.test /v1/refund", "api.example.test/v1/refund"],
+      ["Do not test XSS on /search", "?"],
+      ["If the block is still there, do not call /login", "?"],
+      ["Do not call /x without our session", "?"],
+      ["Do not call /x, unless B is signed in", "?"],
+      ["Do not open /Users/me/token.txt or report.txt, never print it", ""],
+      ["yes, go on with /api/x", ""],
+      ["never call evil.test/x", ""],
+    ];
+    return cases.map(([t, want]) => (read(t) === want ? "" : `${t} => ${read(t)}, not ${want}`)).filter(Boolean).join("; ") || true;
+  });
+
+  await check("what the operator ruled out is never requested, also by checks that already run", async () => {
+    const r = newRun("ruled");
+    const hits: string[] = [];
+    const s = http.createServer((q, a) => (hits.push(`${q.method} ${q.url}`), a.end("ok")));
+    const port = await listen(s);
+    const id = insertCells(db, r.id, [{ host: "127.0.0.1", feature: "root", cls: "idor" }])[0];
+    const ev = path.join(evidenceRootFor(r.id), `cell-${id}`);
+    const file = path.join(tmp, "ruled.json");
+    fs.writeFileSync(file, JSON.stringify(cellScope(db, r, scopeFromRun(r), getCell(db, id)!, id, ev, path.join(tmp, "state", "swarm.db"))));
+    const go = async (p: string, o: { method?: string; headers?: Record<string, string>; body?: string } = {}) => {
+      resetCounters();
+      const x = await runWithCellContext({ scopeFile: file, evidenceDir: ev, cellId: id }, () => sendRequest({ url: `http://127.0.0.1:${port}${p}`, ...o }, tmp));
+      return x.blocked ? (/ruled out/.test(x.error ?? "") ? "no" : `other:${x.error}`) : "sent";
+    };
+    try {
+      const first = await go("/g/request");
+      const q = addBlocker(db, { run_id: r.id, question: "A Google token for the sign-in?" });
+      answerBlocker(db, q, "Yes. Do NOT call /g/request; stop at proof. Do not DELETE /item.");
+      const got = [
+        await go("/g/request"), await go("/g/request/"), await go("/G//x/../%72equest?a=1"), await go("/g%252frequest;v=1"), await go("/g/request", { method: "POST", body: "{}" }),
+        await go("/", { headers: { "X-Original-URL": "/g/request" } }), await go("/item", { method: "DELETE" }), await go("/item", { headers: { "X-HTTP-Method-Override": "DELETE" } }),
+        await go("/g"), await go("/g/requests"), await go("/item"),
+      ].join();
+      const list = listForbidden(db, r.id);
+      removeForbidden(db, r.id, list[0].id);
+      const back = await go("/g/request");
+      const skips = crawlSkips(scopeFromRun(getRun(db, r.id)!));
+      answerBlocker(db, q, "Do not send anything to api.example.test.");
+      const now = scopeFromRun(getRun(db, r.id)!);
+      const hosts = [checkHost("api.example.test", now).allowed, checkHost("b.example.test", now).allowed].join();
+      const ok = first === "sent" && got === "no,no,no,no,no,no,no,no,sent,sent,sent" && back === "sent" && hits.join() === "GET /g/request,GET /g,GET /g/requests,GET /item,GET /g/request" && list.length === 2 && hosts === "false,true" && skips === "";
+      return ok || JSON.stringify({ first, got, back, hits, list, hosts, skips });
+    } finally {
+      await close(s);
+    }
+  });
+
+  await check("workers see the answers that concern them, and an older ledger gets its blocks from its answers", () => {
+    const r = newRun("told");
+    const [one, two] = insertCells(db, r.id, [{ host: "a.example.test", feature: "root", cls: "idor" }, { host: "b.example.test", feature: "root", cls: "idor" }]);
+    const say = (question: string, answer: string, cell_id?: number) => answerBlocker(db, addBlocker(db, { run_id: r.id, cell_id, question }), answer);
+    say("May we test the admin sign-in of a.example.test?", "ANSWER-A. Do not call /admin/request.");
+    say("Anything else?", "ANSWER-ALL");
+    say("The phone code?", "ANSWER-B", two);
+    // The domain of a mail address is not the host the address is on.
+    say("A token of a free account that is not @mail.example.test?", "Do not call /token/request.");
+    addBlocker(db, { run_id: r.id, question: "OPEN-QUESTION" });
+    const text = (id: number) => buildWorkerPrompt(db, r, scope, getCell(db, id)!, "brief");
+    const seen = (t: string) => ["ANSWER-A.", "ANSWER-ALL", "ANSWER-B", "OPEN-QUESTION", "refused in code: a.example.test/admin/request"].map((w) => (t.includes(w) ? 1 : 0)).join("");
+    const board = boardText(db, r, scope, "").includes("- a.example.test/admin/request");
+    const old = path.join(tmp, "old.db");
+    db.exec(`VACUUM INTO '${old}'`);
+    const before = openDb(old);
+    before.exec("DROP TABLE forbidden");
+    before.close();
+    const up = openDb(old);
+    const moved = listForbidden(up, r.id).map((b) => `${b.host}${b.path}`).join();
+    up.close();
+    return (seen(text(one)) === "11001" && seen(text(two)) === "01100" && board && moved === "a.example.test/admin/request,*/token/request") || JSON.stringify({ one: seen(text(one)), two: seen(text(two)), board, moved });
   });
 
   db.close();

@@ -1,3 +1,4 @@
+import { banPattern } from "./rulings.ts";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -178,6 +179,14 @@ export function featuresFromUrls(urls: string[], scope: ScopeConfig | null | und
   return features;
 }
 
+/** Keeps the crawler away from what the operator ruled out. It only sends GET. */
+export function crawlSkips(scope: ScopeConfig): string {
+  return (scope.forbidden ?? [])
+    .filter((b) => (!b.method || b.method === "GET") && b.path !== "/")
+    .map((b) => ` -cos ${sq(`(?i)^https?://${b.host === "*" ? "[^/]+" : `${b.host.replace(/[.]/g, "\\.").replaceAll("*", "[^/]*")}(:\\d+)?`}${banPattern(b.path.split(/[?#]/)[0]).replace("(?:/|$)", "([/?#]|$)")}`)}`)
+    .join("");
+}
+
 /** subfinder, httpx, katana and waybackurls, each only when installed. Every host passes the scope before a request. */
 export async function toolRecon(roots: string[], scope: ScopeConfig, log: (line: string) => void = () => {}): Promise<{ hosts: FoundHost[]; features: FoundFeature[]; errors: string[] }> {
   const hosts: FoundHost[] = [];
@@ -217,7 +226,7 @@ export async function toolRecon(roots: string[], scope: ScopeConfig, log: (line:
   const urls: string[] = [];
   const take = (text: string) => urls.push(...text.split(/\r?\n/).map((l) => l.trim()).filter((l) => /^https?:\/\//i.test(l)));
   if (inv.tools.katana && live.length) {
-    const r = await shell(`printf '%s\\n' ${live.slice(0, 5).map((h) => sq(`https://${h}/`)).join(" ")} | katana -silent -d 2 -rl 1 -c 1 -p 1 -timeout 8 -ct 90s -fs fqdn -H ${header} | head -300`, 150_000);
+    const r = await shell(`printf '%s\\n' ${live.slice(0, 5).map((h) => sq(`https://${h}/`)).join(" ")} | katana -silent -d 2 -rl 1 -c 1 -p 1 -timeout 8 -ct 90s -fs fqdn${crawlSkips(scope)} -H ${header} | head -300`, 150_000);
     if (!r.ok) errors.push(`katana: ${r.stderr.trim().slice(0, 120)}`);
     take(r.stdout);
   }

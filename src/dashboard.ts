@@ -4,6 +4,7 @@ import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
   answerBlocker,
+  getBlocker,
   getCell,
   listBlockers,
   listCells,
@@ -11,9 +12,11 @@ import {
   listFindings,
   listHosts,
   listRounds,
+  rulingsOf,
   type CellRow,
   type RunRow,
 } from "./ledger.ts";
+import { rulingsText } from "./rulings.ts";
 import { spawn } from "node:child_process";
 import { evidenceRootFor, runDirFor } from "./worker.ts";
 import { isRunStopped, liveLoop, runDir } from "./runs.ts";
@@ -394,7 +397,7 @@ export function createDashboardServer(db: DatabaseSync, run: RunRow): http.Serve
           send(404, wantsJson ? "application/json" : "text/plain", wantsJson ? JSON.stringify({ ok: false, error: "blocker not found" }) : "blocker not found");
           return;
         }
-        if (wantsJson) send(200, "application/json", JSON.stringify({ ok: true, id, status: "answered" }));
+        if (wantsJson) send(200, "application/json", JSON.stringify({ ok: true, id, status: "answered", note: rulingsText(rulingsOf(db, getBlocker(db, id)!)) }));
         else {
           res.writeHead(303, { location: "/" });
           res.end();

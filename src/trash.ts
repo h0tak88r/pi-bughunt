@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { deleteRun, getRun, openDb, RUN_TABLES, type RunRow } from "./ledger.ts";
+import { deleteRun, forbidFromAnswers, getRun, openDb, RUN_TABLES, type RunRow } from "./ledger.ts";
 import { stateDir } from "./scope.ts";
 import { rawSettings, settingsFile } from "./settings.ts";
 import { evidenceRootFor, runDirFor } from "./worker.ts";
@@ -49,6 +49,7 @@ function unpack(db: DatabaseSync, p: Packed): void {
   try {
     insert("runs", p.run);
     for (const t of RUN_TABLES) for (const row of p.tables[t] ?? []) insert(t, row);
+    if (!p.tables.forbidden) forbidFromAnswers(db, Number(p.run.id));
     db.exec("COMMIT");
   } catch (e) {
     db.exec("ROLLBACK");
@@ -126,7 +127,7 @@ export function exportRun(db: DatabaseSync, run: RunRow, file: string): string {
     delete scope.accounts_file;
     p.run.scope_json = JSON.stringify(scope);
     fs.writeFileSync(path.join(tmp, "run.json"), JSON.stringify({ ...p, state_dir: stateDir() }), { mode: 0o600 });
-    const copy = (from: string, to: string) => fs.existsSync(from) && fs.cpSync(from, path.join(tmp, to), { recursive: true, filter: (f) => !/^(?:accounts\.json|loop\.pid|signup-.*\.json)$/.test(path.basename(f)) });
+    const copy = (from: string, to: string) => fs.existsSync(from) && fs.cpSync(from, path.join(tmp, to), { recursive: true, filter: (f) => !/^(?:accounts\.json|loop\.pid|signup-.*\.json|sessions|.*\.live)$/.test(path.basename(f)) });
     copy(runDirFor(run.id), "run");
     copy(evidenceRootFor(run.id), "evidence");
     fs.mkdirSync(path.dirname(out), { recursive: true });

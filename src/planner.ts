@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  listForbidden,
   allowanceOf,
   listNeeds,
   listRetryable,
@@ -17,6 +18,8 @@ import {
   listRounds,
   type CellRow,
   type RunRow, addUsage, leadsOf } from "./ledger.ts";
+import { banText } from "./rulings.ts";
+import { markRead, messagesFor, PLANNER } from "./workerchat.ts";
 import { knownLines } from "./known.ts";
 import { askedBefore, autoAnswer } from "./permissions.ts";
 import { applyMatrix } from "./matrix.ts";
@@ -197,6 +200,10 @@ export function boardText(db: DatabaseSync, run: RunRow, scope: ScopeConfig, bri
   for (const r of rounds.slice(-3)) lines.push(`- round #${r.id}: ${String(r.answer_json).slice(0, 500)}`);
   const blockers = listBlockers(db, run.id).filter((b) => b.status !== "closed");
   lines.push(`# Questions to the operator (${blockers.length})\n${blockers.map((b) => `- ${b.question}${b.answer ? ` | the operator answered: ${b.answer}` : " | no answer yet"}`).join("\n") || "none"}`);
+  const told = messagesFor(db, run.id, PLANNER).slice(-12);
+  if (told.length) lines.push(`# What the operator wrote to you in the chat (binding, a later line stands above an earlier one)\nFollow it, and say in the assessment what you did with the ones marked new.\n${told.map((m) => `- ${m.state === "waiting" ? "(new) " : ""}${m.text.replace(/\s+/g, " ").slice(0, 1500)}`).join("\n")}`);
+  const banned = listForbidden(db, run.id);
+  if (banned.length) lines.push(`# Ruled out by the operator (refused in code)\nPlan no check that needs one of these, and do not ask for it.\n${banned.map((b) => `- ${banText(b)}`).join("\n")}`);
   const dups = listDupRules(db);
   lines.push(
     `# Known duplicate classes (do NOT plan cells matching these; they are closed duplicates and inserted cells are marked dup)\n${
@@ -242,7 +249,7 @@ export async function runPlannerRound(
   let scope = loadScope();
   if (!scope) {
     try {
-      scope = JSON.parse(run.scope_json || "{}") as ScopeConfig;
+      scope = { ...(JSON.parse(run.scope_json || "{}") as ScopeConfig), forbidden: listForbidden(db, run.id) };
     } catch {
       scope = { in_scope: [] };
     }
@@ -268,6 +275,7 @@ export async function runPlannerRound(
   const may = await permitted(scope);
   const noSignup = signupMissing(run, scope);
   const board = boardText(db, run, scope, briefText, 40, [...may.notes, `test accounts by sign-up: ${noSignup ? `no (${noSignup})` : `yes, on ${signupsLeft(db, run.id)} more hosts`}`]);
+  const told = messagesFor(db, run.id, PLANNER, "waiting");
   const prevPlanRounds = listRounds(db, run.id, "plan");
   const roundNumber = prevPlanRounds.length + 1;
   const ask = `\n\n# Your round\nThis is planner round ${roundNumber}. Pick at most ${maxSelect} queued cells by their integer cell_id from the "Queued cells" list. If none is worth a worker now, return cells: [] and done: true only if the goal is met or nothing remains.`;
@@ -283,6 +291,7 @@ export async function runPlannerRound(
   const { model, answer } = await askModel({ role: "planner", system: systemPrompt, text: fullText, schema: planSchema(maxSelect), log, used: (u) => addUsage(db, { run_id: run.id, role: "planner", ...u }) });
   const answerJson = JSON.stringify(answer);
   const roundId = addRound(db, run.id, "plan", promptRef, answerJson);
+  for (const m of told) markRead(db, m.id);
 
   const cellsNow = listCells(db, run.id);
   const queuedById = new Map([...cellsNow.filter((c) => c.state === "queued"), ...retryable(db, run, scope)].map((c) => [c.id, c]));
