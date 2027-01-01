@@ -155,14 +155,16 @@ export async function runSignupChecks(): Promise<Check[]> {
     const run = getRun(db, createRun(db, { target: "t", program: "p", scope_json: JSON.stringify(scope) }))!;
     const theirs = path.join(tmp, "auth.json");
     fs.writeFileSync(theirs, JSON.stringify({ accounts: { A: { portal: base, login: "x@example.com", password: "y" } } }));
-    const offWhy = [signupMissing(run, { ...scope, may: {} }), signupMissing(run, { ...scope, accounts_file: theirs })];
+    const offWhy = [signupMissing(run, { ...scope, may: {} })];
     upsertHost(db, run.id, { host: "127.0.0.1", status: "live", notes: `GET ${base}/ = 200` });
     upsertFeature(db, run.id, { host: "127.0.0.1", name: "login", endpoint: "/login", method: "GET", about: "login page" });
+    // A host where the operator gave an account gets no sign-up; another one may.
+    const given = addSignupCells(db, run, { ...scope, accounts_file: theirs });
     useRunAccounts(db, run, scope);
     const offered = addSignupCells(db, run, scope);
     const cell = listCells(db, run.id).find((c) => c.cls === SIGNUP)!;
     const board = boardText(db, run, scope, "", 40);
-    add("a sign-up is offered only when it is on and no accounts were given", offWhy.every(Boolean) && offered === 1 && addSignupCells(db, run, scope) === 0 && board.includes(`cell_id=${cell.id} | host=127.0.0.1 | feature=test-accounts | class=signup`), offWhy.join("; "));
+    add("a sign-up is offered only when it is on, and only on hosts without an account of ours", offWhy.every(Boolean) && given === 0 && offered === 1 && addSignupCells(db, run, scope) === 0 && board.includes(`cell_id=${cell.id} | host=127.0.0.1 | feature=test-accounts | class=signup`), offWhy.join("; "));
 
     const tools = new Map<string, any>();
     powerTools({ registerTool: (t: any) => tools.set(t.name, t), on: () => {} } as any);

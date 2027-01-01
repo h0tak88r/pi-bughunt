@@ -15,6 +15,7 @@ import { draftReport, redact } from "./report.ts";
 import { sendRequest } from "./request.ts";
 import { resetCounters, runWithCellContext, type ScopeConfig } from "./scope.ts";
 import { mayLookUp } from "./smartrecon.ts";
+import { checkSafety } from "./safety.ts";
 import { expiresAt, readSession, saveSession, shellWords } from "./sessions.ts";
 import { importTraffic, routeOf } from "./traffic.ts";
 import { exportRun, importRun, listTrash, restoreRun, trashRun } from "./trash.ts";
@@ -101,14 +102,26 @@ export async function runMustChecks(): Promise<Check[]> {
     return (off === undefined && Boolean(on) && got === "Yes,Yes,Yes,No,No,No,No,Nobody,operator,operator") || `${off} ${on} ${got}`;
   });
 
+  await check("our own mailbox is known: no question for it, and a password reset for it may be sent", () => {
+    const q = "An own test account in the customer realm whose mailbox we can read, so the password-reset flow can be tried once to see where the reset link points.";
+    const phone = "Two own accounts (phone and SMS code) whose mailbox we can read.";
+    const reset = (mail: string, url = "https://sso.example.test/realms/x/login-actions/reset-credentials?tab_id=AbC123&client_id=app&execution=0f8fad5b-d9cb-469f-a165-70867728950e") => checkSafety({ method: "POST", url, headers: {}, body: `username=${encodeURIComponent(mail)}` }, scope, [], `mail-${mail}`);
+    const none = [autoAnswer(q), reset("me+pb1@box.test").ok].join();
+    put({ permissions: { skip: true }, signup: { email: "me@box.test", aliases: ["other@box2.test"], mail_command: "true" } });
+    const got = [autoAnswer(q)?.includes("me@box.test, other@box2.test"), autoAnswer(phone) === undefined, reset("me+pb1@box.test").ok, reset("other@box2.test").ok, reset("you@box.test").ok, reset("me@box.test.evil.test").ok, reset("me+pb1@box.test", "https://sso.example.test/api/users/update?user_id=77").ok].join();
+    const board = boardText(db, run, scope, "").includes("never ask for a mailbox");
+    put({});
+    return (none === ",false" && got === "true,true,true,true,false,false,false" && board) || `${none} | ${got} | ${board}`;
+  });
+
   await check("the same wish in other words is asked once", () => {
     const at = new Date().toISOString();
     const q = (question: string, status: string, created_at = at) => ({ question, status, created_at });
     const token = "A Google ID token (openid/email scope) from a free personal Gmail account that the operator owns, so cell 80 can test the admin sign-in.";
     const again = "A Google ID token (openid email scope) from a free personal Gmail account the operator owns, so cell 91 can check the audience claim.";
     const other = "An own test account in the customer realm whose mailbox we can read, to try the password reset once.";
-    const got = [askedBefore(again, [q(token, "answered")]), askedBefore(again, [q(token, "open", "2020-01-01T00:00:00Z")]), askedBefore(again, [q(token, "answered", "2020-01-01T00:00:00Z")]), askedBefore(other, [q(token, "open")])].map(Boolean).join();
-    return got === "true,true,false,false" || got;
+    const got = [askedBefore(again, [q(token, "answered")]), askedBefore(again, [q(token, "open", "2020-01-01T00:00:00Z")]), askedBefore(again, [q(token, "answered", "2020-01-01T00:00:00Z")]), askedBefore(other, [q(token, "open")]), askedBefore(`${again} The one given has expired.`, [q(token, "answered")]), askedBefore(`${again} The one given has expired.`, [q(token, "open")])].map(Boolean).join();
+    return got === "true,true,false,false,false,true" || got;
   });
 
   await check("the planner sees the newest results in words, also after 60 checks", () => {

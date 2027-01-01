@@ -1,4 +1,5 @@
 import type { Account } from "./accounts.ts";
+import { isOwnMail } from "./settings.ts";
 import { hostMatches, type ScopeConfig } from "./scope.ts";
 
 /**
@@ -35,7 +36,8 @@ const HARMLESS = /^(?:0|-1|null|undefined|0{8}-0{4}-0{4}-0{4}-0{12})?['"\\)]{0,3
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ID_KEY = /(?:^|[_\-.[])(?:[iI][dD]s?|[gG][uU][iI][dD]|[uU][uU]?[iI][dD]|[pP][kK])\]?$|[a-z0-9](?:Id|ID|Ids|IDs|Guid|GUID|Uuid|UUID)$/;
 const THING = /(?:user|account|acct|customer|cust|company|org|organi[sz]ation|tenant|domain|message|msg|report|order|invoice|employee|emp|device|file|doc|document|record|item|object|group|team|project|case|ticket|export|queue|member|profile)(?:id|ids|guid|no|num|number|key)?$/i;
-const NOT_AN_OBJECT = /client_?id|session|request_?id|trace|correlation|csrf|nonce|requestverification|^__|^x-(?:hackerone|bug-?bounty|bugcrowd|intigriti|yeswehack)/i;
+/** Names that belong to a sign-in or a form, not to an object: tab_id, execution and session_code are Keycloak's. */
+const NOT_AN_OBJECT = /client_?id|^tab_?id$|^flow_?id$|^interaction_?id$|^execution$|session|request_?id|trace|correlation|csrf|nonce|requestverification|^__|^x-(?:hackerone|bug-?bounty|bugcrowd|intigriti|yeswehack)/i;
 const CHANGE_WORD = /^(?:delete|remove|save|submit|send|resend|release|execute|create|update|insert|add|set|reset|purge|approve|reject|disable|enable|invite|assign|import|upload|move|merge|cancel|revoke)/i;
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
 const SAFE_EMAIL = /@(?:example\.(?:com|org|net)|[\w.-]+\.(?:invalid|test|example))$/i;
@@ -192,7 +194,8 @@ export function checkSafety(req: SafetyRequest, scope: ScopeConfig | null, accou
   for (const r of valuesIn(req)) {
     if (own.has(r.value.trim().toLowerCase()) && r.value.trim().length >= 5) namesUs = true;
     for (const mail of r.value.match(EMAIL) ?? []) {
-      if (!own.has(mail.toLowerCase()) && !SAFE_EMAIL.test(mail)) return deny(`the email address in "${r.key}" is not one of our accounts; use {{A.login}} or an example.com address`);
+      if (isOwnMail(mail)) namesUs = true;
+      else if (!own.has(mail.toLowerCase()) && !SAFE_EMAIL.test(mail)) return deny(`the email address in "${r.key}" is not one of our accounts or mailboxes; use {{A.login}}, our own mailbox with a +tag, or an example.com address`);
     }
     if (/phone|mobile|msisdn|imei/i.test(r.key) && r.value.replace(/\D/g, "").length >= 7 && !own.has(r.value.trim().toLowerCase())) {
       return deny(`the number in "${r.key}" is not one of our test numbers`);

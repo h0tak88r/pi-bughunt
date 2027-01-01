@@ -29,7 +29,7 @@ import { maskString } from "./mask.ts";
 import { skillForClass } from "./matrix.ts";
 import { RACE_MAX } from "./race.ts";
 import { findModel, workerModel } from "./models.ts";
-import { effortFor, researchHeader, type Effort } from "./settings.ts";
+import { effortFor, researchHeader, type Effort, ownMailboxes } from "./settings.ts";
 import { skillFiles, skillMain } from "./skills.ts";
 import { earlierNotes, endpointsIn } from "./notes.ts";
 import { checkHost, registerCwdContext, runWithCellContext, stateDir, unregisterCwdContext, type ScopeConfig, metPause } from "./scope.ts";
@@ -337,6 +337,7 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
   lines.push(`- Keep the whole check to <= ${cap} requests. Every exchange is saved automatically under the evidence directory; use save_evidence for any extra note or output.`);
   lines.push(
     `- Look things up instead of guessing: skill (search for techniques, payloads and bypasses), files (endpoints, secrets and sinks in the pages and scripts you loaded), codec (encoding, hashes, JWT), inbox (mail of our own accounts; give the account name or any address of the operator's own mailbox, e.g. an alias with a +tag you signed up with). These send nothing to the target.`,
+    ownMailboxes().length ? `- Our mailboxes: ${ownMailboxes().join(", ")}, each also with a +tag of your choice. Use one wherever a form of ours needs an address, also for a password reset of our own account, and read the mail with inbox. Every other address is refused.` : `- We have no mailbox here: a step that needs a mail is BLOCKED.`,
     browserMissing() ? `- There is no browser here; use http.` : `- browser is a real Chrome for JavaScript pages, signed-in screens and XSS. It has its own cap of 40 requests, and uses the same cookies as http. With chrome: operator it is the operator's own real Chrome (Interceptor): use it when a page is behind a bot check such as a Cloudflare challenge that the hidden browser cannot pass — it is a normal browser, so the challenge passes and the page loads. A captcha widget on the page is solved with the captcha tool (2captcha: balance, detect, solve). Only when the operator's Chrome is not linked, or the check still refuses, record BLOCKED.`,
     `- The mcp tool reaches the operator's own MCP servers: mcp {action: list} names them, mcp {action: tools, server} lists one server's tools, mcp {action: call, server, tool, arguments} runs one. Useful here: asm and autoar (AutoAR: duplicates, findings, coverage), h1-brain and sec-88 (the operator's notes and disclosed reports), shodan and tavily (OSINT), interceptor, patchright and browse (real browsers; in-scope URLs only), caido, google-workspace-bounty (operator's Gmail/Drive), temp-mail, tempnumber, sms1001, 2captcha, memory. Never submit or comment on a report through hackerone, bugcrowd or yeswehack: that is the operator's alone.`,
     `- Before CONFIRMED, call check_proof with your saved files. If it says NOT PROVEN, get the missing proof or lower the verdict.`,
