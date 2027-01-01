@@ -1210,6 +1210,8 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
         if (r.error) console.log(`  pool error cell #${(r.item as CellRow).id}: ${r.error}`);
       }
     }
+    // A hunt that was stopped ends now; the ideas can wait for its next start.
+    if (!wasExplicit && isRunStopped(db, run.id)) continue;
     if (!wasExplicit) {
       const dream = await maybeDream(db, run, (l) => console.log(`  ${l}`));
       if (dream) console.log(`DREAMER ROUND (round #${dream.roundId}, ${dream.model}) ideas=${dream.ideas.length} cellsQueued=${dream.inserted}`);

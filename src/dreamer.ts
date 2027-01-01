@@ -83,7 +83,8 @@ export async function runDreamRound(db: DatabaseSync, run: RunRow, opts: { log?:
   const parts: string[] = [];
   let budget = 300_000;
   // The newest first: when the room is used up, the oldest are left out.
-  for (const f of [...files].sort((a, b) => Number(/\d+/.exec(b)?.[0] ?? 0) - Number(/\d+/.exec(a)?.[0] ?? 0))) {
+  const age = (f: string): number => fs.statSync(path.join(answersDir, f)).mtimeMs;
+  for (const f of [...files].sort((a, b) => age(b) - age(a))) {
     const name = f.replace(/\.md$/, "");
     const body = fs.readFileSync(path.join(answersDir, f), "utf8");
     bodies.set(name, body);
