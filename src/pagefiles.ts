@@ -21,11 +21,15 @@ export function grepFiles(dir: string, pattern: string, only?: string, max = 40)
     re = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
   }
   const out: string[] = [];
+  let room = 20_000;
   each(dir, only, (name, text) => {
     for (const m of text.matchAll(re)) {
       if (out.length >= max) return;
       // Bundles are one long line, so show the text around the hit and not the line.
-      out.push(`${name}@${m.index}: …${text.slice(Math.max(0, m.index! - 120), m.index! + Math.max(m[0].length, 1) + 160).replace(/\s+/g, " ")}…`);
+      // A pattern such as ".*" takes that whole line: megabytes that no model can hold.
+      const line = `${name}@${m.index}: …${text.slice(Math.max(0, m.index! - 120), m.index! + Math.min(Math.max(m[0].length, 1), 600) + 160).replace(/\s+/g, " ")}…${m[0].length > 600 ? ` (the match has ${m[0].length} characters; use a narrower pattern)` : ""}`;
+      if ((room -= line.length) < 0) return;
+      out.push(line);
     }
   });
   return out;

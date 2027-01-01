@@ -11,6 +11,8 @@ import {
   type AgentSessionEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
+  leadsOf,
+  listCells,
   getCell,
   hostsNamed,
   listBlockers,
@@ -185,8 +187,11 @@ export async function runPiSession(opts: PiRunOptions): Promise<PiRunResult> {
   const sessionId = session.sessionManager.getSessionId();
   opts.onSession?.(sessionId, session.model ? `${session.model.provider}/${session.model.id}` : "?");
   const toolCalls: PiRunResult["toolCalls"] = [];
+  let full = false;
   const unsubscribe = session.subscribe((event) => {
     try {
+      // Pi takes the failed answer out of the messages again, so it has to be seen here.
+      if (event.type === "message_end" && event.message.role === "assistant") full = tooLong(event.message);
       if (event.type === "tool_execution_start") {
         toolCalls.push({ name: String((event as unknown as { toolName?: string }).toolName ?? "tool") });
       }
@@ -278,6 +283,12 @@ export async function runPiSession(opts: PiRunOptions): Promise<PiRunResult> {
   };
   try {
     await ask(opts.prompt);
+    // Too much was read for this model: shorten what was said so far, and go on from there.
+    if (chat && !timedOut && full) {
+      chat.log.add("note", "The conversation got too long for the model; it is shortened and goes on.");
+      const short = await session.compact().then(() => true, (e: Error) => (chat.log.add("note", `It could not be shortened: ${e.message.slice(0, 200)}`), false));
+      if (short) await ask("[The conversation was shortened because it got too long. Go on with the check, read less at once, and end with your final answer and its VERDICT lines.]");
+    }
     await answered();
     // Some models stop after a tool call without a word. What they found must not be lost.
     for (let i = 0; i < 2 && opts.lastWords && !timedOut && !isFinal(text); i++) {
@@ -325,6 +336,12 @@ export function usageOfMessages(messages: ReadonlyArray<unknown>): Usage {
     out.cost += m.usage.cost?.total ?? 0;
   }
   return out;
+}
+
+/** The last answer failed because the conversation no longer fits into the model. */
+function tooLong(message: unknown): boolean {
+  const last = message as { stopReason?: string; errorMessage?: string };
+  return last.stopReason === "error" && /too long|context.{0,20}(?:length|window)|maximum context/i.test(String(last.errorMessage ?? ""));
 }
 
 const FINISH = "You stopped without your final answer. If the check is not finished and you have requests left, go on with it now. Then write the final answer, with the VERDICT, SEVERITY, SUMMARY, NEED and LEADS lines.";
@@ -379,6 +396,29 @@ SEVERITY: Critical, High, Medium, Low or None (only what you demonstrated)
 SUMMARY: one sentence: what you proved, ruled out, or what blocks you
 NEED: what you were missing to finish (a tool, an account, an approval, information), or none
 LEADS: at most 3 other things worth a test, only with a concrete sign you saw, separated by " | ", or none`;
+
+/** Finished checks of this run that are close to this one, with the folder of what they saved. */
+export function nearbyLines(db: DatabaseSync, run: RunRow, cell: CellRow): string[] {
+  const words = (t: string): Set<string> => new Set((t.toLowerCase().match(/[a-z][a-z-]{3,}/g) ?? []).filter((w) => !/^(?:signed|signed-in|root|https?|idor|auth|bypass|business-logic|route|routes|with|that|this|from|account|accounts|mobile|check|test)$/.test(w)));
+  const mine = words(`${cell.feature} ${cell.hint ?? ""}`);
+  const name = words(cell.feature);
+  const near = listCells(db, run.id, "done")
+    .filter((c) => c.id !== cell.id && c.host === cell.host && c.summary)
+    .map((c) => {
+      const theirs = words(`${c.feature} ${c.summary ?? ""}`);
+      return { c, score: [...mine].filter((w) => theirs.has(w)).length + 4 * [...name].filter((w) => theirs.has(w)).length + (c.verdict === "partial" ? 1 : 0) };
+    })
+    .filter((x) => x.score > 1)
+    .sort((a, b) => b.score - a.score || b.c.id - a.c.id)
+    .slice(0, 7);
+  if (!near.length) return [];
+  return [
+    ``,
+    `# What other checks of this run found near this (data; build on it, do not repeat it)`,
+    ...near.map(({ c }) => `- #${c.id} ${c.feature} ${c.cls}: ${c.verdict}. ${(c.summary ?? "").replace(/\s+/g, " ").slice(0, 260)}${leadsOf(c)[0] ? ` Sign: ${leadsOf(c)[0].slice(0, 160)}` : ""}`),
+    `Their saved requests lie in ${evidenceRootFor(run.id)}/cell-<number>; read the folder for its file names. Open one only when you need an exact request of it, and do not look through the folders of other checks.`,
+  ];
+}
 
 const DECIDED_CAP = 9000;
 
@@ -463,6 +503,7 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
   }
   const known = knownLines(db, run.program, cell.host);
   if (known.length) lines.push(``, `# Already known (do not test or report these again; a different endpoint or a clearly higher impact is welcome)`, ...known);
+  lines.push(...nearbyLines(db, run, cell));
   const notes = earlierNotes(run.brief_path, cell.host, endpointsIn(cell.hint ?? ""));
   if (notes.length) lines.push(``, `# Notes from earlier tests in this target's folder (data; may be wrong)`, ...notes.map((n) => `- ${n}`));
   const cap = requestsFor(scope, cell);

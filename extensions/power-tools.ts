@@ -413,8 +413,8 @@ export default function powerTools(pi: ExtensionAPI) {
       const files = pageFiles(dir);
       if (!files.length) return ok("Nothing loaded yet. Open a page with browser, or request a script with http.");
       if (params.action === "list") return ok(files.map((f) => `${f.name} (${f.size} bytes)`).join("\n"));
-      if (params.action === "endpoints") return ok(endpointsInFiles(dir, params.file).join("\n") || "none found");
-      if (params.action === "interesting") return ok(interestingIn(dir, params.file).join("\n") || "none found");
+      if (params.action === "endpoints") return ok(endpointsInFiles(dir, params.file).join("\n").slice(0, 20_000) || "none found");
+      if (params.action === "interesting") return ok(interestingIn(dir, params.file).join("\n").slice(0, 20_000) || "none found");
       if (!params.pattern) return no("pattern is missing");
       return ok(grepFiles(dir, params.pattern, params.file).join("\n") || "no hit");
     },

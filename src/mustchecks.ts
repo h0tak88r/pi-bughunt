@@ -10,6 +10,7 @@ import { allHunts } from "./hunts.ts";
 import { addForbidden, addBlocker, addFinding, addUsage, answerBlocker, createRun, digDeeper, finishCell, getCell, getRun, insertCells, insertDreamCells, KNOWN_CLASSES, listForbidden, removeForbidden, leadsOf, listCells, listFeatures, listFindings, openDb, openLeads, reopenCell, setNeed, setNote, setOutcome, setRunScope, SIGNED_IN, upsertHost, usageOf, type RunRow } from "./ledger.ts";
 import { BUG_CLASSES } from "./matrix.ts";
 import { askedBefore, autoAnswer } from "./permissions.ts";
+import { grepFiles } from "./pagefiles.ts";
 import { boardText, retryable } from "./planner.ts";
 import { applySignedIn, buildMatrix } from "./matrix.ts";
 import { parkHopeless } from "./preflight.ts";
@@ -26,7 +27,7 @@ import { expiresAt, readSession, saveSession, shellWords } from "./sessions.ts";
 import { importTraffic, routeOf } from "./traffic.ts";
 import { exportRun, importRun, listTrash, restoreRun, trashRun } from "./trash.ts";
 import { checkHunts, launchAgent, needsStart, ROUNDS_USED, systemdUnits } from "./watchdog.ts";
-import { buildWorkerPrompt, cellScope, evidenceRootFor, parseVerdict, runDirFor, scopeFromRun } from "./worker.ts";
+import { buildWorkerPrompt, cellScope, evidenceRootFor, nearbyLines, parseVerdict, runDirFor, scopeFromRun } from "./worker.ts";
 
 interface Check {
   name: string;
@@ -600,6 +601,18 @@ export async function runMustChecks(): Promise<Check[]> {
     const got = [go("01012345678"), go("1012345678"), go("+201012345678"), go("01099999999"), go("2345678")].join();
     const s = [parseVerdict("VERDICT: PARTIAL\nSUMMARY:\n- first thing\n- second thing\nNEED: none").summary, parseVerdict("VERDICT: PARTIAL\nSUMMARY: one line\nNEED: none").summary].join(" | ");
     return (got === "true,true,true,false,false" && s === "first thing second thing | one line") || `${got} ${s}`;
+  });
+
+  await check("a search in scripts stays small, and a worker hears of the checks near its own", () => {
+    const dir = path.join(tmp, "big");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "app.js"), `a="/api/x";${"y".repeat(3_000_000)}`);
+    const all = grepFiles(dir, ".*").join("\n").length;
+    const r = newRun("near");
+    const [one, two, far] = insertCells(db, r.id, [{ host: "a.example.test", feature: "signed-in app wallet", cls: "idor" }, { host: "a.example.test", feature: "signed-in app wallet", cls: "business-logic" }, { host: "b.example.test", feature: "signed-in app wallet", cls: "idor" }]);
+    for (const [id, text] of [[one, "WALLET-SUMMARY"], [far, "FAR-SUMMARY"]] as const) done(id, "partial", { summary: text, leads: ["NEAR-SIGN"] });
+    const near = nearbyLines(db, r, getCell(db, two)!).join("\n");
+    return (all < 2_000 && near.includes("WALLET-SUMMARY") && near.includes("NEAR-SIGN") && !near.includes("FAR-SUMMARY")) || `${all} ${near}`;
   });
 
   await check("no real order, payment, message to a person or end of the shared session", () => {

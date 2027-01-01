@@ -23,6 +23,8 @@ interface Reply {
   text?: string;
   tool?: [string, Record<string, unknown>];
   hold?: () => Promise<void>;
+  /** Refuses the request, as a provider does when the conversation is too long. */
+  refuse?: string;
 }
 
 /** A model that follows a script, on this machine only. It speaks the OpenAI chat format. */
@@ -35,6 +37,7 @@ function scripted(script: Array<(ask: Ask) => Reply>): { server: http.Server; as
       const ask = JSON.parse(body) as Ask;
       const r = (script[asks.length] ?? (() => ({ text: "VERDICT: BLOCKED\nSUMMARY: the script is over" })))(ask);
       asks.push(ask);
+      if (r.refuse) return void (a.writeHead(400, { "content-type": "application/json" }), a.end(JSON.stringify({ error: { message: r.refuse, type: "context_length_exceeded" } })));
       a.writeHead(200, { "content-type": "text/event-stream" });
       const send = (delta: unknown, finish: string | null = null) => a.write(`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
       send({ role: "assistant", content: "" });
@@ -129,6 +132,21 @@ export async function runChatChecks(): Promise<Check[]> {
     const mute = insertCells(db, run.id, [{ host: "a.example.test", feature: "mute", cls: "idor" }])[0];
     const r = await work(mute, [() => ({ tool: ["scope_check", look] }), () => ({}), () => ({ text: "VERDICT: PARTIAL\nSEVERITY: Low\nSUMMARY: a sign" })]);
     return (r.asks.length === 3 && said(r.asks[2]).includes("stopped without your final answer") && r.outcome.verdict === "partial" && r.outcome.state === "done") || JSON.stringify({ n: r.asks.length, o: r.outcome });
+  });
+
+  await check("a conversation that got too long is shortened, and the check goes on", async () => {
+    const long = insertCells(db, run.id, [{ host: "a.example.test", feature: "long", cls: "idor" }])[0];
+    const big = path.join(tmp, "state", "evidence", `run-${run.id}`, "cell-998");
+    fs.mkdirSync(big, { recursive: true });
+    fs.writeFileSync(path.join(big, "big.txt"), "FILLER line that takes some room\n".repeat(1400));
+    const r = await work(long, [
+      ...Array.from({ length: 7 }, () => (): Reply => ({ tool: ["read", { path: path.join(big, "big.txt") }] })),
+      () => ({ refuse: "The prompt is too long for the model's context window." }),
+      // The next one asks for a short version of it all.
+      () => ({ text: "SHORT-VERSION of what happened" }),
+      (a) => ({ text: `VERDICT: PARTIAL\nSUMMARY: went on ${said(a).includes("SHORT-VERSION") ? "with the short version" : "without it"}` }),
+    ]);
+    return (r.outcome.verdict === "partial" && r.outcome.parsed.summary === "went on with the short version") || JSON.stringify({ n: r.asks.length, o: r.outcome, notes: readChat(run.id, chatOf(long)).lines.filter((l) => l.kind === "note" || l.kind === "end").map((l) => l.text) });
   });
 
   await check("a worker reads the evidence of its run and folders by name, and nothing else", async () => {
