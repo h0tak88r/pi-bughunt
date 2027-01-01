@@ -26,6 +26,10 @@ Fixed:
 - A worker that stopped without an answer was lost. It is now asked for the answer, and the check is worth another try.
 - Requests that a page broke off counted as a failing host, which was then left alone for 30 minutes. They no longer count, and a first pause is 5 minutes.
 - `run --cell N` runs a check again that has ended.
+- Workers get the applications' scripts whole, and look up how a route is called in them, where they had to guess.
+- Products of a shop may go into our own cart and onto our own bill. Our guard took them for somebody's objects.
+- Workers can read their own evidence, load a page of a neighbouring host without their account getting in the way, and are told only of MCP servers that are there.
+- An address that is ruled out next to one that is needed below it is blocked alone.
 
 New:
 

@@ -83,6 +83,24 @@ async function load(url: string, scope: ScopeConfig): Promise<string> {
   }
 }
 
+/** The scripts of the applications, whole, for the workers to search. */
+export const scriptsDir = (runId: number): string => path.join(runDir(runId), "scripts");
+const scriptFile = (runId: number, host: string, url: string): string => path.join(scriptsDir(runId), `${host}__${path.basename(new URL(url).pathname)}`);
+
+/** Put the scripts that matter for this check where its tool "files" looks. Returns their names. */
+export function giveScripts(runId: number, cell: Pick<CellRow, "host" | "feature">, cwd: string): string[] {
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(scriptsDir(runId)).filter((n) => isSignedIn(cell.feature) || n.startsWith(`${cell.host}__`));
+  } catch {
+    return [];
+  }
+  const dir = path.join(cwd, "bodies");
+  fs.mkdirSync(dir, { recursive: true });
+  for (const n of names) fs.copyFileSync(path.join(scriptsDir(runId), n), path.join(dir, n));
+  return names;
+}
+
 /** Read the scripts once per run and add the signed-in spots of every host with accounts of ours. */
 export async function addSignedInRoutes(db: DatabaseSync, run: RunRow, scope: ScopeConfig, get: (url: string) => Promise<string> = (u) => load(u, scope)): Promise<string[]> {
   const hosts = [...new Set(loadAccounts(scope.accounts_file).flatMap((a) => a.hosts))].filter((h) => checkHost(h, scope).allowed);
@@ -99,7 +117,7 @@ export async function addSignedInRoutes(db: DatabaseSync, run: RunRow, scope: Sc
     // The application's own code, not its libraries.
     .sort((a, b) => Number(/vendor|polyfill|runtime|framework|lib/i.test(a.endpoint!)) - Number(/vendor|polyfill|runtime|framework|lib/i.test(b.endpoint!)) || Number(/index|main|app/i.test(b.endpoint!)) - Number(/index|main|app/i.test(a.endpoint!)))
     .map((f) => ({ host: f.host, url: `https://${f.host}${f.endpoint}` }))
-    .filter((s) => !seen.includes(`${s.url} ${hosts.join()}`));
+    .filter((s) => !seen.includes(`${s.url} ${hosts.join()}`) || !fs.existsSync(scriptFile(run.id, s.host, s.url)));
   // Two scripts per application: one with many parts must not use up the turn of the others.
   const per = new Map<string, number>();
   const pick = scripts.filter((s) => (per.set(s.host, (per.get(s.host) ?? 0) + 1), per.get(s.host)! <= 2)).slice(0, MAX_SCRIPTS);
@@ -107,7 +125,9 @@ export async function addSignedInRoutes(db: DatabaseSync, run: RunRow, scope: Sc
   for (const s of pick) {
     const text = await get(s.url);
     if (!text) continue;
-    seen.push(`${s.url} ${hosts.join()}`);
+    if (!seen.includes(`${s.url} ${hosts.join()}`)) seen.push(`${s.url} ${hosts.join()}`);
+    fs.mkdirSync(scriptsDir(run.id), { recursive: true });
+    fs.writeFileSync(scriptFile(run.id, s.host, s.url), text, { mode: 0o600 });
     const r = routesIn(text, (h) => checkHost(h, scope).allowed);
     const named = hosts.filter((h) => r.hosts.includes(h) && h !== s.host);
     const targets = named.length ? named : hosts.filter((h) => h === s.host);

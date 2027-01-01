@@ -91,6 +91,12 @@ export function readRulings(answer: string, opts: { named?: string; inScope?: (h
       if (((names.length > 1 && !LOCAL_FILE.test(names)) || host) && !out.unclear.includes(sentence)) out.unclear.push(sentence);
     }
   }
+  // "Never send POST /orders; use /orders/review": what the same text works with below it stays open.
+  for (const b of out.bans) {
+    if (b.path === "/" || b.path.endsWith("$")) continue;
+    const below = [...text.matchAll(new RegExp(`${escape(b.path.replace(/\/$/, ""))}\\/[\\w{<-]`, "gi"))];
+    if (below.length && !out.bans.some((x) => x !== b && x.path.startsWith(`${b.path.replace(/\/$/, "")}/`))) b.path = `${b.path.replace(/\/$/, "")}$`;
+  }
   return out;
 }
 
