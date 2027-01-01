@@ -69,7 +69,7 @@ import { chatOf, PLANNER, plannerLines, readChat, writeTo, writeToCheck, written
 import { applyAsmPlan, fetchAsmCorpus, parseAsmCorpus, previewAsmApply } from "./asmrecon.ts";
 import { applyMatrix, CLASS_BY_ID } from "./matrix.ts";
 import { clampAllowance, permitted, runPlannerRound, reconLeads } from "./planner.ts";
-import { addSignedInRoutes } from "./routes.ts";
+import { addAppRoutes, addSignedInRoutes, isSignedIn } from "./routes.ts";
 import { runDreamRound, type DreamResult } from "./dreamer.ts";
 import { evidenceRootFor, runCellWorker, runDirFor, scopeFromRun, parseVerdict } from "./worker.ts";
 import { runValidator } from "./validator.ts";
@@ -188,7 +188,7 @@ const onOff = (flags: Parsed["flags"], key: string): boolean | undefined => {
 function applyMay(scope: ScopeConfig, flags: Parsed["flags"], signupDefault = false): void {
   const script = onOff(flags, "scripts");
   const blind = onOff(flags, "blind-xss");
-  scope.may = { script: script ?? scope.may?.script ?? true, blind_xss: blind ?? scope.may?.blind_xss ?? false, signup: onOff(flags, "signup") ?? scope.may?.signup ?? signupDefault, race: onOff(flags, "race") ?? scope.may?.race ?? false, callback: onOff(flags, "callback") ?? scope.may?.callback ?? true };
+  scope.may = { script: script ?? scope.may?.script ?? true, blind_xss: blind ?? scope.may?.blind_xss ?? false, signup: onOff(flags, "signup") ?? scope.may?.signup ?? signupDefault, race: onOff(flags, "race") ?? scope.may?.race ?? false, callback: onOff(flags, "callback") ?? scope.may?.callback ?? true, real: onOff(flags, "real") ?? scope.may?.real ?? false };
 }
 
 async function cmdInit(db: DatabaseSync, parsed: Parsed): Promise<void> {
@@ -243,6 +243,7 @@ function printSafety(scope: ScopeConfig, run: RunRow): void {
   const accounts = loadAccounts(scope.accounts_file);
   console.log(`  our accounts: ${accounts.map((a) => `${a.name}@${a.hosts.join("+")}${a.session ? (sessionOver(a) ? " (session over)" : " (signed in)") : ""}`).join(", ") || `(none; ${signupMissing(run, scope) ? `sign-up by a worker: no, ${signupMissing(run, scope)}` : "a worker signs up two of ours if the policy allows it"})`}`);
   console.log(`  the planner may hand out: scripts ${scope.may?.script === false ? "off" : "on"}, blind XSS ${scope.may?.blind_xss ? "on" : "off"}, race tests ${scope.may?.race ? "on" : "off"}, callbacks ${scope.may?.callback === false ? "off" : callbackMissing() ? "off (no server set)" : "on"}`);
+  console.log(`  real orders, payments and messages to people: ${scope.may?.real ? "ALLOWED" : "refused in code"}`);
 }
 
 /** Show or change which hosts are test hosts and where our accounts are. */
@@ -797,6 +798,22 @@ function cmdDig(db: DatabaseSync, parsed: Parsed): void {
   const texts = openLeads(db, run.id).find((l) => l.cell.id === id)?.texts ?? [];
   const made = digDeeper(db, id, /^\d+$/.test(rest) ? texts[Number(rest) - 1] : rest || undefined);
   console.log(`QUEUED check #${made}: a closer look at #${id}`);
+}
+
+/** Routes of an app file, or of a list, as signed-in spots. */
+function cmdRoutes(db: DatabaseSync, parsed: Parsed): void {
+  const run = resolveRun(db, parsed.flags);
+  const scope = scopeFromRun(run);
+  const file = parsed.positional[0];
+  if (file) {
+    const at = path.resolve(file);
+    if (!fs.existsSync(at)) throw new Error(`no such file: ${at}`);
+    const added = addAppRoutes(db, run, scope, at, strFlag(parsed.flags, "host", "").split(",").map((h) => h.trim()).filter(Boolean));
+    console.log(added.length ? `ADDED ${added.length} signed-in spots: ${added.join(", ")}` : "no new routes for a host with accounts of ours; name one with --host");
+  }
+  const rows = listFeatures(db, run.id).filter((f) => isSignedIn(f.name));
+  console.log(`SIGNED-IN SPOTS (${rows.length})`);
+  for (const f of rows) console.log(`  ${f.host} ${f.name}: ${(f.about ?? "").slice(0, 200)}`);
 }
 
 /** `chat 59` prints the chat of a check; `chat` alone opens the terminal. */
@@ -1405,7 +1422,7 @@ Your decisions
        write to a worker while it works, or to the planner; a check that ended goes on with your message
   answer --auto                    answer every open question that only asks permission (needs the setting permissions.skip)
   scope [--test-hosts a,b] [--accounts FILE] [--scripts on|off] [--blind-xss on|off]
-       [--race on|off] [--callback on|off]
+       [--race on|off] [--callback on|off] [--real on|off]
        hosts that are test systems, our own accounts, and what the planner may hand out
   allow --host HOST --ids 1[,2] [--cell N] --reason "..." | allow | allow rm N
        your yes for up to 3 real records; without it workers use 0, -1 and our own ids
@@ -1419,6 +1436,9 @@ Your decisions
        file. With only --host, an account you have works on these hosts too
   traffic FILE.har [--account NAME]
        add the routes of recorded traffic (phone, emulator, browser, Burp) and, with --account, its session
+  routes [FILE.apk|.xapk|.ipa|LIST.md] [--host H]
+       what a signed-in user can do; with a file, add the routes of an app or a list. Files next to the brief or the
+       accounts are found by themselves
   leads | dig CHECK [NUMBER | "what to look at"]
        partial results and signs nobody followed; dig queues a closer look
   report FINDING                   write a draft report and a script with the requests; nothing is submitted
@@ -1580,6 +1600,9 @@ async function main(argv: string[]): Promise<number> {
         return 0;
       case "chat":
         cmdChat(db, parsed);
+        return 0;
+      case "routes":
+        cmdRoutes(db, parsed);
         return 0;
       case "say":
         cmdSay(db, parsed);

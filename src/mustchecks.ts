@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -456,7 +457,6 @@ export async function runMustChecks(): Promise<Check[]> {
     await draftReport(db, getRun(db, r.id)!, f, ask);
     const kept = fs.readdirSync(d.dir).some((x) => x !== "report.md" && x.endsWith(".md") && fs.readFileSync(path.join(d.dir, x), "utf8") === "MY EDIT");
     const poc = fs.readFileSync(path.join(d.dir, "poc.sh"), "utf8");
-    const { execFileSync } = await import("node:child_process");
     execFileSync("sh", ["-n", path.join(d.dir, "poc.sh")]);
     const args = execFileSync("sh", ["-c", `curl() { printf '%s\\n' "$@"; }; sleep() { :; }; TOKEN_A=tok; ${poc.replace(/^#!.*\n/, "")}`], { encoding: "utf8" });
     let refused = "";
@@ -592,6 +592,32 @@ export async function runMustChecks(): Promise<Check[]> {
       say("PUT", "/api/cart/products/33775/action", { storeId: 3, userId: 77 }),
     ].join();
     return got === "true,true,false,false,false,false" || got;
+  });
+
+  await check("no real order, payment, message to a person or end of the shared session", () => {
+    const withSession = [{ name: "A", host: "api.example.test", hosts: ["api.example.test"], login: "", password: "", fields: { user_id: "5911286" }, session: { hosts: ["api.example.test"], headers: { Authorization: "Bearer x" }, cookies: "", tokens: {} } }] as never;
+    const go = (method: string, p: string, sc: ScopeConfig = scope) => (checkSafety({ method, url: `https://api.example.test${p}`, headers: {}, body: method === "GET" ? null : "{}", account: "A" }, sc, withSession, `real-${method}${p}`).ok ? 1 : 0);
+    const no = [go("POST", "/api/orders/"), go("POST", "/api/v2/orders"), go("POST", "/api/payment/pay-with-saved-card"), go("POST", "/x-service/api/subscriptions/subscribe"), go("POST", "/crm/api/v2/fresh-desk/ticket"), go("POST", "/crm/api/v3/tickets/batch"), go("POST", "/api/customer-suggestion"), go("POST", "/api/users/logout"), go("GET", "/api/users/logout"), go("POST", "/api/users/5911286/refresh_token"), go("DELETE", "/api/users/me")].join("");
+    const yes = [go("GET", "/api/orders/"), go("POST", "/api/orders/v2/review"), go("POST", "/api/orders/cancel"), go("POST", "/api/coupons/validate"), go("POST", "/api/addresses"), go("PUT", "/api/users/me"), go("POST", "/api/orders/", { ...scope, may: { real: true } }), go("POST", "/api/orders/", { ...scope, test_hosts: ["api.example.test"] })].join("");
+    return (no === "00000000000" && yes === "11111111") || `${no} ${yes}`;
+  });
+
+  await check("routes of an app file become signed-in spots, without those the scripts showed", async () => {
+    const r = newRun("app");
+    const dir = path.join(tmp, "target", "programs", "app");
+    fs.mkdirSync(path.join(dir, "accounts"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "apk", "lib", "arm64-v8a"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "accounts", "a.json"), JSON.stringify({ accounts: { A: { portal: "https://api.example.test/", login: "l", password: "p" } } }));
+    fs.writeFileSync(path.join(dir, "apk", "lib", "arm64-v8a", "libapp.so"), Buffer.from("\0\x01/api/receivers\0\x02/rider-service/api/v1/wallet/transactions\0/api/favorites/cancel/\0/assets/x.png\0/api/orders/v2\0https://api.example.test\0/api/terms\0", "latin1"));
+    execFileSync("zip", ["-q", "-r", "inner.apk", "lib"], { cwd: path.join(dir, "apk") });
+    execFileSync("zip", ["-q", "shop.xapk", "inner.apk"], { cwd: path.join(dir, "apk") });
+    fs.rmSync(path.join(dir, "apk", "inner.apk"));
+    const sc = { ...scope, accounts_file: path.join(dir, "accounts", "a.json") };
+    db.prepare("INSERT INTO features (run_id, host, name, endpoint, method, about) VALUES (?, 'api.example.test', 'signed-in orders', '/api/orders/v2', 'GET', 'Routes: /api/orders/v2.')").run(r.id);
+    const first = await addSignedInRoutes(db, r, sc, async () => "");
+    const second = await addSignedInRoutes(db, r, sc, async () => "");
+    const favorites = listFeatures(db, r.id).find((f) => f.name === "signed-in app favorites");
+    return (first.sort().join() === "api.example.test favorites,api.example.test receivers,api.example.test wallet" && second.length === 0 && favorites?.endpoint === "/api/favorites/cancel/{id}") || JSON.stringify({ first, second, favorites });
   });
 
   await check("an address ruled out next to one that is needed below it is blocked alone", () => {

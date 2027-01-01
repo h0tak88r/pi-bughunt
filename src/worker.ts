@@ -65,6 +65,7 @@ export function cellScope(db: DatabaseSync, run: RunRow, scope: ScopeConfig, cel
       .map((a) => ({ host: a.host, ids: JSON.parse(a.ids) as string[] })),
     forbidden: listForbidden(db, run.id).map(({ host, path, method }) => ({ host, path, method })),
     host: cell.host,
+    may: { real: scope.may?.real === true },
     allow: allowanceOf(cell),
     max_requests: requestsFor(scope, cell),
     min_interval_ms: Math.max(2000, Number(scope.min_interval_ms ?? 2000)),
@@ -353,6 +354,7 @@ export function parseVerdict(answer: string): { verdict: CellVerdict | null; sev
 
 export const requestRules = (): string => `- Requests go through the http tool, the browser tool or, when allowed, hunt.http() in a script. All of them keep the run's scope, add the header ${researchHeader().name}: ${researchHeader().value}, wait >= 2 seconds between requests to a host and count them. Never use any other network means.
 - A check may use up to 3 real object ids that are not ours (0, -1 and our own ids are free); a 4th is a sweep and is refused. Nothing that is not ours is changed, and never send a stranger's email or phone. A refusal is final: do not look for a way around it.
+- Placing an order, paying, and writing to people (tickets, support, suggestions) are refused in code, and so is ending the shared session of our accounts (logout, token refresh). Work with previews, reviews and validations instead.
 - Redirects are not followed. If a Location points to another host, STOP on that path and note it.
 - An answer that is empty, a few characters long, a date, a version or the same for every id proves nothing. "Not empty" is not a record. Missing login matters only when the answer holds data or an action that a stranger must not have.
 - Nothing is masked or redacted: the exchange and the saved files hold the exact request and response bytes. Use the real values for the proof.

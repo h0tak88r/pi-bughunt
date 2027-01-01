@@ -29,6 +29,9 @@ Fixed:
 - Workers get the applications' scripts whole, and look up how a route is called in them, where they had to guess.
 - Products of a shop may go into our own cart and onto our own bill. Our guard took them for somebody's objects.
 - Workers can read their own evidence, load a page of a neighbouring host without their account getting in the way, and are told only of MCP servers that are there.
+- Routes of the mobile app count too: an APK, XAPK or IPA, or a list of routes, next to the brief or the accounts is read by itself; `routes FILE` adds one by hand.
+- Real orders, payments and messages to people are refused in code (`scope --real on` allows them), and so are a logout and a token refresh that would end the session of all checks.
+- Workers read the evidence of the other checks of their run.
 - An address that is ruled out next to one that is needed below it is blocked alone.
 
 New:

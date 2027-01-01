@@ -79,7 +79,15 @@ export interface ScopeConfig {
   host?: string;
   max_requests?: number;
   /** What the operator lets the planner hand out in this run. */
-  may?: { script?: boolean; blind_xss?: boolean; signup?: boolean; race?: boolean; callback?: boolean };
+  may?: {
+    script?: boolean;
+    blind_xss?: boolean;
+    signup?: boolean;
+    race?: boolean;
+    callback?: boolean;
+    /** Real orders, payments and messages to people. Off unless the operator turns it on. */
+    real?: boolean;
+  };
   /** What this check was given. */
   allow?: Allowance;
   min_interval_ms?: number;
