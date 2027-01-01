@@ -343,7 +343,9 @@ export function parseVerdict(answer: string): { verdict: CellVerdict | null; sev
   else if (raw.startsWith("PARTIAL")) verdict = "partial";
   else if (raw.startsWith("BLOCKED")) verdict = "blocked";
   const severity = ["Critical", "High", "Medium", "Low", "None"].find((s) => last("SEVERITY").toLowerCase().startsWith(s.toLowerCase())) ?? "None";
-  const summary = last("SUMMARY").slice(0, 600);
+  // Some models answer in a list under the word; its first line alone says little.
+  const listed = /^[\s*_#>`-]*SUMMARY[*_`]*\s*:[*_`]*[ \t]*\r?\n((?:[ \t]*[-*•].*(?:\r?\n|$))+)/im.exec(String(answer ?? ""))?.[1];
+  const summary = (listed ? listed.replace(/^[ \t]*[-*•][ \t]*/gm, "").replace(/\s+/g, " ").trim() : last("SUMMARY")).slice(0, 600);
   const leads = last("LEADS")
     .split("|")
     .map((x) => x.trim())

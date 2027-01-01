@@ -26,7 +26,7 @@ import { expiresAt, readSession, saveSession, shellWords } from "./sessions.ts";
 import { importTraffic, routeOf } from "./traffic.ts";
 import { exportRun, importRun, listTrash, restoreRun, trashRun } from "./trash.ts";
 import { checkHunts, launchAgent, needsStart, ROUNDS_USED, systemdUnits } from "./watchdog.ts";
-import { buildWorkerPrompt, cellScope, evidenceRootFor, runDirFor, scopeFromRun } from "./worker.ts";
+import { buildWorkerPrompt, cellScope, evidenceRootFor, parseVerdict, runDirFor, scopeFromRun } from "./worker.ts";
 
 interface Check {
   name: string;
@@ -592,6 +592,14 @@ export async function runMustChecks(): Promise<Check[]> {
       say("PUT", "/api/cart/products/33775/action", { storeId: 3, userId: 77 }),
     ].join();
     return got === "true,true,false,false,false,false" || got;
+  });
+
+  await check("our own phone number counts in every form, and a list under SUMMARY is read whole", () => {
+    const mine = [{ name: "A", host: "api.example.test", hosts: ["api.example.test"], login: "+201012345678", password: "p", fields: { phone: "+201012345678" } }] as never;
+    const go = (phone: string) => checkSafety({ method: "POST", url: "https://api.example.test/api/receivers", headers: {}, body: JSON.stringify({ mobile: phone }), account: "A" }, scope, mine, `phone-${phone}`).ok;
+    const got = [go("01012345678"), go("1012345678"), go("+201012345678"), go("01099999999"), go("2345678")].join();
+    const s = [parseVerdict("VERDICT: PARTIAL\nSUMMARY:\n- first thing\n- second thing\nNEED: none").summary, parseVerdict("VERDICT: PARTIAL\nSUMMARY: one line\nNEED: none").summary].join(" | ");
+    return (got === "true,true,true,false,false" && s === "first thing second thing | one line") || `${got} ${s}`;
   });
 
   await check("no real order, payment, message to a person or end of the shared session", () => {

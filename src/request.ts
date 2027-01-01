@@ -107,6 +107,9 @@ export function prepareRequest(params: RequestParams): Prepared | { refused: str
   const accounts = loadAccounts(scope?.accounts_file);
   let accountName = String(params.account ?? "").trim();
   let account = accounts.find((a) => a.name === accountName);
+  // "T1@api.example.com" is how the board writes it.
+  if (!account && accountName.includes("@")) account = accounts.find((a) => a.name === accountName.split("@")[0]);
+  if (account) accountName = account.name;
   let without = "";
   if (accountName && accountName !== "guest" && !account) return refuse(`unknown account "${accountName}"; ours on this host: ${accounts.filter((a) => a.hosts.includes(host)).map((a) => a.name).join(", ") || "none"}`);
   if (account && !account.hosts.includes(host)) {
