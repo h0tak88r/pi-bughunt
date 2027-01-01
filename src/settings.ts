@@ -5,8 +5,8 @@ import path from "node:path";
 export const EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type Effort = (typeof EFFORTS)[number];
 /** script_worker: a worker whose check may run scripts. */
-export type EffortRole = "chat" | "planner" | "dreamer" | "worker" | "script_worker" | "validator";
-const DEFAULT_EFFORT: Record<Exclude<EffortRole, "chat">, Effort> = { planner: "high", dreamer: "high", validator: "medium", script_worker: "medium", worker: "low" };
+export type EffortRole = "chat" | "recon" | "planner" | "dreamer" | "worker" | "script_worker" | "validator";
+const DEFAULT_EFFORT: Record<Exclude<EffortRole, "chat">, Effort> = { recon: "medium", planner: "high", dreamer: "high", validator: "medium", script_worker: "medium", worker: "low" };
 
 /** Everything personal lives here, outside the package: ~/.config/pi-bughunt/config.json. */
 export interface Settings {
@@ -18,6 +18,8 @@ export interface Settings {
   models?: {
     /** "provider/model" from Pi; without it Pi's own default model is used. */
     worker?: string;
+    /** The recon agent; without it the worker's model. */
+    recon?: string;
     /** Tried in order: "provider/model" from Pi, or "claude:<model>" for the Claude Code command. */
     planner?: string[];
     dreamer?: string[];

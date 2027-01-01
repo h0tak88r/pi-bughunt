@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Recon agent: after the plain recon a model (`models.recon`, else the worker's) searches AutoAR, runs recon tools and opens pages to fill gaps, then chooses the pages worth a check and marks junk. Scope and "a tool really showed it" are checked in code. `recon --no-agent` leaves it out.
+- README: a diagram of the team.
 - `mcp` tool: the MCP servers already configured in opencode and Claude Code, with their tools called as they are. `captcha` tool: 2captcha (GeeTest v4/v3, Turnstile, reCAPTCHA, hCaptcha) with a detector and token injection, plus a 2captcha stdio MCP server. `browser` takes `chrome: operator` to drive the operator's own Chrome through Interceptor, scope-checked on every page.
 - `pi-bughunt runs` and `pi-bughunt rm`: list runs with their size, and remove a run's rows, run folder and evidence (`--run N`, `--stopped`, `--all`, `--force` for an active one).
 - The operator's Chrome opens its tabs in a background window of its own (the group is moved there once, and the window id is remembered so later runs reuse it); `browser.background_window: false` keeps them in your window.

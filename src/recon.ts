@@ -123,7 +123,7 @@ export async function probeHosts(hosts: string[], scope: ScopeConfig, o: { runDi
 }
 
 /** Runs on this machine, or over ssh when the settings name another one (recon.ssh). */
-function shell(command: string, timeoutMs: number): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+export function shell(command: string, timeoutMs: number): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   const { ssh, ssh_key } = settings().recon ?? {};
   const [bin, args] = ssh
     ? ["ssh", [...(ssh_key ? ["-i", expandHome(ssh_key)] : []), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", ssh, command]]
@@ -133,8 +133,8 @@ function shell(command: string, timeoutMs: number): Promise<{ ok: boolean; stdou
   });
 }
 
-const sq = (s: string): string => `'${s.replace(/'/g, "'\\''")}'`;
-const HOSTNAME = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
+export const sq = (s: string): string => `'${s.replace(/'/g, "'\\''")}'`;
+export const HOSTNAME = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
 
 /** Which recon tools are there. httpx is also the name of a Python program, so look closer. */
 export async function toolInventory(): Promise<{ reachable: boolean; tools: Record<string, boolean>; error?: string }> {

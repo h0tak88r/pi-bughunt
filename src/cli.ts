@@ -44,6 +44,7 @@ import { blindMissing, pollBlind } from "./blind.ts";
 import { exactHosts, featuresFromUrls, probeHosts, readHostsFile, reconRootsFromScope, toolInventory, toolRecon } from "./recon.ts";
 import { allHunts, findHunt, withConfig } from "./hunts.ts";
 import { killMcp } from "./mcp.ts";
+import { smartRecon } from "./smartrecon.ts";
 import { isRunStopped, liveLoop } from "./runs.ts";
 import { activeProfileName, effortFor, profileNames, rawSettings, removeProfile, researchHeader, saveProfile, saveSetting, settings, settingsFile, type ProfileSpec } from "./settings.ts";
 import { autoAnswer } from "./permissions.ts";
@@ -344,6 +345,18 @@ async function cmdRecon(db: DatabaseSync, parsed: Parsed): Promise<void> {
       for (const f of res.features) upsertFeature(db, run.id, f);
     }
     for (const f of featuresFromUrls(listed.urls, scope, "your list")) upsertFeature(db, run.id, f);
+  }
+  const smart = boolFlag(parsed.flags, "no-agent") ? "" : "yes";
+  if (dryRun && smart) console.log("  would then ask the recon agent to fill gaps and choose the pages worth a check (--no-agent leaves it out)");
+  else if (smart) {
+    try {
+      const r = await smartRecon(db, run, scope, { runDir: runDirFor(run.id), log: (l) => console.log(`  ${l}`) });
+      console.log(`  recon agent (${r.model}): ${r.kept} pages chosen, ${r.junk} left out as junk; used ${Object.entries(r.calls).map(([k, n]) => `${k} ${n}x`).join(", ") || "no tool"}`);
+      console.log(`  ${r.summary.replace(/\s+/g, " ")}`);
+      if (r.dropped.length) console.log(`  thrown away: ${r.dropped.slice(0, 6).join("; ")}${r.dropped.length > 6 ? ` and ${r.dropped.length - 6} more` : ""}`);
+    } catch (e) {
+      console.log(`  recon agent failed, the plain results stay: ${(e instanceof Error ? e.message : String(e)).slice(0, 200)}`);
+    }
   }
   const byStatus: Record<string, number> = {};
   for (const h of listHosts(db, run.id)) byStatus[h.status] = (byStatus[h.status] ?? 0) + 1;
@@ -1036,8 +1049,9 @@ A run
        [--signup on|off]  without accounts, a worker signs up two (needs the setting signup.email)
        make a run. The CSV is the scope export of the program's page; ! marks a host out of scope.
        Also: --in-scope a,b --out-of-scope a,b, or --brief FILE.md with the headings "In scope" and "Out of scope"
-  recon [--source auto|autoar|tools|hosts] [--hosts FILE] [--dry-run]
-       find hosts and features: AutoAR's data, subfinder/httpx/katana, or one GET / per named host
+  recon [--source auto|autoar|tools|hosts] [--hosts FILE] [--no-agent] [--dry-run]
+       find hosts and features: AutoAR's data, subfinder/httpx/katana, or one GET / per named host; then a model
+       (models.recon, else the worker's) fills gaps and chooses the pages worth a check
   plan [--dry-run]                 build the list of checks and ask the planner; --dry-run asks no model
   hunt [--rounds 10] [--workers 4] [--max-cells 12]
        the full loop: planner, workers, validator, dreamer, until the planner is done or you stop it
