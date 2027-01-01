@@ -1,11 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { addUsage, updateFinding, type CellRow, type FindingRow, type RunRow } from "./ledger.ts";
+import { listFindings, addUsage, updateFinding, type CellRow, type FindingRow, type RunRow } from "./ledger.ts";
 import { loadAccounts, ownValues } from "./accounts.ts";
 import { maskString } from "./mask.ts";
 import { matchKnown } from "./known.ts";
-import { earlierNotes, endpointsOf } from "./notes.ts";
+import { normalEndpoint, earlierNotes, endpointsOf } from "./notes.ts";
 import { closeBrowsers } from "./browser.ts";
 import { effortFor } from "./settings.ts";
 import { checkProof, parseProof } from "./proof.ts";
@@ -97,6 +97,27 @@ export function parseValidatorAnswer(answer: string): { verdict: "PASS" | "DOWNG
   const summary = lastField(answer, "SUMMARY").slice(0, 800);
   if (!reproduced && verdict === "PASS") verdict = "KILL";
   return { verdict, reproduced, severity, summary };
+}
+
+/** The request that proved a finding, as "METHOD host/path/{id}"; undefined without a saved proof. */
+export function provenAt(runId: number, cellId: number | null): string | undefined {
+  if (!cellId) return undefined;
+  try {
+    const answer = fs.readFileSync(path.join(runDirFor(runId), "answers", `validate-cell-${cellId}.md`), "utf8");
+    const file = path.basename(parseProof(answer).attack || "none");
+    const q = (JSON.parse(fs.readFileSync(path.join(evidenceRootFor(runId), `cell-${cellId}`, "validator", file), "utf8")) as { request: { method: string; url: string } }).request;
+    const u = new URL(q.url);
+    return `${q.method} ${u.hostname}${normalEndpoint(u.pathname)}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/** An earlier finding of this run that the same request proved. */
+export function sameFinding(db: DatabaseSync, run: RunRow, findingId: number): FindingRow | undefined {
+  const all = listFindings(db, run.id);
+  const at = provenAt(run.id, all.find((f) => f.id === findingId)?.cell_id ?? null);
+  return at ? all.find((f) => f.id < findingId && f.report_state !== "duplicate" && f.validator_state !== "killed" && provenAt(run.id, f.cell_id) === at) : undefined;
 }
 
 export async function runValidator(

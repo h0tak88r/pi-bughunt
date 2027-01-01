@@ -72,7 +72,7 @@ import { clampAllowance, permitted, runPlannerRound, reconLeads } from "./planne
 import { addAppRoutes, addSignedInRoutes, isSignedIn, laneOf, signedInLeft } from "./routes.ts";
 import { runDreamRound, type DreamResult } from "./dreamer.ts";
 import { evidenceRootFor, runCellWorker, runDirFor, scopeFromRun, parseVerdict } from "./worker.ts";
-import { runValidator } from "./validator.ts";
+import { runValidator, sameFinding } from "./validator.ts";
 import { runPool } from "./pool.ts";
 import { addDupRule, formatDupRule, listDupRules, reconcileDuplicates, removeDupRule } from "./dedup.ts";
 import { notify } from "./notify.ts";
@@ -592,6 +592,12 @@ async function processCell(
     }
     console.log(`  validator summary: ${val.summary}`);
     console.log(`  validator answer: ${val.answerPath}`);
+    const twin = sameFinding(db, run, findingId);
+    if (twin) {
+      updateFinding(db, findingId, { report_state: "duplicate", summary: `The same request as finding F${twin.id}. ${val.summary}` });
+      console.log(`  FINDING #${findingId}: the same request proved F${twin.id}; no report of its own`);
+      return { findingId, val };
+    }
     if (DRAFTABLE.has(String(listFindings(db, run.id).find((f) => f.id === findingId)?.validator_state))) await writeDraft(db, run, findingId);
     await notify(`[pi-bughunt] validator verdict=${val.verdict} reproduced=${val.reproduced} severity=${val.severity} for finding #${findingId} (run #${run.id} cell #${fresh.id})`);
     return { findingId, val };
