@@ -566,7 +566,7 @@ export async function runMustChecks(): Promise<Check[]> {
     const now = getRun(db, r.id)!;
     const sc = scopeFromRun(now);
     const asked: string[] = [];
-    const js = 'const b="https://api.example.test";get(`/api/orders/v3/${e}`);post("/api/orders/cancel");get("/api/v2/ordered_before");get("/api/cart_items/v2");get("/api/users/me");get("/api/banners");pay("https://pay.other.test/api/acceptance/payments/pay");img("/api/pic.png")';
+    const js = 'const b="https://api.example.test";get(`/api/orders/v3/${e}`);post("/api/orders/cancel");get("/api/v2/ordered_before");get("/api/cart_items/v2");get("/api/users/me");get("/api/banners");post("/api/acceptance/payments/pay");pay("https://pay.other.test/api/acceptance/payments/pay");img("/api/pic.png")';
     const first = await addSignedInRoutes(db, now, sc, async (u) => (asked.push(u), js));
     const second = await addSignedInRoutes(db, now, sc, async (u) => (asked.push(u), js));
     const made = buildMatrix([{ host: "app.example.test", status: "live" }, { host: "api.example.test", status: "live" }] as never, listFeatures(db, r.id));

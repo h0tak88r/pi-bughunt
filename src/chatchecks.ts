@@ -4,7 +4,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { clearJars } from "./accounts.ts";
-import { addBlocker, answerBlocker, createRun, finishCell, getCell, getRun, insertCells, listForbidden, openDb } from "./ledger.ts";
+import { addBlocker, answerBlocker, createRun, finishCell, getCell, getRun, insertCells, listForbidden, NOTHING_LEFT, openDb, setWhy, updateRunStatus } from "./ledger.ts";
 import { boardText } from "./planner.ts";
 import { resetCounters, type ScopeConfig } from "./scope.ts";
 import { chatOf, messagesFor, PLANNER, plannerLines, readChat, writeTo, writeToCheck, writtenTo } from "./workerchat.ts";
@@ -149,6 +149,15 @@ export async function runChatChecks(): Promise<Check[]> {
     const planner = cli("chat", "planner", "--run", String(run.id));
     const wrote = cli("say", String(id), "FROM-THE-SHELL", "--run", String(run.id));
     return (printed.includes("you: FIRST-WORDS") && printed.includes("worker: Understood") && planner.includes("QUESTION-TWO") && wrote.includes("SAID to check") && messagesFor(db, run.id, chatOf(id), "waiting").some((m) => m.text === "FROM-THE-SHELL")) || JSON.stringify({ printed: printed.slice(0, 500), planner: planner.slice(0, 300), wrote });
+  });
+
+  await check("a named check on a finished hunt leaves it finished", async () => {
+    updateRunStatus(db, run.id, "stopped", true);
+    setWhy(db, run.id, NOTHING_LEFT);
+    const silent = insertCells(db, run.id, [{ host: "silent.example.test", feature: "x", cls: "xss" }])[0];
+    const out = execFileSync(process.execPath, ["--no-warnings", path.join(import.meta.dirname, "..", "bin", "pi-bughunt.mjs"), "run", "--cell", String(silent), "--run", String(run.id)], { encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] });
+    const now = getRun(db, run.id)!;
+    return (out.includes("1 cells parked") && now.status === "stopped" && now.why === NOTHING_LEFT) || JSON.stringify({ out: out.slice(-400), status: now.status, why: now.why });
   });
 
   db.close();

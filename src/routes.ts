@@ -24,6 +24,8 @@ export function isStaticFile(f: Pick<FeatureRow, "name" | "endpoint">): boolean 
 
 const QUOTED = /["'`]((?:https?:\/\/[\w.-]+(?::\d+)?)?\/[A-Za-z0-9_\-./${}:()]*)["'`?]/g;
 const API = /^\/(?:api|rest|graphql|v\d+|[a-z0-9-]+-(?:service|api))(?:\/|$)/i;
+/** Routes of payment providers that applications call from their own scripts (Paymob): never the target's. */
+const PROVIDER = /^\/api\/(?:acceptance|ecommerce\/orders)\//i;
 const MONEY = /(?:^|[/_-])(?:orders?|carts?|basket|checkout|payments?|cards?|wallets?|coupons?|promo\w*|vouchers?|gifts?|referr?al\w*|loyalty|points|credits?|subscriptions?|invoices?|refunds?|tips?|bookings?|withdraw\w*|transfers?)(?=$|[/_\s-])/i;
 const PERSON = /(?:^|[/_-])(?:users?|accounts?|profiles?|address(?:es)?|customers?|members?|notifications?|messages?|documents?|files?|tickets?|favou?rites?|history)(?=$|[/_\s-])/i;
 const STAFF = /(?:^|[/_-])(?:admins?|managers?|internal|staff|employees?|roles?|permissions?)(?=$|[/_\s-])/i;
@@ -41,7 +43,7 @@ export function routesIn(script: string, ours: (host: string) => boolean = () =>
     const other = /^https?:\/\/([^/:]+)/i.exec(m[1])?.[1];
     if (other && !ours(other.toLowerCase())) continue;
     const raw = m[1].replace(/^https?:\/\/[^/]+/, "");
-    if (!API.test(raw) || STATIC.test(raw)) continue;
+    if (!API.test(raw) || STATIC.test(raw) || PROVIDER.test(raw)) continue;
     routes.add(raw.replace(/\$\{[^}]*\}|:[A-Za-z]\w*/g, "{id}").replace(/(.)\/+$/, "$1"));
   }
   const groups = new Map<string, string[]>();

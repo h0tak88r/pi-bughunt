@@ -1248,6 +1248,7 @@ async function startLoop(db: DatabaseSync, parsed: Parsed, mode: "run" | "hunt")
     // Nothing else works on this run: a check that still says "running" lost its process.
     const lost = resetRunningCells(db, run.id);
     if (lost) console.log(`${lost} check(s) were cut off last time; they are back in the queue`);
+    const before = { status: run.status, why: run.why ?? null };
     setWhy(db, run.id, null);
     run.why = null;
     backfillOutcomes(db, run);
@@ -1256,6 +1257,11 @@ async function startLoop(db: DatabaseSync, parsed: Parsed, mode: "run" | "hunt")
       console.log(`run #${run.id} was stopped; it starts again`);
     }
     await runLoop(db, run, parsed, mode);
+    // A few named checks on a hunt that was over do not open it again: a watcher would go on hunting.
+    if (mode === "run" && before.status === "stopped") {
+      updateRunStatus(db, run.id, "stopped");
+      setWhy(db, run.id, before.why);
+    }
   } finally {
     fs.rmSync(lock, { force: true });
   }
