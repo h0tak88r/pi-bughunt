@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { isStaticFile } from "./routes.ts";
+import { isStaticFile, SIGNED_PREFIX } from "./routes.ts";
 import { insertCells, listCells, listFeatures, listHosts, type FeatureRow, type HostRow } from "./ledger.ts";
 
 export interface BugClass {
@@ -283,6 +283,14 @@ export function buildMatrix(hosts: HostRow[], features: FeatureRow[], opts: { ma
     candidates.push(...reordered);
   }
   return out;
+}
+
+/** Checks for the signed-in spots that have none yet, the most promising first. */
+export function applySignedIn(db: DatabaseSync, runId: number, allowedHost?: (h: string) => boolean): number {
+  const have = new Set(listCells(db, runId).map((c) => `${c.host}|${c.feature}|${c.cls}`));
+  const spots = listFeatures(db, runId).filter((f) => f.name.startsWith(SIGNED_PREFIX) && chosenClasses(f).length > 0);
+  const list = buildMatrix(listHosts(db, runId), spots, { allowedHost, have, maxPerHost: 40 });
+  return insertCells(db, runId, list.map((c) => ({ host: c.host, feature: c.feature, cls: c.cls, hint: c.hint }))).length;
 }
 
 /** Build the matrix from the ledger and insert queued cells; returns inserted row ids and candidates. */

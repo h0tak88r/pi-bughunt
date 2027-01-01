@@ -11,10 +11,10 @@ import { addForbidden, addBlocker, addFinding, addUsage, answerBlocker, createRu
 import { BUG_CLASSES } from "./matrix.ts";
 import { askedBefore, autoAnswer } from "./permissions.ts";
 import { boardText, retryable } from "./planner.ts";
-import { buildMatrix } from "./matrix.ts";
+import { applySignedIn, buildMatrix } from "./matrix.ts";
 import { parkHopeless } from "./preflight.ts";
 import { crawlSkips } from "./recon.ts";
-import { addSignedInRoutes, giveScripts, signedInLeft } from "./routes.ts";
+import { addSignedInRoutes, giveScripts, laneOf, signedInLeft } from "./routes.ts";
 import { readRulings } from "./rulings.ts";
 import { burst, runRace } from "./race.ts";
 import { draftReport, redact } from "./report.ts";
@@ -617,7 +617,12 @@ export async function runMustChecks(): Promise<Check[]> {
     const first = await addSignedInRoutes(db, r, sc, async () => "");
     const second = await addSignedInRoutes(db, r, sc, async () => "");
     const favorites = listFeatures(db, r.id).find((f) => f.name === "signed-in app favorites");
-    return (first.sort().join() === "api.example.test favorites,api.example.test receivers,api.example.test wallet" && second.length === 0 && favorites?.endpoint === "/api/favorites/cancel/{id}") || JSON.stringify({ first, second, favorites });
+    upsertHost(db, r.id, { host: "api.example.test", status: "live" });
+    const lanes = ["signed-in cart", "signed-in app orders", "signed-in app wallet", "signed-in app wallet", "root"].map((feature) => laneOf({ host: "h", feature }));
+    if (lanes[0] !== lanes[1] || lanes[2] !== lanes[3] || lanes[0] === lanes[2] || lanes[4] !== "h") return lanes.join();
+    const made = [applySignedIn(db, r.id), applySignedIn(db, r.id)].join();
+    const first_ = signedInLeft(db, r, sc)[0];
+    return (first.sort().join() === "api.example.test favorites,api.example.test receivers,api.example.test wallet" && second.length === 0 && favorites?.endpoint === "/api/favorites/cancel/{id}" && made === "4,0" && first_?.cls === "idor") || JSON.stringify({ first, second, favorites, made, first_ });
   });
 
   await check("an address ruled out next to one that is needed below it is blocked alone", () => {

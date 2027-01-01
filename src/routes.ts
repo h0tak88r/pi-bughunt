@@ -286,6 +286,18 @@ export async function addSignedInRoutes(db: DatabaseSync, run: RunRow, scope: Sc
   return [...new Set(added)];
 }
 
+/**
+ * Checks that must not run at the same time share a lane. A host takes one worker; signed-in checks of one
+ * host take three, because their time goes into thinking and the requests to it still wait for each other.
+ * All that touches the basket stays in one lane: two workers in one cart would mislead each other.
+ */
+export function laneOf(c: Pick<CellRow, "host" | "feature">): string {
+  if (!isSignedIn(c.feature)) return c.host;
+  if (/cart|order|coupon|checkout|payment|basket|signed-in-app/i.test(c.feature)) return `${c.host}#basket`;
+  const n = [...c.feature].reduce((x, ch) => (x * 31 + ch.charCodeAt(0)) % 9973, 7) % 2;
+  return `${c.host}#${n}`;
+}
+
 /** Signed-in checks that wait on hosts where we have accounts: the hunt is not over before they ran. */
 export function signedInLeft(db: DatabaseSync, run: RunRow, scope: ScopeConfig): CellRow[] {
   const money = (c: CellRow): number => Number(c.cls === "idor") * 2 + Number(MONEY.test(c.feature));

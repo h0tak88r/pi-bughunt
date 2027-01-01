@@ -69,7 +69,7 @@ import { chatOf, PLANNER, plannerLines, readChat, writeTo, writeToCheck, written
 import { applyAsmPlan, fetchAsmCorpus, parseAsmCorpus, previewAsmApply } from "./asmrecon.ts";
 import { applyMatrix, CLASS_BY_ID } from "./matrix.ts";
 import { clampAllowance, permitted, runPlannerRound, reconLeads } from "./planner.ts";
-import { addAppRoutes, addSignedInRoutes, isSignedIn } from "./routes.ts";
+import { addAppRoutes, addSignedInRoutes, isSignedIn, laneOf } from "./routes.ts";
 import { runDreamRound, type DreamResult } from "./dreamer.ts";
 import { evidenceRootFor, runCellWorker, runDirFor, scopeFromRun, parseVerdict } from "./worker.ts";
 import { runValidator } from "./validator.ts";
@@ -1186,7 +1186,7 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
     jobs = await dropSilentHosts(db, jobs);
     if (jobs.length < asked) console.log(`preflight: ${asked - jobs.length} cells parked, their host does not answer`);
     if (jobs.length) {
-      console.log(`POOL round ${round}: ${jobs.length} cells, workers=${workers}, one per host`);
+      console.log(`POOL round ${round}: ${jobs.length} cells, workers=${workers}, one per host, three for signed-in checks of one`);
       const results = await runPool(
         jobs,
         async (cell: CellRow) => {
@@ -1203,7 +1203,7 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
             return { error: msg };
           }
         },
-        { workers, maxPerHost: 1, hostOf: (c: CellRow) => c.host, shouldStop: () => isRunStopped(db, run.id) || Boolean((full = over())) },
+        { workers, maxPerHost: 1, hostOf: laneOf, shouldStop: () => isRunStopped(db, run.id) || Boolean((full = over())) },
       );
       for (const r of results) {
         if (r.skipped) console.log(`WORKER cell #${(r.item as CellRow).id}: skipped (stop requested)`);

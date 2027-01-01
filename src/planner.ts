@@ -23,7 +23,7 @@ import { banText } from "./rulings.ts";
 import { markRead, messagesFor, PLANNER } from "./workerchat.ts";
 import { knownLines } from "./known.ts";
 import { askedBefore, autoAnswer } from "./permissions.ts";
-import { applyMatrix } from "./matrix.ts";
+import { applySignedIn, applyMatrix } from "./matrix.ts";
 import { parkHopeless, newAccountSince } from "./preflight.ts";
 import { ownMailboxes, skipPermissions } from "./settings.ts";
 import { loadAccounts } from "./accounts.ts";
@@ -260,6 +260,9 @@ export async function runPlannerRound(
   if (!scope || !Array.isArray(scope.in_scope)) scope = { in_scope: [] };
   if (opts.buildMatrix !== false) {
     const allowedHost = (h: string) => checkHost(h, scope!).allowed;
+    // What our accounts can reach never waits for the queue to run low.
+    const own = applySignedIn(db, run.id, allowedHost);
+    if (own) log(`matrix: ${own} new signed-in checks`);
     // The queue is filled up when it runs low, with the best spots that had no check yet.
     const waiting = listCells(db, run.id, "queued").length;
     const first = !listCells(db, run.id).length;
