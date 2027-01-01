@@ -39,6 +39,11 @@ export interface FeatureRow {
   method: string | null;
   auth: string | null;
   about: string | null;
+  /** Set by the recon agent: what the page is, the bug classes that fit, its place in the order, or why it is left out. */
+  kind?: string | null;
+  classes?: string | null;
+  rank?: number | null;
+  skip?: string | null;
 }
 
 export interface CellRow {
@@ -259,6 +264,8 @@ export function openDb(file: string = dbPath()): DatabaseSync {
   for (const [name, type] of [["note", "TEXT"], ["need", "TEXT"], ["allow", "TEXT"], ["doing", "TEXT"], ["tries", "INTEGER DEFAULT 0"], ["summary", "TEXT"], ["severity", "TEXT"], ["leads", "TEXT"], ["stop", "TEXT"]]) {
     if (!have.has(name)) db.exec(`ALTER TABLE cells ADD COLUMN ${name} ${type}`);
   }
+  const cols = new Set((db.prepare("PRAGMA table_info(features)").all() as Array<{ name: string }>).map((c) => c.name));
+  for (const [name, type] of [["kind", "TEXT"], ["classes", "TEXT"], ["rank", "INTEGER"], ["skip", "TEXT"]]) if (!cols.has(name)) db.exec(`ALTER TABLE features ADD COLUMN ${name} ${type}`);
   const runCols = new Set((db.prepare("PRAGMA table_info(runs)").all() as Array<{ name: string }>).map((c) => c.name));
   if (!runCols.has("why")) db.exec("ALTER TABLE runs ADD COLUMN why TEXT");
   try {
@@ -360,9 +367,14 @@ export function upsertFeature(
   return asNumber(res.lastInsertRowid);
 }
 
+/** What the recon agent says about a page; fields left out stay as they are. */
+export function rankFeature(db: DatabaseSync, id: number, r: { kind?: string; classes?: string[]; rank?: number; skip?: string | null; about?: string }): void {
+  db.prepare("UPDATE features SET kind = COALESCE(?, kind), classes = COALESCE(?, classes), rank = COALESCE(?, rank), skip = ?, about = COALESCE(?, about) WHERE id = ?").run(r.kind ?? null, r.classes ? JSON.stringify(r.classes) : null, r.rank ?? null, r.skip ?? null, r.about ?? null, id);
+}
+
 export function listFeatures(db: DatabaseSync, runId: number, host?: string): FeatureRow[] {
   if (host) return db.prepare("SELECT * FROM features WHERE run_id = ? AND host = ? ORDER BY id").all(runId, host) as unknown as FeatureRow[];
-  return db.prepare("SELECT * FROM features WHERE run_id = ? ORDER BY host, id").all(runId) as unknown as FeatureRow[];
+  return db.prepare("SELECT * FROM features WHERE run_id = ? ORDER BY skip IS NOT NULL, rank IS NULL, rank, host, id").all(runId) as unknown as FeatureRow[];
 }
 
 export function insertCells(

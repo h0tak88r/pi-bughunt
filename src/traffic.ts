@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { listFeatures, listHosts, upsertFeature, upsertHost } from "./ledger.ts";
+import { listFeatures, listHosts, rankFeature, upsertFeature, upsertHost } from "./ledger.ts";
 import { checkHost, type ScopeConfig } from "./scope.ts";
 import { harRequests, type HarRequest } from "./sessions.ts";
 
@@ -103,8 +103,8 @@ export function importTraffic(db: DatabaseSync, runId: number, scope: ScopeConfi
   const live = new Map(listHosts(db, runId).map((h) => [h.host, h]));
   for (const h of hosts) if (live.get(h)?.status !== "live") upsertHost(db, runId, { host: h, ip: live.get(h)?.ip, tech: live.get(h)?.tech, notes: `seen in ${source} | ${live.get(h)?.notes ?? ""}`.slice(0, 400), status: "live" });
   const before = listFeatures(db, runId).length;
-  for (const e of routes.values())
-    upsertFeature(db, runId, {
+  for (const e of routes.values()) {
+    const id = upsertFeature(db, runId, {
       host: e.host,
       name: e.route.slice(0, 120),
       endpoint: e.route,
@@ -112,5 +112,8 @@ export function importTraffic(db: DatabaseSync, runId: number, scope: ScopeConfi
       auth: e.signedIn ? (e.anonymous ? "both" : "signed in") : "anonymous",
       about: [`From ${source}, ${e.n}x, answered ${[...e.statuses].join("/") || "?"}`, e.query.size ? `query: ${[...e.query].join(", ")}` : "", e.fields.size ? `body: ${[...e.fields].join(", ")}` : ""].filter(Boolean).join("; ").slice(0, 600),
     });
+    // The operator used this route, so it is not junk, whatever the recon agent thought.
+    rankFeature(db, id, { skip: null });
+  }
   return { requests: all.length, routes: listFeatures(db, runId).length - before, hosts: [...hosts], outside: [...outside] };
 }

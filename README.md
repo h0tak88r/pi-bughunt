@@ -6,6 +6,29 @@ It never submits a report. You read the evidence and decide.
 
 > Only for systems you may test: a bug bounty program, a disclosure policy that allows it, or your own lab. Read the program's rules before you start. You are responsible for what you run.
 
+## The team
+
+```mermaid
+flowchart TD
+  you["You<br/>scope, policy, accounts"] --> recon["Recon agent<br/>DeepSeek v4.1 Flash, effort medium"]
+  recon --> planner["Planner<br/>Claude Opus 5.6, effort xhigh"]
+  planner <--> questions["Questions<br/>you answer"]
+  recon -->|leads, first rounds| workers
+  planner --> workers["4 workers<br/>DeepSeek v4.1 Flash, effort low<br/>medium with scripts"]
+  workers -->|partial| open["Leads<br/>you can dig deeper"]
+  open -->|worth another try| planner
+  workers -->|confirmed| validator["Validator<br/>DeepSeek v4.1 Flash, effort medium"]
+  validator --> finding["Finding with a draft report<br/>you review and submit"]
+  workers -->|all answers| dreamer["Dreamer<br/>Claude Mythos 5.2, effort high"]
+  dreamer -->|ideas, next round| planner
+  classDef agent fill:#EEEDFE,stroke:#534AB7,color:#26215C
+  classDef plain fill:#EFEFEF,stroke:#5E5E5E,color:#2C2C2C
+  class recon,planner,workers,validator,dreamer agent
+  class you,questions,open,finding plain
+```
+
+Purple is an AI agent, gray is you or plain code. The models are an example of a mixed setup: strong models plan and look for ideas, a cheap one does the many checks. You choose your own (see [Settings](#settings)). The validator uses the same model as the workers.
+
 ## Install
 
 You need Node 22.19 or newer, [Pi](https://github.com/earendil-works/pi) with a model set up, and Python 3 for exploit scripts.
@@ -224,9 +247,10 @@ With a wildcard DNS record and certificate, `callback.wildcard true` gives every
 | --- | --- |
 | `header.name`, `header.value` | header on every request, so the program knows it is you (default `X-Bug-Bounty: pi-bughunt`) |
 | `models.worker` | `provider/model` from Pi; without it Pi's default model |
+| `models.recon` | model of the recon agent, `provider/model` from Pi; without it the worker's |
 | `models.planner`, `models.dreamer` | tried in order; `claude:<model>` uses the Claude Code command |
 | `profile`, `profiles` | the profile in use and the saved ones (`pi-bughunt profile ...`); `PI_BUGHUNT_PROFILE` or `--profile NAME` overrides for one command |
-| `effort.planner`, `effort.dreamer`, `effort.validator`, `effort.worker`, `effort.script_worker`, `effort.chat` | how hard each agent thinks: `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Defaults: planner and dreamer `high`, validator and workers with scripts `medium`, other workers `low`, the chat as in Pi. Some providers ignore it |
+| `effort.recon`, `effort.planner`, `effort.dreamer`, `effort.validator`, `effort.worker`, `effort.script_worker`, `effort.chat` | how hard each agent thinks: `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Defaults: planner and dreamer `high`, recon, validator and workers with scripts `medium`, other workers `low`, the chat as in Pi. Some providers ignore it |
 | `signup.email`, `signup.mail_command` | when you give no accounts, a worker signs up two (`you+tag@…`) if the policy allows it. `mail_command` starts a Google Workspace MCP server that reads the confirmation mail |
 | `permissions.skip` | `true` answers the planner's permission questions ("may workers do this on our own accounts?") with yes, so a hunt runs without you. Off by default: a yes can go against a rule that only you know |
 | `limits.cost`, `limits.tokens` | stop a hunt when one start has used this many dollars or million tokens |
@@ -241,7 +265,7 @@ With a wildcard DNS record and certificate, `callback.wildcard true` gives every
 | `discord_webhook` | messages about questions and findings |
 | `state_dir` | where the ledger and evidence are kept (default `~/.local/state/pi-bughunt`) |
 
-Recon uses AutoAR when it is set, else subfinder and its friends when they are installed, else one request to each host you name.
+Recon uses AutoAR when it is set, else subfinder and its friends when they are installed, else one request to each host you name. Then the recon agent looks at the result: it searches AutoAR (read only), runs a recon tool or opens a page where data is thin, looks things up in your own shodan, tavily, sec-88 or h1-brain MCP server when there is one, tries reading requests of its own (at most 50 for each host), connects what it saw, chooses the pages worth a check with the bug classes that fit, and leaves static files out. Code checks the scope of every host it names and throws away any page that no tool showed. Up to 24 leads go straight to the workers with their first steps, so the first rounds need no planner, and later the planner reads this sorted picture and not the raw lists: an expensive planner model costs less. `pi-bughunt recon --no-agent` leaves it out.
 
 The `browser` tool needs [Interceptor](https://github.com/Hacker-Valley-Media/Interceptor) and Chrome for Testing, and works on macOS. Without it the other tools still work, but XSS cannot be proven.
 

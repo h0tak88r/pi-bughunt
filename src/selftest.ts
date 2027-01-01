@@ -13,9 +13,11 @@ import { dreamDue } from "./cli.ts";
 import { createDashboardServer } from "./dashboard.ts";
 import { addDupRule, listDupRules, matchDupRule, reconcileDuplicates, removeDupRule } from "./dedup.ts";
 import { allHunts, configFiles, findHunt, withConfig } from "./hunts.ts";
-import { addBlocker, addFinding, createRun, finishCell, getBlocker, getCell, getRun, insertCells, insertDreamCells, listCells, listFeatures, listFindings, listHosts, openDb, updateRunStatus } from "./ledger.ts";
+import { addBlocker, addFinding, createRun, finishCell, getBlocker, getCell, getRun, insertCells, insertDreamCells, listCells, listFeatures, listFindings, listHosts, openDb, updateRunStatus, upsertFeature, upsertHost } from "./ledger.ts";
+import { buildMatrix } from "./matrix.ts";
+import { applyRecon, Shown } from "./smartrecon.ts";
 import { notify } from "./notify.ts";
-import { boardText } from "./planner.ts";
+import { boardText, reconLeads } from "./planner.ts";
 import { runPool } from "./pool.ts";
 import { runDir, runState } from "./runs.ts";
 import { reconRootsFromScope } from "./recon.ts";
@@ -341,6 +343,27 @@ export async function runSelftest(opts: { offline?: boolean; verbose?: boolean; 
         board.includes("Known duplicate classes") &&
         board.includes("REF 1001");
       return { ok, detail: `dup=${dup} queued=${queued} ids=${ids.join(",")} boardDup=${board.includes("Known duplicate classes")}` };
+    });
+
+    await attempt("the recon agent only keeps live in-scope pages a tool showed, and the checks follow it", () => {
+      const id = createRun(tdb, { target: "recon", program: "recon", goal: "", brief_path: "" });
+      const sc = { in_scope: ["*.example.test"] };
+      for (const host of ["web.example.test", "api.example.test"]) upsertHost(tdb, id, { host, status: "live" });
+      const junk = upsertFeature(tdb, id, { host: "web.example.test", name: "url /manifest.json", endpoint: "/manifest.json", method: "GET" });
+      const shown = new Shown();
+      shown.addText(`fetch("/v1/orders/{id}")`);
+      shown.add("api.example.test", "/v0/orders/0");
+      const ids = shown.has("api.example.test", "/v0/orders/{id}") && !shown.has("web.example.test", "/v0/orders/{id}") && !shown.has("api.example.test", "/v0/users/{id}");
+      const page = (host: string, endpoint: string) => ({ host, name: "orders API", endpoint, method: "GET", kind: "json-api", classes: ["idor"], why: "takes an id" });
+      const r = applyRecon(tdb, id, sc, { pages: [page("api.example.test", "/v1/orders/{id}"), page("api.example.test", "/made/up"), page("evil.test", "/v1/orders/{id}"), page("dead.example.test", "/v1/orders/{id}")], junk: [junk] }, shown);
+      const cells = buildMatrix(listHosts(tdb, id), listFeatures(tdb, id));
+      const lead = (host: string) => ({ host, title: `v0 orders on ${host}`, class: "auth-bypass", facts: "400 without login", steps: "GET /v0/orders/0", proof: "an order" });
+      const more = applyRecon(tdb, id, sc, { pages: [], leads: [lead("https://api.example.test:443/"), lead("evil.test")], junk: [] }, shown);
+      const ready = reconLeads(tdb, getRun(tdb, id)!, sc, 12);
+      const leadsOk = more.leads === 1 && ready.length === 1 && ready[0].host === "api.example.test";
+      tdb.prepare("DELETE FROM runs WHERE id = ?").run(id);
+      const got = cells.map((c) => `${c.host} ${c.cls}`).join();
+      return { ok: ids && leadsOk && r.kept === 1 && r.junk === 1 && r.dropped.length === 3 && got === "api.example.test idor", detail: `${JSON.stringify(r)} ${got}` };
     });
 
     await attempt("a stopped run whose process still works is stopping, not hunting", () => {

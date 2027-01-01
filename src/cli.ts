@@ -10,6 +10,7 @@ import {
   usageByRole,
   usageOf,
   usageText,
+  type Usage,
   addApproval,
   addFinding,
   createRun,
@@ -51,12 +52,13 @@ import { blindMissing, pollBlind } from "./blind.ts";
 import { exactHosts, featuresFromUrls, probeHosts, readHostsFile, reconRootsFromScope, toolInventory, toolRecon } from "./recon.ts";
 import { allHunts, findHunt, withConfig } from "./hunts.ts";
 import { killMcp } from "./mcp.ts";
+import { smartRecon } from "./smartrecon.ts";
 import { isRunStopped, liveLoop } from "./runs.ts";
 import { activeProfileName, effortFor, profileNames, rawSettings, removeProfile, researchHeader, saveProfile, saveSetting, settings, settingsFile, type ProfileSpec } from "./settings.ts";
 import { autoAnswer } from "./permissions.ts";
 import { applyAsmPlan, fetchAsmCorpus, parseAsmCorpus, previewAsmApply } from "./asmrecon.ts";
 import { applyMatrix, CLASS_BY_ID } from "./matrix.ts";
-import { clampAllowance, permitted, runPlannerRound } from "./planner.ts";
+import { clampAllowance, permitted, runPlannerRound, reconLeads } from "./planner.ts";
 import { runDreamRound, type DreamResult } from "./dreamer.ts";
 import { evidenceRootFor, runCellWorker, runDirFor, scopeFromRun, parseVerdict } from "./worker.ts";
 import { runValidator } from "./validator.ts";
@@ -357,6 +359,18 @@ async function cmdRecon(db: DatabaseSync, parsed: Parsed): Promise<void> {
       for (const f of res.features) upsertFeature(db, run.id, f);
     }
     for (const f of featuresFromUrls(listed.urls, scope, "your list")) upsertFeature(db, run.id, f);
+  }
+  const smart = boolFlag(parsed.flags, "no-agent") ? "" : "yes";
+  if (dryRun && smart) console.log("  would then ask the recon agent to fill gaps and choose the pages worth a check (--no-agent leaves it out)");
+  else if (smart) {
+    try {
+      const r = await smartRecon(db, run, scope, { runDir: runDirFor(run.id), log: (l) => console.log(`  ${l}`), over: limits(parsed.flags) });
+      console.log(`  recon agent (${r.model}): ${r.kept} pages chosen, ${r.leads} leads ready for the workers, ${r.junk} left out as junk; used ${Object.entries(r.calls).map(([k, n]) => `${k} ${n}x`).join(", ") || "no tool"}`);
+      console.log(`  ${r.summary.replace(/\s+/g, " ")}`);
+      if (r.dropped.length) console.log(`  thrown away: ${r.dropped.slice(0, 6).join("; ")}${r.dropped.length > 6 ? ` and ${r.dropped.length - 6} more` : ""}`);
+    } catch (e) {
+      console.log(`  recon agent failed, the plain results stay: ${(e instanceof Error ? e.message : String(e)).slice(0, 200)}`);
+    }
   }
   const byStatus: Record<string, number> = {};
   for (const h of listHosts(db, run.id)) byStatus[h.status] = (byStatus[h.status] ?? 0) + 1;
@@ -1026,10 +1040,14 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
     }
     const wasExplicit = hadExplicitFlag && explicitCells.length > 0;
     let cellIds: number[] = [];
+    let leads: CellRow[] = [];
     if (wasExplicit) {
       cellIds = explicitCells.slice();
       explicitCells = [];
       console.log(`ROUND ${round}/${totalRounds} explicit cells: ${cellIds.map((id) => `#${id}`).join(", ")} workers=${workers}`);
+    } else if ((leads = reconLeads(db, run, scope, maxCells)).length) {
+      cellIds = leads.map((c) => c.id);
+      console.log(`ROUND ${round}/${totalRounds}: ${cellIds.length} leads of the recon agent, no planner needed`);
     } else {
       const plan = await runPlannerRound(db, run, { buildMatrix: true, maxCells: MAX_MATRIX_CELLS, maxSelect: maxCells, log: (l) => console.log(`  ${l}`) });
       console.log(`PLANNER ROUND ${plan.roundNumber} (round #${plan.roundId}, ${plan.model})`);
@@ -1113,8 +1131,8 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
   await notify(`[pi-bughunt] run #${run.id} (${run.target}) ended, ${why}: ${summary}`);
 }
 
-/** Says why the hunt must stop when it has used what the operator set for one start, by option or setting. */
-function limitCheck(db: DatabaseSync, runId: number, flags: Parsed["flags"], since: string): () => string | undefined {
+/** Says why work must stop when it has used what the operator set for one start, by option or setting. */
+function limits(flags: Parsed["flags"]): (u: Usage) => string | undefined {
   const num = (flag: string, setting: number | string | undefined): number => {
     const v = Number(strFlag(flags, flag, "") || setting || 0);
     if (!Number.isFinite(v) || v < 0) throw new Error(`--${flag} must be a number`);
@@ -1122,13 +1140,16 @@ function limitCheck(db: DatabaseSync, runId: number, flags: Parsed["flags"], sin
   };
   const cost = num("max-cost", settings().limits?.cost);
   const tokens = num("max-tokens", settings().limits?.tokens);
-  return () => {
-    if (!cost && !tokens) return undefined;
-    const u = usageOf(db, runId, since);
+  return (u) => {
     if (cost && u.cost >= cost) return `the cost limit of $${cost} is reached ($${u.cost.toFixed(2)})`;
     if (tokens && (u.tokens_in + u.tokens_cached + u.tokens_out) / 1e6 >= tokens) return `the limit of ${tokens} million tokens is reached`;
     return undefined;
   };
+}
+
+function limitCheck(db: DatabaseSync, runId: number, flags: Parsed["flags"], since: string): () => string | undefined {
+  const over = limits(flags);
+  return () => over(usageOf(db, runId, since));
 }
 
 /** One loop per run at a time; a run that was stopped starts again. */
@@ -1268,8 +1289,9 @@ A run
        [--signup on|off]  without accounts, a worker signs up two (needs the setting signup.email)
        make a run. The CSV is the scope export of the program's page; ! marks a host out of scope.
        Also: --in-scope a,b --out-of-scope a,b, or --brief FILE.md with the headings "In scope" and "Out of scope"
-  recon [--source auto|autoar|tools|hosts] [--hosts FILE] [--dry-run]
-       find hosts and features: AutoAR's data, subfinder/httpx/katana, or one GET / per named host
+  recon [--source auto|autoar|tools|hosts] [--hosts FILE] [--no-agent] [--dry-run]
+       find hosts and features: AutoAR's data, subfinder/httpx/katana, or one GET / per named host; then a model
+       (models.recon, else the worker's) fills gaps and chooses the pages worth a check
   plan [--dry-run]                 build the list of checks and ask the planner; --dry-run asks no model
   hunt [--rounds 10] [--workers 4] [--max-cells 12]
        the full loop: planner, workers, validator, dreamer, until the planner is done or you stop it

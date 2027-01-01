@@ -124,6 +124,20 @@ export function clampAllowance(raw: unknown, may: Omit<Permitted, "notes">, why 
 
 export const PLAN_SCHEMA: Record<string, unknown> = planSchema(3);
 
+function reconSummary(runId: number): string {
+  try {
+    return String((JSON.parse(fs.readFileSync(path.join(runDirFor(runId), "recon", "agent-answer.json"), "utf8")) as { summary?: string }).summary ?? "").replace(/\s+/g, " ").slice(0, 800);
+  } catch {
+    return "";
+  }
+}
+
+/** Leads of the recon agent that wait for a worker: they come with their steps, so no planner has to choose them. */
+export function reconLeads(db: DatabaseSync, run: RunRow, scope: ScopeConfig, max: number): CellRow[] {
+  parkHopeless(db, run, scope);
+  return listCells(db, run.id, "queued").filter((c) => c.hint?.startsWith("[recon] ") && !c.tries).slice(0, max);
+}
+
 export function boardText(db: DatabaseSync, run: RunRow, scope: ScopeConfig, briefText: string, limit = 40, may: string[] = []): string {
   const lines: string[] = [];
   lines.push(`# Goal\n${run.goal || "high/critical bug on the new assets"}`);
@@ -133,13 +147,20 @@ export function boardText(db: DatabaseSync, run: RunRow, scope: ScopeConfig, bri
   if (briefText) lines.push(`# Brief\n${briefText.slice(0, 20_000).trim()}`);
   const hosts = listHosts(db, run.id, "live");
   lines.push(`# Live hosts (${hosts.length})`);
-  for (const h of hosts.slice(0, 60)) lines.push(`- ${h.host}${h.tech ? ` [${h.tech}]` : ""}${h.notes ? ` — ${(h.notes ?? "").slice(0, 180)}` : ""}`);
-  if (hosts.length > 60) lines.push(`... and ${hosts.length - 60} more live hosts`);
-  const features = listFeatures(db, run.id);
+  const features = listFeatures(db, run.id).filter((f) => !f.skip);
+  // After the recon agent has sorted the target, the planner needs its choice and not the raw lists.
+  const sorted = features.some((f) => f.rank != null);
+  const withPages = new Set(features.filter((f) => f.rank != null).map((f) => f.host));
+  const summary = reconSummary(run.id);
+  if (summary) lines.push(`What recon made of it: ${summary}`);
+  if (sorted) lines.push(hosts.map((h) => `${h.host}${withPages.has(h.host) && h.tech ? ` [${h.tech}]` : ""}`).slice(0, 120).join(", "));
+  else for (const h of hosts.slice(0, 60)) lines.push(`- ${h.host}${h.tech ? ` [${h.tech}]` : ""}${h.notes ? ` — ${(h.notes ?? "").slice(0, 180)}` : ""}`);
+  if (!sorted && hosts.length > 60) lines.push(`... and ${hosts.length - 60} more live hosts`);
   lines.push(`# Features (${features.length})`);
   // Routes with a session and those from recorded traffic say most about the application.
   const rank = (f: (typeof features)[number]): number => Number(/signed|our accounts|both/.test(f.auth ?? "")) * 2 + Number(/^From /.test(f.about ?? ""));
-  for (const f of [...features].sort((a, b) => rank(b) - rank(a)).slice(0, 140)) lines.push(`- ${f.host} :: ${f.name} (${f.method ?? "GET"} ${f.endpoint ?? "/"}) auth=${f.auth ?? "?"} — ${(f.about ?? "").slice(0, 200)}`);
+  const show = sorted ? features.filter((f) => f.rank != null || rank(f) > 0).slice(0, 60) : [...features].sort((a, b) => rank(b) - rank(a)).slice(0, 140);
+  for (const f of show) lines.push(`- ${f.host} :: ${f.name} (${f.method ?? "GET"} ${f.endpoint ?? "/"}) auth=${f.auth ?? "?"} — ${(f.about ?? "").slice(0, 200)}`);
   const cells = listCells(db, run.id);
   // Sign-ups first: other cells wait for them.
   const queued = cells.filter((c) => c.state === "queued").sort((a, b) => Number(b.cls === SIGNUP) - Number(a.cls === SIGNUP));

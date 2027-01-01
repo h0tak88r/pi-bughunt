@@ -14,6 +14,7 @@ import { burst, runRace } from "./race.ts";
 import { draftReport, redact } from "./report.ts";
 import { sendRequest } from "./request.ts";
 import { resetCounters, runWithCellContext, type ScopeConfig } from "./scope.ts";
+import { mayLookUp } from "./smartrecon.ts";
 import { expiresAt, readSession, saveSession, shellWords } from "./sessions.ts";
 import { importTraffic, routeOf } from "./traffic.ts";
 import { exportRun, importRun, listTrash, restoreRun, trashRun } from "./trash.ts";
@@ -301,6 +302,12 @@ export async function runMustChecks(): Promise<Check[]> {
     const burp = importTraffic(db, run.id, scope, `<items><item><url><![CDATA[https://m2.example.test/v2/me]]></url><method><![CDATA[GET]]></method><request base64="true"><![CDATA[${Buffer.from("GET /v2/me HTTP/1.1\r\nHost: m2.example.test\r\nCookie: a=b\r\n\r\n").toString("base64")}]]></request><status>200</status></item></items>`);
     const ok = r.routes === 1 && r.outside.join() === "ads.test" && f.length === 1 && f[0].endpoint === "/api/users/{id}/orders" && f[0].auth === "both" && /query: page/.test(f[0].about!) && /item\.sku/.test(f[0].about!) && !/SECRETVALUE|s3cr3t/.test(f[0].about!) && burp.routes === 1 && routeOf("/a/0f8fad5b-d9cb-469f-a165-70867728950e/menu") === "/a/{id}/menu";
     return ok || JSON.stringify({ r, f, burp });
+  });
+
+  await check("the recon agent looks things up, and never lets others open pages for it", () => {
+    const yes = ["tavily_search", "shodan_search", "search_disclosed_reports", "searchDocumentation", "fetch_program_scopes"].filter(mayLookUp).length;
+    const no = ["tavily_crawl", "tavily_extract", "tavily_map", "tavily_research", "submit_report", "fetch_attachment", "sendFeedback"].filter(mayLookUp);
+    return (yes === 5 && !no.length) || `${yes} ${no}`;
   });
 
   await check("leads are listed by weight, and digging queues one once", () => {

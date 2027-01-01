@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Recon agent: after the plain recon a model (`models.recon`, else the worker's) searches AutoAR, runs recon tools and opens pages to fill gaps, tries a few read-only ideas of its own, then chooses the pages worth a check and marks junk. Scope and "a tool really showed it" are checked in code. `recon --no-agent` leaves it out. Its leads go straight to the workers, so the first rounds need no planner call, and the planner's board shows the sorted picture instead of the raw lists.
+- README: a diagram of the team.
 Fixed:
 
 - The dashboard answered any web page that the operator had open: one could start a hunt or answer questions. It now refuses other origins and host names, and changes only by POST.
