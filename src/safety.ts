@@ -133,6 +133,8 @@ function changes(req: SafetyRequest): boolean {
   if (m === "PUT" || m === "PATCH" || m === "DELETE") return true;
   if (String(req.body ?? "").includes("mutation") && /"query"\s*:\s*"\s*mutation|^\s*mutation/.test(String(req.body))) return true;
   const last = decode(new URL(req.url).pathname).split("/").filter(Boolean).pop() ?? "";
+  // "create-4f2a.js" is a part of the page, not an order to create something.
+  if (/^(?:GET|HEAD)$/.test(m) && STATIC_FILE.test(last)) return false;
   return CHANGE_WORD.test(last);
 }
 

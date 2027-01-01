@@ -26,7 +26,7 @@ import { checkSafety } from "./safety.ts";
 import { expiresAt, readSession, saveSession, shellWords } from "./sessions.ts";
 import { importTraffic, routeOf } from "./traffic.ts";
 import { exportRun, importRun, listTrash, restoreRun, trashRun } from "./trash.ts";
-import { checkHunts, launchAgent, needsStart, ROUNDS_USED, systemdUnits } from "./watchdog.ts";
+import { BROKE, checkHunts, launchAgent, needsStart, ROUNDS_USED, systemdUnits } from "./watchdog.ts";
 import { buildWorkerPrompt, cellScope, evidenceRootFor, nearbyLines, parseVerdict, runDirFor, scopeFromRun } from "./worker.ts";
 
 interface Check {
@@ -428,8 +428,10 @@ export async function runMustChecks(): Promise<Check[]> {
     const lost = mk("w-lost", "active", null, true);
     mk("w-rounds", "active", ROUNDS_USED, false);
     mk("w-done", "active", "the named checks are done", false);
+    const broke = mk("w-broke", "active", `${BROKE}the planner did not answer`, false);
     const go: string[] = [];
     for (let i = 0; i < 4; i++) await checkHunts((h) => (go.push(h.run.target), 1));
+    if (go.filter((x) => x === "w-broke").length !== 3 || getRun(db, broke.id)!.status !== "stopped") return `broke ${go.join()}`;
     const counts = ["w-never", "w-stopped", "w-lost", "w-rounds", "w-done"].map((t) => go.filter((x) => x === t).length).join();
     const after = getRun(db, lost.id)!;
     const p = launchAgent();
@@ -591,8 +593,10 @@ export async function runMustChecks(): Promise<Check[]> {
       say("DELETE", "/api/cart_items/v2/combination/991", null),
       say("PUT", "/api/products/33775", { price: 1 }),
       say("PUT", "/api/cart/products/33775/action", { storeId: 3, userId: 77 }),
+      say("GET", "/assets/create-4f2a.js", null, ""),
+      say("GET", "/api/create", null, ""),
     ].join();
-    return got === "true,true,false,false,false,false" || got;
+    return got === "true,true,false,false,false,false,true,false" || got;
   });
 
   await check("our own phone number counts in every form, and a list under SUMMARY is read whole", () => {

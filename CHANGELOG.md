@@ -36,6 +36,8 @@ Fixed:
 - Workers hear what the checks near theirs found, with where it is saved, and do not search for it.
 - The other API servers an app names, under the same domain and in scope, get the sessions of our accounts by themselves.
 - Report drafts take their severity from the CVSS vector and say when the worker claimed more, name the fields that only the attack shows, put each request below its step, and hide phone numbers.
+- One slow answer of the planner ended a whole hunt. It is asked once more, and the hunt goes on with the checks that wait; the watchdog starts a hunt again that broke.
+- Workers repeat what refused a guest as one of our accounts.
 - Real orders, payments and messages to people are refused in code (`scope --real on` allows them), and so are a logout and a token refresh that would end the session of all checks.
 - Workers read the evidence of the other checks of their run.
 - An address that is ruled out next to one that is needed below it is blocked alone.

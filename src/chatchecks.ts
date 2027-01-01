@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -8,6 +8,7 @@ import { addBlocker, answerBlocker, createRun, finishCell, getCell, getRun, inse
 import { boardText } from "./planner.ts";
 import { resetCounters, type ScopeConfig } from "./scope.ts";
 import { chatOf, messagesFor, PLANNER, plannerLines, readChat, writeTo, writeToCheck, writtenTo } from "./workerchat.ts";
+import { BROKE } from "./watchdog.ts";
 import { runCellWorker } from "./worker.ts";
 
 interface Check {
@@ -177,6 +178,19 @@ export async function runChatChecks(): Promise<Check[]> {
     const planner = cli("chat", "planner", "--run", String(run.id));
     const wrote = cli("say", String(id), "FROM-THE-SHELL", "--run", String(run.id));
     return (printed.includes("you: FIRST-WORDS") && printed.includes("worker: Understood") && planner.includes("QUESTION-TWO") && wrote.includes("SAID to check") && messagesFor(db, run.id, chatOf(id), "waiting").some((m) => m.text === "FROM-THE-SHELL")) || JSON.stringify({ printed: printed.slice(0, 500), planner: planner.slice(0, 300), wrote });
+  });
+
+  await check("a hunt goes on without its planner, and says what broke when it cannot", async () => {
+    const r = getRun(db, createRun(db, { target: "mute", program: "mute", goal: "g", brief_path: "", scope_json: JSON.stringify(scope) }))!;
+    insertCells(db, r.id, [{ host: "silent.example.test", feature: "x", cls: "xss" }]);
+    const { server, asks } = scripted(Array.from({ length: 20 }, () => () => ({ refuse: "503 the model is busy" })));
+    await new Promise<void>((ok) => server.listen(0, "127.0.0.1", () => ok()));
+    fs.writeFileSync(path.join(tmp, "agent", "models.json"), JSON.stringify({ providers: { script: { baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, api: "openai-completions", apiKey: "x", models: [{ id: "m", contextWindow: 200000, maxTokens: 4000 }] } } }));
+    const out = await new Promise<string>((ok) => execFile(process.execPath, ["--no-warnings", path.join(import.meta.dirname, "..", "bin", "pi-bughunt.mjs"), "hunt", "--rounds", "5", "--run", String(r.id)], { timeout: 90_000, env: { ...process.env, PI_BUGHUNT_MODEL_PAUSE_MS: "10" } }, (_e, a, b) => ok(`${a}${b}`)));
+    server.closeAllConnections();
+    server.close();
+    const why = getRun(db, r.id)!.why ?? "";
+    return (out.includes("go on without it") && out.includes("asking once more") && why.startsWith(BROKE) && asks.length >= 2) || JSON.stringify({ why, asks: asks.length, out: out.slice(-900) });
   });
 
   await check("a named check on a finished hunt leaves it finished", async () => {

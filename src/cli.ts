@@ -69,7 +69,7 @@ import { chatOf, PLANNER, plannerLines, readChat, writeTo, writeToCheck, written
 import { applyAsmPlan, fetchAsmCorpus, parseAsmCorpus, previewAsmApply } from "./asmrecon.ts";
 import { applyMatrix, CLASS_BY_ID } from "./matrix.ts";
 import { clampAllowance, permitted, runPlannerRound, reconLeads } from "./planner.ts";
-import { addAppRoutes, addSignedInRoutes, isSignedIn, laneOf } from "./routes.ts";
+import { addAppRoutes, addSignedInRoutes, isSignedIn, laneOf, signedInLeft } from "./routes.ts";
 import { runDreamRound, type DreamResult } from "./dreamer.ts";
 import { evidenceRootFor, runCellWorker, runDirFor, scopeFromRun, parseVerdict } from "./worker.ts";
 import { runValidator } from "./validator.ts";
@@ -83,7 +83,7 @@ import { DRAFTABLE, draftReport } from "./report.ts";
 import { readSession, removeSession, saveSession, sessionText } from "./sessions.ts";
 import { importTraffic } from "./traffic.ts";
 import { emptyTrash, exportRun, findTrash, importRun, KEEP_DAYS, listTrash, restoreRun, trashRun } from "./trash.ts";
-import { checkHunts, installWatchdog, logLines, removeWatchdog, ROUNDS_USED, watchdogStatus } from "./watchdog.ts";
+import { BROKE, checkHunts, installWatchdog, logLines, removeWatchdog, ROUNDS_USED, watchdogStatus } from "./watchdog.ts";
 import { listKnown, matchKnown, saveKnown } from "./known.ts";
 import { endpointsOf } from "./notes.ts";
 import { addAccountHosts, dropSilentHosts, parkHopeless } from "./preflight.ts";
@@ -1111,6 +1111,8 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
   const over = limitCheck(db, run.id, parsed.flags, began);
   let why = hadExplicitFlag ? "the named checks are done" : mode === "run" ? "the small round is done" : ROUNDS_USED;
   let full: string | undefined;
+  /** Rounds in a row without an answer of the planner. */
+  let silent = 0;
   for (let round = 1; round <= totalRounds; round++) {
     await lookForBlind(db, run);
     if (isRunStopped(db, run.id)) {
@@ -1150,7 +1152,21 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
       cellIds = leads.map((c) => c.id);
       console.log(`ROUND ${round}/${totalRounds}: ${cellIds.length} leads of the recon agent, no planner needed`);
     } else {
-      const plan = await runPlannerRound(db, run, { buildMatrix: true, maxCells: MAX_MATRIX_CELLS, maxSelect: maxCells, log: (l) => console.log(`  ${l}`) });
+      let plan: Awaited<ReturnType<typeof runPlannerRound>>;
+      try {
+        plan = await runPlannerRound(db, run, { buildMatrix: true, maxCells: MAX_MATRIX_CELLS, maxSelect: maxCells, log: (l) => console.log(`  ${l}`) });
+        silent = 0;
+      } catch (e) {
+        // One bad hour of a model must not end a hunt: the best checks that wait go on without it.
+        const msg = e instanceof Error ? e.message : String(e);
+        const own = signedInLeft(db, run, scope);
+        const rest = listCells(db, run.id, "queued").filter((c) => !own.some((o) => o.id === c.id)).sort((a, b) => Number(/^\[/.test(b.hint ?? "")) - Number(/^\[/.test(a.hint ?? "")) || b.id - a.id);
+        const next = [...own, ...rest].slice(0, Math.min(6, maxCells));
+        console.log(`ROUND ${round}/${totalRounds}: the planner did not answer (${msg.slice(0, 200)}); ${next.length} waiting checks go on without it`);
+        if (++silent >= 3 || !next.length) throw new Error(`the planner did not answer: ${msg.slice(0, 200)}`);
+        for (const c of next) if (!c.allow) setAllowance(db, c.id, clampAllowance({ script: true, requests: 20 }, await permitted(scope), "chosen without the planner"));
+        plan = { selected: next.map((cell) => ({ cell_id: cell.id, why: "chosen without the planner", allow: {}, cell })), done: false, roundNumber: 0, roundId: 0, model: "none", assessment: "", queuedCount: next.length, totalCells: 0, needs_operator: [], newBlockers: [], promptRef: "" };
+      }
       console.log(`PLANNER ROUND ${plan.roundNumber} (round #${plan.roundId}, ${plan.model})`);
       console.log(`  assessment: ${plan.assessment}`);
       console.log(`  done=${plan.done} queued=${plan.queuedCount} matrix=${plan.totalCells} maxSelect=${maxCells}`);
@@ -1281,6 +1297,10 @@ async function startLoop(db: DatabaseSync, parsed: Parsed, mode: "run" | "hunt")
       updateRunStatus(db, run.id, "stopped");
       setWhy(db, run.id, before.why);
     }
+  } catch (e) {
+    // The watchdog starts a hunt again that broke; without a reason it would look like one that was idle.
+    if (mode === "hunt") setWhy(db, run.id, `${BROKE}${(e instanceof Error ? e.message : String(e)).slice(0, 200)}`);
+    throw e;
   } finally {
     fs.rmSync(lock, { force: true });
   }

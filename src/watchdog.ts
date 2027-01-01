@@ -15,6 +15,8 @@ import { settingsFile } from "./settings.ts";
  * one that was stopped, never started, finished, or that reached its limit.
  */
 export const ROUNDS_USED = "rounds used up";
+/** How the reason of a hunt begins that ended on an error. */
+export const BROKE = "something broke: ";
 const MAX_CRASHES = 4;
 const HOUR = 3_600_000;
 const LABEL = "io.github.h0tak88r.pi-bughunt.watchdog";
@@ -29,6 +31,8 @@ interface Memory {
 export function needsStart(h: Pick<Hunt, "state" | "run">, lock: string): "crashed" | "rounds" | undefined {
   if (h.state !== "idle") return undefined;
   if (h.run.why === ROUNDS_USED) return "rounds";
+  // It ended because something broke, not because it was done or somebody stopped it.
+  if (h.run.why?.startsWith(BROKE)) return "crashed";
   // The lock is removed at every normal end, so one that is left means the process was lost.
   return !h.run.why && fs.existsSync(lock) ? "crashed" : undefined;
 }
