@@ -382,7 +382,7 @@ export async function runSelftest(opts: { offline?: boolean; verbose?: boolean; 
         const all = allHunts();
         const headers = all.map((h) => `${h.run.target}:${h.run.id}:${withConfig(h.config, () => settings().header?.name)}`).sort().join();
         const same = process.env.PI_BUGHUNT_CONFIG === path.join(dir, "config.json");
-        const found = ["1", "2", "sec", "3"].map((x) => findHunt(all, x)?.run.target ?? "-").join();
+        const found = [String(all[0]?.n), String(all[1]?.n), "sec", "99999"].map((x) => findHunt(all, x)?.run.target ?? "-").join();
         return { ok: headers === "first:1:X-A,second:1:X-B" && found === "first,second,second,-" && same && configFiles().length === 3, detail: `${headers} ${found}` };
       } finally {
         for (const [k, v] of [["PI_BUGHUNT_CONFIG", env.c], ["PI_BUGHUNT_STATE_DIR", env.s], ["PI_BUGHUNT_DB", env.d]] as const) {
