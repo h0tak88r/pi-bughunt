@@ -16,6 +16,9 @@ Fixed:
 - **Permission questions are no longer answered yes by default.** `config set permissions.skip true` turns that on. It now knows such questions in any wording, says no to orders, payments, messages to real people and hosts out of scope, and the planner no longer asks for the same thing twice in other words.
 - `rm` and `/hunt-rm` move a hunt to the trash for 30 days; `--now` deletes.
 
+- The planner and the workers know your mailboxes (`signup.email`, `signup.aliases`) and no longer ask for one. Password resets for them, and the sign-in steps of Keycloak, were refused by our own guard.
+- Sign-ups are also offered when you gave accounts for other hosts, and a sign-up that made no account no longer uses up one of the three.
+
 New:
 
 - Sessions: `session add` and `/hunt-session` take a cURL command, headers, cookies, a token or a HAR file.

@@ -5,7 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { accountsForHost, loadAccounts } from "./accounts.ts";
 import { addBlocker, insertCells, listBlockers, listCells, listFeatures, listHosts, setAllowance, setRunScope, type CellRow, type RunRow } from "./ledger.ts";
 import { mailMissing } from "./mailbox.ts";
-import { autoAnswer } from "./permissions.ts";
+import { askedBefore, autoAnswer } from "./permissions.ts";
 import { featureKind } from "./matrix.ts";
 import { checkHost, HARD_MAX_REQUESTS, signinHosts, type ScopeConfig } from "./scope.ts";
 import { settings } from "./settings.ts";
@@ -46,11 +46,10 @@ function writeFile(file: string, v: AccountsFile): void {
 }
 
 /** Why this run cannot make accounts of its own; undefined when it can. */
-export function signupMissing(run: Pick<RunRow, "id">, scope: ScopeConfig): string | undefined {
+export function signupMissing(_run: Pick<RunRow, "id">, scope: ScopeConfig): string | undefined {
   if (scope.may?.signup !== true) return "not turned on for this run";
-  if (!settings().signup?.email) return "no address for sign-ups (setting signup.email)";
-  const given = scope.accounts_file === runAccounts(run.id) ? readFile(scope.accounts_file).base : scope.accounts_file;
-  return loadAccounts(given).length ? "the operator gave accounts" : undefined;
+  // Accounts of the operator count for their own hosts only; addSignupCells leaves those hosts out.
+  return settings().signup?.email ? undefined : "no address for sign-ups (setting signup.email)";
 }
 
 /** Point the run at its own accounts file, which includes the operator's, so that new accounts count at once. */
@@ -63,10 +62,14 @@ export function useRunAccounts(db: DatabaseSync, run: RunRow, scope: ScopeConfig
   setRunScope(db, run.id, run.scope_json);
 }
 
-const started = (db: DatabaseSync, runId: number): Set<string> => new Set(listCells(db, runId).filter((c) => c.cls === SIGNUP && c.state !== "queued" && c.state !== "parked").map((c) => c.host));
+const tried = (db: DatabaseSync, runId: number) => listCells(db, runId).filter((c) => c.cls === SIGNUP && c.state !== "queued" && c.state !== "parked");
+/** Hosts whose form was tried, also where it made no account: nobody fills in forms all over a program. */
+const MAX_SIGNUP_TRIES = 6;
 
 export function signupsLeft(db: DatabaseSync, runId: number): number {
-  return Math.max(0, MAX_SIGNUP_HOSTS - started(db, runId).size);
+  const all = tried(db, runId);
+  const made = new Set(all.filter((c) => c.state === "running" || c.verdict === "confirmed" || c.verdict === "partial").map((c) => c.host));
+  return Math.max(0, Math.min(MAX_SIGNUP_HOSTS - made.size, MAX_SIGNUP_TRIES - new Set(all.map((c) => c.host)).size));
 }
 
 /** Offer the planner a sign-up check on live hosts that have a login or an application and no account of ours. */
@@ -184,7 +187,9 @@ export async function runSignup(ctx: RunCellContext, cell: CellRow, run = runCel
   if (saved.length < 2) {
     const why = (outcome.parsed.need || outcome.parsed.summary || "the sign-up did not finish").slice(0, 400);
     question = `Test accounts on ${cell.host}: ${saved.length ? "only one could be made" : "none could be made"}. ${why} Then give them with: pi-bughunt scope --accounts FILE`;
-    if (!listBlockers(db, ctx.run.id).some((b) => b.cell_id === cell.id && b.status !== "closed")) {
+    const all = listBlockers(db, ctx.run.id);
+    if (askedBefore(question, all) && !all.some((b) => b.cell_id === cell.id)) question = undefined;
+    else if (!all.some((b) => b.cell_id === cell.id && b.status !== "closed")) {
       const auto = autoAnswer(question);
       addBlocker(db, { run_id: ctx.run.id, cell_id: cell.id, kind: "operator", question, status: auto ? "answered" : "open", answer: auto ?? null });
     }

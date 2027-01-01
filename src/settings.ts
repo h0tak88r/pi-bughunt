@@ -222,3 +222,20 @@ export function researchHeader(): { name: string; value: string } {
 export function userAgent(): string {
   return settings().user_agent || `pi-bughunt/${VERSION} (${researchHeader().value})`;
 }
+
+/** The operator's own addresses whose mail a worker can read, when a mail command is set. */
+export function ownMailboxes(): string[] {
+  const s = settings().signup ?? {};
+  if (!s.mail_command) return [];
+  return [...new Set([s.email, s.fallback_email, ...(s.aliases ?? [])].filter((a): a is string => Boolean(a)).map((a) => a.trim().toLowerCase()))];
+}
+
+/** One of those addresses, also with a +tag. */
+export function isOwnMail(address: string): boolean {
+  const [local, domain, more] = address.trim().toLowerCase().split("@");
+  if (!local || !domain || more !== undefined) return false;
+  return ownMailboxes().some((o) => {
+    const [base, at] = o.split("@");
+    return at === domain && local.split("+")[0] === base.split("+")[0];
+  });
+}

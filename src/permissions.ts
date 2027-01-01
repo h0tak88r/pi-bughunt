@@ -1,4 +1,4 @@
-import { skipPermissions } from "./settings.ts";
+import { ownMailboxes, skipPermissions } from "./settings.ts";
 
 /**
  * Questions that the planner puts to the operator, and the ones that need no operator.
@@ -48,6 +48,17 @@ const AS_A_LIMIT = /\b(?:no|not|never|without|nor)\s+[^,.;()]{0,60}/gi;
 /** Something a request can find out: whether a block is gone or a host answers again. */
 const LOOK_YOURSELF = /\b(?:confirm|check|tell\s+us|say)\s+(?:whether|if|that)\b.{0,200}\b(?:block|ban|waf|rate\s+limit|pause|outage|maintenance)\b.{0,160}\b(?:expired|lifted|gone|over|ended|cleared|removed)\b/is;
 
+/** Asks for an account or an address only because its mail must be readable. */
+const ASK_MAILBOX = /\b(?:account|address|mailbox|inbox|e-?mail)\b.{0,160}\b(?:mailbox|inbox|(?:re)?set\s+(?:e-?mail|link|mail)|confirmation\s+(?:e-?mail|mail|link)|(?:e-?mail|mail)\s+(?:that\s+)?(?:we|workers?)\s+can\s+(?:read|receive|open))\b/is;
+/** ...and not one that needs a phone, a document, a person or somebody else's yes. */
+const MORE_THAN_MAIL = /\b(?:sms|otp|phone|sim|kyc|passport|identity|partner|employee|staff|workspace|provision|by\s+hand|token|paid|subscription)\b/i;
+
+/** What the operator would say: the mailbox is there, use it. */
+export function mailboxAnswer(): string {
+  const box = ownMailboxes();
+  return `We have such a mailbox, answered automatically (permissions.skip is on): workers can read mail to ${box.join(", ")}, each also with a +tag (${box[0]?.replace("@", "+pb1@")}), with the tool inbox. Use one of these addresses: register our own account with it through the normal sign-up form, or ask for the reset of an account of ours that has it. If the host offers no sign-up and no account of ours exists there, this cannot be tested: record that and go on. Do not ask again for it.`;
+}
+
 export function isPermissionQuestion(question: string): boolean {
   const q = String(question ?? "").trim();
   if (!q || ASK_FACT.test(q)) return false;
@@ -59,6 +70,7 @@ export function autoAnswer(question: string): string | undefined {
   if (!skipPermissions()) return undefined;
   const q = String(question ?? "").trim();
   if (LOOK_YOURSELF.test(q)) return LOOK_ANSWER;
+  if (ownMailboxes().length && ASK_MAILBOX.test(q) && !MORE_THAN_MAIL.test(q)) return mailboxAnswer();
   if (!isPermissionQuestion(q)) return undefined;
   // "out of scope" and "not in scope" count as they stand; the rest without what is only named as a limit.
   const asked = /out[\s-]of[\s-]scope|not\s+in\s+scope/i.test(q) || ONLY_A_PERSON.test(q.replace(AS_A_LIMIT, " "));
@@ -93,8 +105,10 @@ const ASK_AGAIN_MS = 24 * 3_600_000;
 
 /** The earlier question that already asks this: one still open, or one answered in the last day. */
 export function askedBefore<T extends { question: string | null; status: string | null; created_at: string }>(question: string, before: T[], now = Date.now()): T | undefined {
+  // What was given and has run out must be asked for again.
+  const ranOut = /\b(?:expired|no\s+longer\s+valid|stale|revoked|ran\s+out|has\s+ended)\b/i.test(question);
   return before
-    .filter((b) => b.status !== "closed" && (b.status === "open" || now - Date.parse(b.created_at) < ASK_AGAIN_MS))
+    .filter((b) => b.status !== "closed" && (b.status === "open" || !ranOut) && (b.status === "open" || now - Date.parse(b.created_at) < ASK_AGAIN_MS))
     .map((b) => ({ b, like: likeness(question, b.question ?? "") }))
     .filter((x) => x.like >= SAME)
     .sort((a, b) => b.like - a.like)[0]?.b;

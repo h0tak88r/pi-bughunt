@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { mailsTo } from "./mailbox.ts";
-import { settings } from "./settings.ts";
+import { isOwnMail } from "./settings.ts";
 
 /** Reads the mailbox of one of our own test accounts (temporary mail services, or the operator's own). Read only. */
 export interface Mail {
@@ -31,18 +31,7 @@ function boxOf(file: string, name: string): Box | undefined {
 /** An address of the operator's own mailbox, named directly instead of by account: signup.email with a tag, such as you+pb1234abcd@example.com, or one of signup.aliases. */
 function ownAddress(name: string): string | undefined {
   const addr = name.trim().toLowerCase();
-  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(addr)) return undefined;
-  const s = settings().signup ?? {};
-  const own = [s.email, s.fallback_email, ...(s.aliases ?? [])].filter((a): a is string => Boolean(a)).map((a) => a.toLowerCase());
-  if (own.includes(addr)) return addr;
-  const [local, domain] = addr.split("@");
-  for (const o of own) {
-    const [olo, odom] = o.split("@");
-    if (odom !== domain) continue;
-    const base = olo.split("+")[0];
-    if (local === base || local.startsWith(`${base}+`)) return addr;
-  }
-  return undefined;
+  return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(addr) && isOwnMail(addr) ? addr : undefined;
 }
 
 function plain(body: string): { text: string; links: string[] } {
