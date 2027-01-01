@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  listForbidden,
   allowanceOf,
   listNeeds,
   listRetryable,
@@ -17,6 +18,7 @@ import {
   listRounds,
   type CellRow,
   type RunRow, addUsage, leadsOf } from "./ledger.ts";
+import { banText } from "./rulings.ts";
 import { knownLines } from "./known.ts";
 import { askedBefore, autoAnswer } from "./permissions.ts";
 import { applyMatrix } from "./matrix.ts";
@@ -197,6 +199,8 @@ export function boardText(db: DatabaseSync, run: RunRow, scope: ScopeConfig, bri
   for (const r of rounds.slice(-3)) lines.push(`- round #${r.id}: ${String(r.answer_json).slice(0, 500)}`);
   const blockers = listBlockers(db, run.id).filter((b) => b.status !== "closed");
   lines.push(`# Questions to the operator (${blockers.length})\n${blockers.map((b) => `- ${b.question}${b.answer ? ` | the operator answered: ${b.answer}` : " | no answer yet"}`).join("\n") || "none"}`);
+  const banned = listForbidden(db, run.id);
+  if (banned.length) lines.push(`# Ruled out by the operator (refused in code)\nPlan no check that needs one of these, and do not ask for it.\n${banned.map((b) => `- ${banText(b)}`).join("\n")}`);
   const dups = listDupRules(db);
   lines.push(
     `# Known duplicate classes (do NOT plan cells matching these; they are closed duplicates and inserted cells are marked dup)\n${
@@ -242,7 +246,7 @@ export async function runPlannerRound(
   let scope = loadScope();
   if (!scope) {
     try {
-      scope = JSON.parse(run.scope_json || "{}") as ScopeConfig;
+      scope = { ...(JSON.parse(run.scope_json || "{}") as ScopeConfig), forbidden: listForbidden(db, run.id) };
     } catch {
       scope = { in_scope: [] };
     }

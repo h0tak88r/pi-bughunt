@@ -161,6 +161,7 @@ The sandbox is `sandbox-exec` on macOS and `bwrap` (bubblewrap) on Linux. Withou
 ## Rules in code
 
 - **Scope:** every request, redirect and page script is checked against the scope. Unknown hosts are refused.
+- **What you rule out:** an answer such as "do not call /admin/request" blocks that address and everything below it for every check, at once. With a condition ("unless ...", "without ...") it is only shown to the workers, and you are told so. `pi-bughunt forbid /path` adds one by hand, `forbid rm 2` takes one back. In your own Chrome only the addresses that are opened are checked, not what a page calls by itself.
 - **Pace:** one request at a time per host, 2 seconds apart, shared by all workers. Only a race test that you allowed sends copies together. After two failures in a row the host is left alone for 30 minutes.
 - **Other people's data:** at most 3 real ids that are not yours per check, and nothing that is not yours is changed.
 - **Accounts:** the model writes `{{A.password}}`; the tool fills it in, and only for hosts you named for that account.

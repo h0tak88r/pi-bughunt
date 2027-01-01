@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { DatabaseSync } from "node:sqlite";
+import { banText, isBanned, type Ban } from "./rulings.ts";
 import { expandHome, settings } from "./settings.ts";
 
 export interface CellContext {
@@ -71,6 +73,8 @@ export interface ScopeConfig {
   cls?: string;
   /** Object ids the operator allowed on production (`pi-bughunt allow`). */
   approved?: Array<{ host: string; ids: string[] }>;
+  /** Addresses the operator ruled out. Read from the ledger again for every request. */
+  forbidden?: Ban[];
   /** The host this check is about. */
   host?: string;
   max_requests?: number;
@@ -126,6 +130,25 @@ export function currentDbPath(): string {
   return dbPath();
 }
 
+/** The addresses ruled out in a run, as the ledger has them now: an answer counts for checks that already run. */
+export function readForbidden(file: string | undefined, runId: number | undefined): Ban[] | undefined {
+  if (!file || !runId || !fs.existsSync(file)) return undefined;
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'forbidden'").get()) return undefined;
+    return db.prepare("SELECT host, path, method FROM forbidden WHERE run_id = ?").all(runId) as unknown as Ban[];
+  } finally {
+    db.close();
+  }
+}
+
+/** The ban of the operator this request falls under. Without a method only a ban on every method counts. */
+export function bannedBy(url: URL, scope: ScopeConfig | null, method?: string): string | undefined {
+  const b = (scope?.forbidden ?? []).find((x) => isBanned(x, url, hostMatches, method));
+  return b && `the operator ruled out ${banText(b)}; do not try another way to it`;
+}
+
 /** Read scope JSON from PI_BUGHUNT_SCOPE (or an explicit path). Returns null when unset/unreadable -> default deny. */
 export function loadScope(file?: string): ScopeConfig | null {
   const p = file || scopeFilePath();
@@ -133,7 +156,8 @@ export function loadScope(file?: string): ScopeConfig | null {
   try {
     const parsed = JSON.parse(fs.readFileSync(p, "utf8")) as ScopeConfig;
     if (!parsed || !Array.isArray(parsed.in_scope)) return null;
-    return parsed;
+    // A ledger that cannot be read ends in the catch: no list of what is ruled out, no request.
+    return { ...parsed, forbidden: readForbidden(parsed.db_path, parsed.run_id) ?? parsed.forbidden };
   } catch {
     return null;
   }
@@ -203,6 +227,8 @@ export function checkHost(rawHost: string, scope: ScopeConfig | null = loadScope
       return { allowed: false, host, reason: `host ${host} matches exclusion rule ${rule}`, rule };
     }
   }
+  const whole = (scope.forbidden ?? []).find((b) => b.path === "/" && !b.method && (b.host === "*" || hostMatches(host, b.host)));
+  if (whole) return { allowed: false, host, reason: `the operator ruled out ${banText(whole)}` };
   for (const rule of scope.in_scope ?? []) {
     if (hostMatches(host, rule)) return { allowed: true, host, reason: `host ${host} matches in-scope rule ${rule}`, rule };
   }
@@ -225,6 +251,8 @@ export function checkUrl(rawUrl: string, scope: ScopeConfig | null = loadScope()
     return { allowed: false, host: parsed.hostname, reason: `scheme ${parsed.protocol} is not allowed (http/https only)` };
   }
   const d = checkHost(parsed.hostname, scope);
+  const banned = d.allowed ? bannedBy(parsed, scope) : undefined;
+  if (banned) return { allowed: false, host: d.host, reason: banned, url: parsed.toString() };
   return { ...d, url: parsed.toString() };
 }
 

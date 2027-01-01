@@ -11,6 +11,10 @@ import {
   type AgentSessionEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
+  getCell,
+  hostsNamed,
+  listBlockers,
+  listForbidden,
   allowanceOf,
   finishCell,
   setDoing,
@@ -22,6 +26,7 @@ import {
   type CellRow,
   type CellVerdict,
   type RunRow, addUsage, setNote, setOutcome, SIGNED_IN, type Usage } from "./ledger.ts";
+import { banText } from "./rulings.ts";
 import { accountsForHost, loadAccounts, ownValues, sessionFor } from "./accounts.ts";
 import { knownLines } from "./known.ts";
 import { browserMissing, closeBrowsers } from "./browser.ts";
@@ -32,7 +37,7 @@ import { findModel, workerModel } from "./models.ts";
 import { effortFor, researchHeader, type Effort, ownMailboxes } from "./settings.ts";
 import { skillFiles, skillMain } from "./skills.ts";
 import { earlierNotes, endpointsIn } from "./notes.ts";
-import { checkHost, registerCwdContext, runWithCellContext, stateDir, unregisterCwdContext, type ScopeConfig, metPause } from "./scope.ts";
+import { checkHost, currentDbPath, hostMatches, readForbidden, registerCwdContext, runWithCellContext, stateDir, unregisterCwdContext, type ScopeConfig, metPause } from "./scope.ts";
 
 /** Requests one check may send: signing in and comparing two accounts takes more than ten. */
 export const REQUESTS_SIGNED_IN = 25;
@@ -55,6 +60,7 @@ export function cellScope(db: DatabaseSync, run: RunRow, scope: ScopeConfig, cel
     approved: listApprovals(db, run.id)
       .filter((a) => a.cell_id === null || a.cell_id === cell.id)
       .map((a) => ({ host: a.host, ids: JSON.parse(a.ids) as string[] })),
+    forbidden: listForbidden(db, run.id).map(({ host, path, method }) => ({ host, path, method })),
     host: cell.host,
     allow: allowanceOf(cell),
     max_requests: requestsFor(scope, cell),
@@ -267,6 +273,35 @@ SUMMARY: one sentence: what you proved, ruled out, or what blocks you
 NEED: what you were missing to finish (a tool, an account, an approval, information), or none
 LEADS: at most 3 other things worth a test, only with a concrete sign you saw, separated by " | ", or none`;
 
+const DECIDED_CAP = 9000;
+
+/** What the operator answered that matters for this host: about this check, about this host, or about no host at all. */
+export function decidedLines(db: DatabaseSync, run: RunRow, cell: Pick<CellRow, "id" | "host">): string[] {
+  const host = cell.host.toLowerCase();
+  const answers = listBlockers(db, run.id).filter((b) => {
+    if (!b.answer?.trim()) return false;
+    const named = hostsNamed(run, `${b.question ?? ""} ${b.answer}`);
+    return b.cell_id === cell.id || named.includes(host) || (!named.length && (!b.cell_id || getCell(db, b.cell_id)?.host.toLowerCase() === host));
+  });
+  const banned = listForbidden(db, run.id).filter((b) => b.host === "*" || hostMatches(host, b.host));
+  if (!answers.length && !banned.length) return [];
+  const lines: string[] = [];
+  let left = DECIDED_CAP;
+  // The newest answers matter most when there is no room for all.
+  for (const b of [...answers].reverse()) {
+    const line = `- Asked: ${String(b.question ?? "").replace(/\s+/g, " ").slice(0, 400)}\n  Answer: ${b.answer!.replace(/\s+/g, " ").trim().slice(0, 1800)}`;
+    if (line.length > left) break;
+    left -= line.length;
+    lines.unshift(line);
+  }
+  return [
+    ``,
+    `# What the operator decided (binding; it stands above your hypothesis, and a later answer above an earlier one)`,
+    ...(banned.length ? [`Ruled out, and refused in code: ${banned.map(banText).join("; ")}. Do not send a request there in any form, not even an empty or invalid one. A test that needs it is BLOCKED.`] : []),
+    ...lines,
+  ];
+}
+
 /** How to use our accounts on this host. Passwords stay out of the prompt: the http tool fills them in. */
 export function accountLines(scope: ScopeConfig, host: string): string[] {
   const list = accountsForHost(scope.accounts_file, host);
@@ -300,6 +335,7 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
   lines.push(``, `# Brief (binding)`);
   lines.push(briefText.slice(0, 20_000).trim());
   lines.push(``, workerRules());
+  lines.push(...decidedLines(db, run, cell));
   lines.push(``, `# Your cell`);
   lines.push(`Host: ${cell.host}`);
   lines.push(`Feature: ${cell.feature}`);
@@ -518,6 +554,8 @@ export function scopeFromRun(run: RunRow): ScopeConfig {
   return {
     ...parsed,
     run_id: run.id,
+    db_path: currentDbPath(),
+    forbidden: readForbidden(currentDbPath(), run.id),
     target: run.target,
     program: run.program,
     out_of_scope: parsed.out_of_scope ?? [],

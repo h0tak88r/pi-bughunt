@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { dbPath, type Allowance } from "./scope.ts";
+import { banText, readRulings, type Ban, type Rulings } from "./rulings.ts";
+import { dbPath, hostMatches, normalizeHost, type Allowance } from "./scope.ts";
 import { matchDupRule, reconcileDuplicates } from "./dedup.ts";
 
 export type CellState = "queued" | "running" | "done" | "failed" | "dup" | "parked";
@@ -268,6 +269,7 @@ export function openDb(file: string = dbPath()): DatabaseSync {
   for (const [name, type] of [["kind", "TEXT"], ["classes", "TEXT"], ["rank", "INTEGER"], ["skip", "TEXT"]]) if (!cols.has(name)) db.exec(`ALTER TABLE features ADD COLUMN ${name} ${type}`);
   const runCols = new Set((db.prepare("PRAGMA table_info(runs)").all() as Array<{ name: string }>).map((c) => c.name));
   if (!runCols.has("why")) db.exec("ALTER TABLE runs ADD COLUMN why TEXT");
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'forbidden'").get()) makeForbidden(db);
   try {
     reconcileDuplicates(db);
   } catch {
@@ -305,7 +307,7 @@ export function listRuns(db: DatabaseSync): RunRow[] {
   return db.prepare("SELECT * FROM runs ORDER BY id").all() as unknown as RunRow[];
 }
 
-export const RUN_TABLES = ["hosts", "features", "cells", "findings", "rounds", "blockers", "approvals", "blind_payloads", "usage"];
+export const RUN_TABLES = ["hosts", "features", "cells", "findings", "rounds", "blockers", "approvals", "forbidden", "blind_payloads", "usage"];
 
 /** Remove a run and every row that belongs to it. The files of the run are left to the caller. */
 export function deleteRun(db: DatabaseSync, id: number): Record<string, number> {
@@ -745,7 +747,82 @@ export function getBlocker(db: DatabaseSync, id: number): BlockerRow | undefined
 
 export function answerBlocker(db: DatabaseSync, id: number, answer: string): boolean {
   const res = db.prepare("UPDATE blockers SET status = 'answered', answer = ? WHERE id = ?").run(String(answer ?? ""), id);
-  return Number(res.changes) > 0;
+  const row = Number(res.changes) > 0 ? getBlocker(db, id) : undefined;
+  if (row) forbidFromAnswer(db, row);
+  return Boolean(row);
+}
+
+export interface ForbiddenRow extends Ban {
+  id: number;
+  run_id: number;
+  reason: string | null;
+  created_at: string;
+}
+
+/** The table of a ledger made before it existed, filled from the answers that are already there. */
+function makeForbidden(db: DatabaseSync): void {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'forbidden'").get()) {
+      db.exec(`CREATE TABLE forbidden (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL,
+  host TEXT NOT NULL,
+  path TEXT NOT NULL,
+  method TEXT NOT NULL DEFAULT '',
+  reason TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (run_id, host, path, method)
+)`);
+      for (const r of listRuns(db)) forbidFromAnswers(db, r.id);
+    }
+    db.exec("COMMIT");
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+}
+
+export function addForbidden(db: DatabaseSync, runId: number, b: Ban, reason: string): number {
+  db.prepare("INSERT OR IGNORE INTO forbidden (run_id, host, path, method, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(runId, b.host.toLowerCase(), b.path, b.method.toUpperCase(), reason, nowIso());
+  return asNumber((db.prepare("SELECT id FROM forbidden WHERE run_id = ? AND host = ? AND path = ? AND method = ?").get(runId, b.host.toLowerCase(), b.path, b.method.toUpperCase()) as { id: number }).id);
+}
+
+export function listForbidden(db: DatabaseSync, runId: number): ForbiddenRow[] {
+  return db.prepare("SELECT * FROM forbidden WHERE run_id = ? ORDER BY id").all(runId) as unknown as ForbiddenRow[];
+}
+
+export function removeForbidden(db: DatabaseSync, runId: number, id: number): boolean {
+  return Number(db.prepare("DELETE FROM forbidden WHERE run_id = ? AND id = ?").run(runId, id).changes) > 0;
+}
+
+/** The hosts of the run's scope that a text names. The domain of a mail address is not one. */
+export function hostsNamed(run: Pick<RunRow, "scope_json"> | undefined, text: string): string[] {
+  let rules: string[] = [];
+  try {
+    rules = (JSON.parse(run?.scope_json || "{}") as { in_scope?: string[] }).in_scope ?? [];
+  } catch {
+    /* no scope, no names */
+  }
+  const names = String(text).toLowerCase().match(/(?<![@\w.-])(?:(?:[a-z0-9-]+\.)+[a-z]{2,}|\d{1,3}(?:\.\d{1,3}){3})/g) ?? [];
+  return [...new Set(names.map(normalizeHost))].filter((h) => rules.some((r) => hostMatches(h, r)));
+}
+
+/** What an answer rules out. An address without a host belongs to the one host the question is about, else to all. */
+export function rulingsOf(db: DatabaseSync, b: BlockerRow): Rulings {
+  const run = getRun(db, b.run_id);
+  const cell = b.cell_id ? getCell(db, b.cell_id) : undefined;
+  const about = [...new Set([...(cell ? [cell.host.toLowerCase()] : []), ...hostsNamed(run, `${b.question ?? ""} ${b.answer ?? ""}`)])];
+  return readRulings(b.answer ?? "", { named: about.length === 1 ? about[0] : undefined, inScope: (h) => hostsNamed(run, h).length > 0 });
+}
+
+/** For a run that was saved before this table existed. */
+export function forbidFromAnswers(db: DatabaseSync, runId: number): void {
+  for (const b of listBlockers(db, runId)) if (b.answer) forbidFromAnswer(db, b);
+}
+
+function forbidFromAnswer(db: DatabaseSync, b: BlockerRow): void {
+  for (const ban of rulingsOf(db, b).bans) addForbidden(db, b.run_id, ban, `your answer to question #${b.id}`);
 }
 
 export function isSynced(db: DatabaseSync, kind: string, refId: string): boolean {
@@ -809,6 +886,8 @@ export function renderStatus(db: DatabaseSync, run: RunRow): string {
   const blockers = listBlockers(db, run.id);
   lines.push(`BLOCKERS (${blockers.length})`);
   for (const b of blockers.slice(0, 20)) lines.push(`  B#${b.id} [${b.status ?? "open"}] cell=${b.cell_id ?? "-"}: ${b.question}${b.answer ? ` — answer: ${b.answer}` : ""}`);
+  const banned = listForbidden(db, run.id);
+  if (banned.length) lines.push(`RULED OUT BY YOU (${banned.length})`, ...banned.map((b) => `  #${b.id} ${banText(b)} — ${b.reason ?? ""}`));
   const blind = listBlind(db, run.id);
   if (blind.length) lines.push(`BLIND XSS (${blind.length})`, ...blind.map((b) => `  ${b.payload_id} cell=${b.cell_id ?? "-"} ${b.host} fired=${b.hits} in ${(JSON.parse(b.places) as string[]).join("; ") || "no field noted"}`));
   return lines.join("\n");

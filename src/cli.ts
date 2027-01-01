@@ -22,6 +22,11 @@ import {
   getRun,
   insertDreamCells,
   latestRun,
+  addForbidden,
+  hostsNamed,
+  listForbidden,
+  removeForbidden,
+  rulingsOf,
   listApprovals,
   listRuns,
   answerBlocker,
@@ -56,6 +61,7 @@ import { smartRecon } from "./smartrecon.ts";
 import { isRunStopped, liveLoop } from "./runs.ts";
 import { activeProfileName, effortFor, profileNames, rawSettings, removeProfile, researchHeader, saveProfile, saveSetting, settings, settingsFile, type ProfileSpec } from "./settings.ts";
 import { autoAnswer } from "./permissions.ts";
+import { banText, rulingsText } from "./rulings.ts";
 import { applyAsmPlan, fetchAsmCorpus, parseAsmCorpus, previewAsmApply } from "./asmrecon.ts";
 import { applyMatrix, CLASS_BY_ID } from "./matrix.ts";
 import { clampAllowance, permitted, runPlannerRound, reconLeads } from "./planner.ts";
@@ -276,6 +282,28 @@ function cmdAllow(db: DatabaseSync, parsed: Parsed): void {
   const rows = listApprovals(db, run.id);
   console.log(`APPROVED IDS (${rows.length})`);
   for (const r of rows) console.log(`  #${r.id} ${r.host} ids=${(JSON.parse(r.ids) as string[]).join(",")} cell=${r.cell_id ?? "all"} — ${r.reason ?? ""}`);
+}
+
+/** Addresses no check may call. Plain ones come from your answers by themselves. */
+function cmdForbid(db: DatabaseSync, parsed: Parsed): void {
+  const run = resolveRun(db, parsed.flags);
+  const words = parsed.positional;
+  if (words[0] === "rm") {
+    const id = Number(words[1]);
+    console.log(removeForbidden(db, run.id, id) ? `FORBID #${id} removed: checks may call it again. Your answer is still shown to the workers` : `FORBID #${id} not found`);
+  } else if (words.length) {
+    const method = /^(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$/i.test(words[0]) ? words.shift()!.toUpperCase() : "";
+    const m = /^(?:https?:\/\/)?([^/\s]*)(\/\S*)?$/i.exec(words.join(" "));
+    const host = m?.[1].toLowerCase().replace(/:\d+$/, "") || "*";
+    const where = m?.[2] && m[2].length > 1 ? m[2] : "/";
+    if (!m || (host === "*" && where === "/")) throw new Error("usage: pi-bughunt forbid [METHOD] [HOST]/path | forbid HOST | forbid | forbid rm N");
+    if (host !== "*" && !host.includes("*") && !hostsNamed(run, host).length) throw new Error(`${host} is not in scope, so it is refused already`);
+    const ban = { host, path: where, method };
+    console.log(`FORBID #${addForbidden(db, run.id, ban, "you")}: ${banText(ban)}`);
+  }
+  const rows = listForbidden(db, run.id);
+  console.log(`RULED OUT (${rows.length})${rows.length ? "; take one back with: pi-bughunt forbid rm N" : ""}`);
+  for (const r of rows) console.log(`  #${r.id} ${banText(r)} — ${r.reason ?? ""}`);
 }
 
 /** Copy the program's known bugs from AutoAR (read only) for the duplicate check. */
@@ -632,7 +660,10 @@ function cmdAnswer(db: DatabaseSync, parsed: Parsed): void {
   const id = Number(parsed.positional[0]);
   const text = parsed.positional.slice(1).join(" ").trim();
   if (!(id > 0) || !text) throw new Error('usage: pi-bughunt answer NUMBER "your answer" | answer --auto');
-  console.log(answerBlocker(db, id, text) ? `ANSWER saved for question #${id}; the planner reads it in its next round` : `question #${id} not found`);
+  if (!answerBlocker(db, id, text)) return console.log(`question #${id} not found`);
+  console.log(`ANSWER saved for question #${id}; the planner reads it in its next round, and every check that starts from now on`);
+  const said = rulingsText(rulingsOf(db, getBlocker(db, id)!));
+  if (said) console.log(said);
 }
 
 function dirSize(dir: string): number {
@@ -1315,6 +1346,8 @@ Your decisions
        hosts that are test systems, our own accounts, and what the planner may hand out
   allow --host HOST --ids 1[,2] [--cell N] --reason "..." | allow | allow rm N
        your yes for up to 3 real records; without it workers use 0, -1 and our own ids
+  forbid [METHOD] [HOST]/path | forbid HOST | forbid | forbid rm N
+       addresses no check may call, for checks that run now too. An answer such as "do not call /x" adds one by itself
   dup list | dup pull | dup add --host GLOB --cls CLASS|'*' [--feature GLOB] --ref ID --reason "..." | dup rm N
        bugs that are known already
 
@@ -1442,6 +1475,9 @@ async function main(argv: string[]): Promise<number> {
         return 0;
       case "scope":
         cmdScope(db, parsed);
+        return 0;
+      case "forbid":
+        cmdForbid(db, parsed);
         return 0;
       case "allow":
         cmdAllow(db, parsed);

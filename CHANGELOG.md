@@ -18,9 +18,12 @@ Fixed:
 
 - The planner and the workers know your mailboxes (`signup.email`, `signup.aliases`) and no longer ask for one. Password resets for them, and the sign-in steps of Keycloak, were refused by our own guard.
 - Sign-ups are also offered when you gave accounts for other hosts, and a sign-up that made no account no longer uses up one of the three.
+- Your answers reached the planner only. Workers and the validator now see the ones about their check, its host or no host at all, and they stand above the check's idea.
+- "Do not call /x" in an answer was a wish. It is now refused in code for every check, also for those that already run, in any spelling of the address and for the crawler. Under a condition ("unless ...") it is only shown to the workers, and you are told so.
 
 New:
 
+- `forbid [METHOD] [HOST]/path` rules an address out by hand; `forbid` lists them and `forbid rm N` takes one back.
 - Sessions: `session add` and `/hunt-session` take a cURL command, headers, cookies, a token or a HAR file.
 - `/hunt-answer 3 14 yes` answers a question of any hunt, and its full text shows up in the chat.
 - Leads (`leads`, `dig`, a tab in the board), report drafts with a script (`report`), tokens, cost and limits (`usage`, `--max-cost`, `--max-tokens`).

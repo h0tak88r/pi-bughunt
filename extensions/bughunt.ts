@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { matchesKey, truncateToWidth, wrapTextWithAnsi, type Component, type TUI } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { allowanceOf, answerBlocker, digDeeper, getBlocker, getRun, latestRun, listBlockers, listCells, listFindings, openDb, openLeads, usageOf, type RunRow } from "../src/ledger.ts";
+import { allowanceOf, answerBlocker, digDeeper, getBlocker, getRun, latestRun, listBlockers, listCells, listFindings, openDb, openLeads, rulingsOf, usageOf, type RunRow } from "../src/ledger.ts";
+import { rulingsText } from "../src/rulings.ts";
 import { loadAccounts } from "../src/accounts.ts";
 import { accountsFromText, cleanPath, looksLikePath, readPolicy, readScope } from "../src/program.ts";
 import { allHunts, configFiles, findHunt, withConfig, type Hunt } from "../src/hunts.ts";
@@ -26,7 +27,7 @@ const IN_CHAT = process.env.PI_BUGHUNT_CHAT === "1";
 /** These take minutes and run on their own; the rest answers at once. */
 const LONG = new Set(["hunt", "run", "recon", "plan", "practice", "dream"]);
 const READS = new Set(["status", "dup", "blind", "help", "stop", "leads", "questions", "usage"]);
-const ASKS = new Set(["hunt", "run", "recon", "init", "scope", "allow", "answer", "park", "dig", "report", "traffic", "practice", "plan", "dream", "sync"]);
+const ASKS = new Set(["hunt", "run", "recon", "init", "scope", "allow", "forbid", "answer", "park", "dig", "report", "traffic", "practice", "plan", "dream", "sync"]);
 
 interface View {
   run: RunRow;
@@ -326,7 +327,7 @@ export default function bughunt(pi: ExtensionAPI) {
       const evidence = path.join(stateDir(), "evidence", `run-${v.run.id}`, id);
       const file = path.join(runDir(v.run.id), "scopes", "chat.json");
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, JSON.stringify({ ...scope, run_id: v.run.id, target: v.run.target, program: v.run.program, cell_id: id, evidence_dir: evidence, max_requests: 50, allow: { script: scope.may?.script !== false, blind_xss: scope.may?.blind_xss === true } }), { mode: 0o600 });
+      fs.writeFileSync(file, JSON.stringify({ ...scope, db_path: dbPath(), run_id: v.run.id, target: v.run.target, program: v.run.program, cell_id: id, evidence_dir: evidence, max_requests: 50, allow: { script: scope.may?.script !== false, blind_xss: scope.may?.blind_xss === true } }), { mode: 0o600 });
       process.env.PI_BUGHUNT_SCOPE = file;
       process.env.PI_BUGHUNT_CELL = id;
       process.env.PI_BUGHUNT_EVIDENCE = evidence;
@@ -530,7 +531,10 @@ export default function bughunt(pi: ExtensionAPI) {
       tab = "questions";
       const q = look()?.questions.find((b) => b.id === r.id);
       const text = q && (await ctx.ui.input(clean(q.question), "your answer"));
-      if (text?.trim()) withDb((db) => answerBlocker(db, r.id, text.trim()));
+      if (text?.trim()) {
+        const said = withDb((db) => (answerBlocker(db, r.id, text.trim()) ? rulingsText(rulingsOf(db, getBlocker(db, r.id)!)) : ""));
+        if (said) say(ctx, said, "info");
+      }
     }
   };
   /** The hunt the operator names by number or name; without one, the numbered list to choose from. */
@@ -594,12 +598,17 @@ export default function bughunt(pi: ExtensionAPI) {
       const answer = text.trim() || (await ctx.ui.input(`${clean(hunt.run.target)}: ${clean(q.question)}`, "your answer"))?.trim();
       if (!answer) return;
       let ok = false;
+      let said = "";
       try {
-        ok = Boolean(withConfig(hunt.config, () => withDb((db) => getBlocker(db, q!.id)?.run_id === hunt!.run.id && answerBlocker(db, q!.id, answer))));
+        ok = Boolean(withConfig(hunt.config, () => withDb((db) => {
+          if (getBlocker(db, q!.id)?.run_id !== hunt!.run.id || !answerBlocker(db, q!.id, answer)) return false;
+          said = rulingsText(rulingsOf(db, getBlocker(db, q!.id)!));
+          return true;
+        })));
       } catch {
         /* said below */
       }
-      say(ctx, ok ? `Saved for ${clean(hunt.run.target)}, question #${q.id}. The planner reads it in its next round.` : `Question #${q.id} could not be answered.`, ok ? "info" : "error");
+      say(ctx, ok ? `Saved for ${clean(hunt.run.target)}, question #${q.id}. The planner reads it in its next round, and every check that starts from now on.${said ? `\n${said}` : ""}` : `Question #${q.id} could not be answered.`, ok ? "info" : "error");
       refresh(ctx);
     },
   });

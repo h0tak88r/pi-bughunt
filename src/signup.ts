@@ -58,7 +58,8 @@ export function useRunAccounts(db: DatabaseSync, run: RunRow, scope: ScopeConfig
   if (scope.accounts_file === file || (signupMissing(run, scope) && !fs.existsSync(file))) return;
   writeFile(file, { ...readFile(file), ...(scope.accounts_file ? { base: scope.accounts_file } : {}) });
   scope.accounts_file = file;
-  run.scope_json = JSON.stringify(scope);
+  // What the operator ruled out and the place of the ledger are read fresh, not kept in the run.
+  run.scope_json = JSON.stringify({ ...scope, forbidden: undefined, db_path: undefined });
   setRunScope(db, run.id, run.scope_json);
 }
 

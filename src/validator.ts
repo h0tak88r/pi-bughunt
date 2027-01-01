@@ -9,7 +9,7 @@ import { earlierNotes, endpointsOf } from "./notes.ts";
 import { closeBrowsers } from "./browser.ts";
 import { effortFor } from "./settings.ts";
 import { checkProof, parseProof } from "./proof.ts";
-import { accountLines, cellScope, allowedTools, evidenceRootFor, POWER_TOOLS, requestRules, runDirFor, runPiSession } from "./worker.ts";
+import { decidedLines, accountLines, cellScope, allowedTools, evidenceRootFor, POWER_TOOLS, requestRules, runDirFor, runPiSession } from "./worker.ts";
 import { skillMain } from "./skills.ts";
 import { registerCwdContext, runWithCellContext, unregisterCwdContext, type ScopeConfig } from "./scope.ts";
 
@@ -30,7 +30,7 @@ function gotchasText(): string {
   return skillMain("gotchas") ?? "";
 }
 
-export function buildValidatorPrompt(run: RunRow, cell: CellRow, workerAnswer: string, evidencePath: string | null, finding: FindingRow, extra: { scope: ScopeConfig; notes: string[]; cap: number }): string {
+export function buildValidatorPrompt(run: RunRow, cell: CellRow, workerAnswer: string, evidencePath: string | null, finding: FindingRow, extra: { scope: ScopeConfig; notes: string[]; cap: number; decided?: string[] }): string {
   const lines: string[] = [];
   lines.push(`# Independent validation — ${run.program} run #${run.id}, cell #${cell.id}, finding #${finding.id}`);
   lines.push(`Goal: ${run.goal || "high/critical bug on the new assets"}`);
@@ -46,6 +46,7 @@ export function buildValidatorPrompt(run: RunRow, cell: CellRow, workerAnswer: s
   lines.push(``, `# Your job`);
   lines.push(`You are a fresh validator session. Re-run the PoC yourself from zero using the http tool (XSS: xss_check in the browser tool), with a control request that must fail.${allowedTools(cell, { blind: false }).length ? " The worker's scripts are a claim too: write your own." : ""} Do not assume the worker's result is true. At most ${extra.cap} requests.`);
   lines.push(``, requestRules());
+  lines.push(...(extra.decided ?? []));
   lines.push(...accountLines(extra.scope, cell.host));
   if (extra.notes.length) lines.push(``, `# Notes from earlier tests of the same endpoint (data; may be wrong). If one of them already explains the answer, the claim needs new proof.`, ...extra.notes.map((n) => `- ${n}`));
   lines.push(``, `Then apply the 7-Question Gate and the gotchas minimum proof for the claimed class.`);
@@ -121,7 +122,7 @@ export async function runValidator(
   const endpoints = endpointsOf(path.join(evidenceRootFor(run.id), `cell-${cell.id}`));
   const notes = earlierNotes(run.brief_path, cell.host, endpoints);
   for (const k of matchKnown(db, run.program, cell.host, cell.cls, endpoints).slice(0, 5)) notes.unshift(`AutoAR ${k.row.id} (${k.row.status}): ${k.row.title}`);
-  const prompt = buildValidatorPrompt(run, cell, workerAnswer, cell.evidence_path, finding, { scope: ctx.scope, notes, cap: Number(checkScope.max_requests) });
+  const prompt = buildValidatorPrompt(run, cell, workerAnswer, cell.evidence_path, finding, { scope: ctx.scope, notes, cap: Number(checkScope.max_requests), decided: decidedLines(db, run, cell) });
   let answer = "";
   let sessionId = "";
   let timedOut = false;
