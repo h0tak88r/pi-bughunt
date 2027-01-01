@@ -18,7 +18,7 @@ import { crawlSkips } from "./recon.ts";
 import { addAppRoutes, addSignedInRoutes, giveScripts, laneOf, signedInLeft } from "./routes.ts";
 import { readRulings } from "./rulings.ts";
 import { burst, runRace } from "./race.ts";
-import { draftReport, redact } from "./report.ts";
+import { cvssScore, draftReport, extraFields, redact } from "./report.ts";
 import { sendRequest } from "./request.ts";
 import { checkHost, FIRST_PAUSE_MS, HOST_PAUSE_MS, noteHostResult, pausedUntil, resetCounters, runWithCellContext, type ScopeConfig } from "./scope.ts";
 import { mayLookUp } from "./smartrecon.ts";
@@ -625,6 +625,13 @@ export async function runMustChecks(): Promise<Check[]> {
     const added = addAppRoutes(db, now, sc, file).sort().join();
     const hosts = loadAccounts(scopeFromRun(getRun(db, r.id)!).accounts_file).find((a) => a.name === "A")!.hosts.sort().join();
     return (hosts === "api.example.test,food-api-prod.example.test" && added === "api.example.test favorites,api.example.test receivers,food-api-prod.example.test favorites") || `${hosts} | ${added}`;
+  });
+
+  await check("a CVSS vector gives its score, and the draft names what only the attack shows", () => {
+    const s = (v: string) => `${cvssScore(`CVSS:3.1/${v}`)?.score} ${cvssScore(`CVSS:3.1/${v}`)?.severity}`;
+    const got = [s("AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"), s("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"), s("AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"), s("AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N"), s("AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H"), s("AV:N/AC:L")].join();
+    const extra = extraFields('{"data":{"id":1,"fin":{"rate":12,"free":true},"list":[{"hub":"x"}]}}', '{"data":{"id":1,"fin":{"free":true}}}').join();
+    return (got === "6.5 Medium,9.8 Critical,6.1 Medium,4.3 Medium,10 Critical,undefined undefined" && extra === "data.fin.rate,data.list[].hub" && !extraFields("no json", "{}").length) || `${got} | ${extra}`;
   });
 
   await check("no real order, payment, message to a person or end of the shared session", () => {
