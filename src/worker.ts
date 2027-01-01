@@ -26,6 +26,8 @@ import {
   type CellRow,
   type CellVerdict,
   type RunRow, addUsage, setNote, setOutcome, SIGNED_IN, type Usage } from "./ledger.ts";
+import { mcpServers } from "./mcp.ts";
+import { giveScripts } from "./routes.ts";
 import { banText } from "./rulings.ts";
 import { ChatLog, chatOf, GO_ON, markRead, messagesFor, operatorWords } from "./workerchat.ts";
 import { accountsForHost, loadAccounts, ownValues, sessionFor } from "./accounts.ts";
@@ -477,7 +479,7 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
     `- Look things up instead of guessing: skill (search for techniques, payloads and bypasses), files (endpoints, secrets and sinks in the pages and scripts you loaded), codec (encoding, hashes, JWT), inbox (mail of our own accounts; give the account name or any address of the operator's own mailbox, e.g. an alias with a +tag you signed up with). These send nothing to the target.`,
     ownMailboxes().length ? `- Our mailboxes: ${ownMailboxes().join(", ")}, each also with a +tag of your choice. Use one wherever a form of ours needs an address, also for a password reset of our own account, and read the mail with inbox. Every other address is refused.` : `- We have no mailbox here: a step that needs a mail is BLOCKED.`,
     browserMissing() ? `- There is no browser here; use http.` : `- browser is a real Chrome for JavaScript pages, signed-in screens and XSS. It has its own cap of 40 requests, and uses the same cookies as http. With chrome: operator it is the operator's own real Chrome (Interceptor): use it when a page is behind a bot check such as a Cloudflare challenge that the hidden browser cannot pass — it is a normal browser, so the challenge passes and the page loads. A captcha widget on the page is solved with the captcha tool (2captcha: balance, detect, solve). Only when the operator's Chrome is not linked, or the check still refuses, record BLOCKED.`,
-    `- The mcp tool reaches the operator's own MCP servers: mcp {action: list} names them, mcp {action: tools, server} lists one server's tools, mcp {action: call, server, tool, arguments} runs one. Useful here: asm and autoar (AutoAR: duplicates, findings, coverage), h1-brain and sec-88 (the operator's notes and disclosed reports), shodan and tavily (OSINT), interceptor, patchright and browse (real browsers; in-scope URLs only), caido, google-workspace-bounty (operator's Gmail/Drive), temp-mail, tempnumber, sms1001, 2captcha, memory. Never submit or comment on a report through hackerone, bugcrowd or yeswehack: that is the operator's alone.`,
+    ...mcpLine(),
     `- Before CONFIRMED, call check_proof with your saved files. If it says NOT PROVEN, get the missing proof or lower the verdict.`,
   );
   lines.push(`- If the test needs credentials you were not given, do not guess or create accounts: record BLOCKED with the exact reason.`);
@@ -514,6 +516,21 @@ export function sessionChat(db: DatabaseSync, runId: number, name: string, scope
   };
 }
 const MORE_REQUESTS = 10;
+
+const MCP_FOR: Record<string, string> = {
+  asm: "AutoAR: duplicates, findings, coverage", autoar: "AutoAR: duplicates, findings, coverage", "h1-brain": "the operator's notes and disclosed reports", "sec-88": "the operator's notes and checklists", shodan: "OSINT", tavily: "web search", interceptor: "a real browser, in-scope URLs only", patchright: "a real browser, in-scope URLs only", browse: "a real browser, in-scope URLs only", caido: "proxy history", "google-workspace-bounty": "the operator's mail and files", "temp-mail": "throwaway mailboxes", memory: "notes",
+};
+/** Only the servers that are really there: a worker must not lose steps on names of another setup. */
+function mcpLine(): string[] {
+  let names: string[] = [];
+  try {
+    names = mcpServers().map((s) => s.name);
+  } catch {
+    /* none */
+  }
+  if (!names.length) return [];
+  return [`- The mcp tool reaches the operator's MCP servers. There are only these: ${names.map((n) => (MCP_FOR[n] ? `${n} (${MCP_FOR[n]})` : n)).join(", ")}. mcp {action: tools, server} lists the tools of one, mcp {action: call, server, tool, arguments} runs one. Never submit or comment on a report through one: that is the operator's alone.`];
+}
 
 export interface RunCellContext {
   db: DatabaseSync;
@@ -577,6 +594,8 @@ export async function runCellWorker(ctx: RunCellContext, cell: CellRow): Promise
   const written = chat?.waiting() ?? [];
   const resume = Boolean(written.length && sessionDir && !ctx.job && fs.existsSync(sessionDir) && fs.readdirSync(sessionDir).some((f) => f.endsWith(".jsonl")));
   chat?.log.add("start", `${cell.cls} on ${cell.host}, ${cell.feature}\n${cell.hint ?? ""}`.trim());
+  const scripts = ctx.promptOverride || ctx.job ? [] : giveScripts(run.id, cell, cwd);
+  if (scripts.length) prompt += `\n\n# Scripts of the application, already loaded\n${scripts.join(", ")}\nThey cost no request. Before you call a route, look up how the application calls it: files {action: "grep", pattern: "<a word of the route>"} shows the method, the body fields and the headers around it. Never guess a method, a field or a value that is written there. When your check needs an object of ours (a cart item, an address), make it first the way the application does.`;
   if (chat && written.length) {
     const words = operatorWords(written.map((m) => m.text).join("\n\n"), chat.more?.());
     prompt = resume ? words : `${prompt}\n\n${words}`;

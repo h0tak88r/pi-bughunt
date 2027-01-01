@@ -38,6 +38,9 @@ const ID_KEY = /(?:^|[_\-.[])(?:[iI][dD]s?|[gG][uU][iI][dD]|[uU][uU]?[iI][dD]|[p
 const THING = /(?:user|account|acct|customer|cust|company|org|organi[sz]ation|tenant|domain|message|msg|report|order|invoice|employee|emp|device|file|doc|document|record|item|object|group|team|project|case|ticket|export|queue|member|profile)(?:id|ids|guid|no|num|number|key)?$/i;
 /** Names that belong to a sign-in or a form, not to an object: tab_id, execution and session_code are Keycloak's. */
 const NOT_AN_OBJECT = /client_?id|^tab_?id$|^flow_?id$|^interaction_?id$|^execution$|session|request_?id|trace|correlation|csrf|nonce|requestverification|^__|^x-(?:hackerone|bug-?bounty|bugcrowd|intigriti|yeswehack)/i;
+/** What a shop sells is nobody's object: putting it in our own cart or on our own bill changes only ours. */
+const CATALOGUE = /(?:^|[_\-.])(?:products?|stores?|skus?|variants?|categor(?:y|ies)|branch(?:es)?|famil(?:y|ies))(?:[_-]?ids?|[_-]?uuids?)?$|^(?:product|store|sku|variant|category|branch|family)(?:Id|ID|Ids|IDs|Uuid|UUID|UUIDs)$/;
+const OWN_BASKET = /\/(?:carts?|cart[_-]?items?|baskets?|checkout|wish-?_?lists?|favou?rites?|orders?(?:\/v\d+)?\/(?:review|preview|estimate)|coupons?(?:\/v\d+)?\/validate)(?:\/|$)/i;
 const CHANGE_WORD = /^(?:delete|remove|save|submit|send|resend|release|execute|create|update|insert|add|set|reset|purge|approve|reject|disable|enable|invite|assign|import|upload|move|merge|cancel|revoke)/i;
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
 const SAFE_EMAIL = /@(?:example\.(?:com|org|net)|[\w.-]+\.(?:invalid|test|example))$/i;
@@ -185,7 +188,8 @@ export function checkSafety(req: SafetyRequest, scope: ScopeConfig | null, accou
   const host = new URL(req.url).hostname.toLowerCase();
   const production = !isTestHost(host, scope);
   const refs = objectRefs(req).filter((r) => !HARMLESS.test(r.value.trim()));
-  const foreignRefs = refs.filter((r) => !isOurs(r, host, accounts));
+  const basket = Boolean(req.account) && OWN_BASKET.test(new URL(req.url).pathname);
+  const foreignRefs = refs.filter((r) => !isOurs(r, host, accounts) && !(basket && CATALOGUE.test(r.key)));
   const foreign = [...new Set(foreignRefs.map((r) => r.value.trim()))];
   const deny = (reason: string): SafetyDecision => ({ ok: false, reason, production, foreign });
 

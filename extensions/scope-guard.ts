@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { checkHost, checkUrl, isWorkerMode, loadScope, normalizeHost, withCwdCellContext } from "../src/scope.ts";
+import { evidenceDirFor, checkHost, checkUrl, isWorkerMode, loadScope, normalizeHost, withCwdCellContext } from "../src/scope.ts";
 
 const WORKER_ALLOWED = new Set(["http", "scope_check", "save_evidence", "record_cell", "check_proof", "read", "browser", "captcha", "mcp", "files", "skill", "codec", "inbox", "script", "blind_xss", "save_account"]);
 /** Local tools, and `browser` and `script`, whose requests are checked one by one (src/browser.ts, src/request.ts). */
@@ -50,8 +50,9 @@ async function scopeGuardToolCall(event: { toolName: string; input?: Record<stri
     if (tool === "read") {
       const p = typeof input.path === "string" ? input.path : "";
       const resolved = path.resolve(ctx.cwd, p);
-      if (worker && !isInside(ctx.cwd, resolved)) {
-        return { block: true, reason: `scope-guard: read outside the task workspace (${ctx.cwd}) is denied` };
+      // Its own evidence is its own work: the saved exchanges with every header.
+      if (worker && !isInside(ctx.cwd, resolved) && !isInside(evidenceDirFor(), resolved)) {
+        return { block: true, reason: `scope-guard: read outside the task workspace (${ctx.cwd}) and its evidence folder is denied` };
       }
       return;
     }

@@ -8,6 +8,7 @@ import { checkHost, checkUrl, currentCheckId, evidenceDirFor, loadScope, noteHos
 import { researchHeader, userAgent } from "./settings.ts";
 
 const MAX_BODY = 200_000;
+const MAX_SCRIPT = 8_000_000;
 const DEFAULT_TIMEOUT_MS = 20_000;
 
 function stamp(): string {
@@ -90,6 +91,8 @@ export interface Prepared {
   ask: SafetyRequest;
   safety: ReturnType<typeof checkSafety>;
   jarKey: string;
+  /** Said to the worker when its account was left out. */
+  without?: string;
 }
 
 /** Scope, accounts, object ids and changes of one request. It sends nothing. */
@@ -102,10 +105,17 @@ export function prepareRequest(params: RequestParams): Prepared | { refused: str
   if (!inScope.allowed) return refuse(inScope.reason);
   const host = new URL(url).hostname.toLowerCase();
   const accounts = loadAccounts(scope?.accounts_file);
-  const accountName = String(params.account ?? "").trim();
-  const account = accounts.find((a) => a.name === accountName);
+  let accountName = String(params.account ?? "").trim();
+  let account = accounts.find((a) => a.name === accountName);
+  let without = "";
   if (accountName && accountName !== "guest" && !account) return refuse(`unknown account "${accountName}"; ours on this host: ${accounts.filter((a) => a.hosts.includes(host)).map((a) => a.name).join(", ") || "none"}`);
-  if (account && !account.hosts.includes(host)) return refuse(`account ${account.name} belongs to ${account.hosts.join(", ")}, not ${host}`);
+  if (account && !account.hosts.includes(host)) {
+    // Loading a page or a script of a neighbour needs no session; sending one there would be wrong.
+    if (method !== "GET" && method !== "HEAD") return refuse(`account ${account.name} belongs to ${account.hosts.join(", ")}, not ${host}`);
+    without = `Sent without ${account.name}: it belongs to ${account.hosts.join(", ")}`;
+    accountName = "";
+    account = undefined;
+  }
   const inUrl = fillPlaceholders(url, accounts, host, "form");
   if (inUrl.error) return refuse(inUrl.error);
   url = inUrl.text;
@@ -152,7 +162,7 @@ export function prepareRequest(params: RequestParams): Prepared | { refused: str
     if (jar) headers[mine ?? "Cookie"] = mine ? `${jar}; ${headers[mine]}` : jar;
   }
 
-  return { scope, url, method, host, accounts, accountName, account, headers, sendBody, checkId, ask, safety, jarKey };
+  return { scope, url, method, host, accounts, accountName, account, headers, sendBody, checkId, ask, safety, jarKey, without };
 }
 
 /**
@@ -163,14 +173,14 @@ export async function sendRequest(params: RequestParams, cwd: string | undefined
   const refuse = (reason: string): Exchange => ({ ok: false, blocked: true, error: reason, status: 0, headers: {}, body: "", text: `BLOCKED by scope-guard: ${reason}` });
   const ready = prepareRequest(params);
   if ("refused" in ready) return refuse(ready.refused);
-  const { scope, url, method, host, accounts, accountName, account, headers, sendBody, checkId, ask, safety, jarKey } = ready;
+  const { scope, url, method, host, accounts, accountName, account, headers, sendBody, checkId, ask, safety, jarKey, without } = ready;
 
   const reservation = await reserveRequest(url, scope, { hold: true });
   if (!reservation.ok) return refuse(reservation.reason ?? "not allowed");
   try {
 
   const timeoutMs = Math.min(60_000, Math.max(1_000, Number(params.timeout_ms ?? DEFAULT_TIMEOUT_MS)));
-  const maxBody = MAX_BODY;
+  let maxBody = MAX_BODY;
   const evidenceDir = evidenceDirFor(scope);
   await fs.mkdir(evidenceDir, { recursive: true });
   const file = path.join(evidenceDir, `http-${String(reservation.seq ?? reservation.used).padStart(2, "0")}-${method}-${stamp()}.json`);
@@ -203,6 +213,8 @@ export async function sendRequest(params: RequestParams, cwd: string | undefined
       hdrs[k] = v;
     });
     respHeaders = hdrs;
+    // An application is often one script of some megabytes; cut off, its routes and forms are missing.
+    if (/javascript|ecmascript/i.test(hdrs["content-type"] ?? "") || /\.m?js$/i.test(new URL(url).pathname)) maxBody = MAX_SCRIPT;
     const read = await readLimited(res, maxBody);
     bodyText = read.text;
     bytes = read.bytes;
@@ -237,10 +249,10 @@ export async function sendRequest(params: RequestParams, cwd: string | undefined
           statusText,
           headers: { ...respHeaders },
           bytes,
-          truncated,
+          truncated: truncated || bodyText.length > MAX_BODY,
           // Fingerprint of the real bytes.
           sha256: createHash("sha256").update(bodyText).digest("hex"),
-          body: forDisk(bodyText),
+          body: forDisk(bodyText.slice(0, MAX_BODY)),
         },
     error: error ?? null,
   };
@@ -255,7 +267,7 @@ export async function sendRequest(params: RequestParams, cwd: string | undefined
     if (seenBody.length > 8_000) preview = `${seenBody.slice(0, 8_000)}\n... [${seenBody.length} characters in all; open the rest with read: ${full}, or search it with files]`;
   }
   const extra = [
-    accountName ? `Sent as: ${accountName}${cookiesKept.length ? `; cookies kept: ${cookiesKept.join(", ")}` : ""}` : "Sent without a session",
+    accountName ? `Sent as: ${accountName}${cookiesKept.length ? `; cookies kept: ${cookiesKept.join(", ")}` : ""}` : without || "Sent without a session",
     learned.learned.length ? `Ids now known as ours: ${learned.learned.join(", ")}` : "",
     "tooMany" in learned && learned.tooMany ? `This answer names ${learned.tooMany} ids, too many to assume they are ours; none was allowed` : "",
     paused ? `${host} failed twice in a row and is now left alone for 30 minutes: record BLOCKED` : "",

@@ -13,7 +13,7 @@ import { boardText, retryable } from "./planner.ts";
 import { buildMatrix } from "./matrix.ts";
 import { parkHopeless } from "./preflight.ts";
 import { crawlSkips } from "./recon.ts";
-import { addSignedInRoutes, signedInLeft } from "./routes.ts";
+import { addSignedInRoutes, giveScripts, signedInLeft } from "./routes.ts";
 import { readRulings } from "./rulings.ts";
 import { burst, runRace } from "./race.ts";
 import { draftReport, redact } from "./report.ts";
@@ -566,16 +566,38 @@ export async function runMustChecks(): Promise<Check[]> {
     const now = getRun(db, r.id)!;
     const sc = scopeFromRun(now);
     const asked: string[] = [];
-    const js = 'const b="https://api.example.test";get(`/api/orders/v3/${e}`);post("/api/orders/cancel");get("/api/v2/ordered_before");get("/api/cart_items/v2");get("/api/users/me");get("/api/banners");pay("https://pay.other.test/api/acceptance/payments/pay");img("/api/pic.png")';
+    const js = 'const b="https://api.example.test";get(`/api/orders/v3/${e}`);post("/api/orders/cancel");get("/api/v2/ordered_before");get("/api/cart_items/v2");get("/api/users/me");get("/api/banners");post("/api/acceptance/payments/pay");pay("https://pay.other.test/api/acceptance/payments/pay");img("/api/pic.png")';
     const first = await addSignedInRoutes(db, now, sc, async (u) => (asked.push(u), js));
     const second = await addSignedInRoutes(db, now, sc, async (u) => (asked.push(u), js));
     const made = buildMatrix([{ host: "app.example.test", status: "live" }, { host: "api.example.test", status: "live" }] as never, listFeatures(db, r.id));
     insertCells(db, r.id, made.map((c) => ({ host: c.host, feature: c.feature, cls: c.cls, hint: c.hint })));
     parkHopeless(db, now, sc);
     const left = signedInLeft(db, now, sc);
+    const work = path.join(tmp, "work");
+    const given = [giveScripts(r.id, { host: "api.example.test", feature: "signed-in orders" }, work), giveScripts(r.id, { host: "api.example.test", feature: "root" }, work)].map((x) => x.length).join();
+    const whole = fs.readFileSync(path.join(work, "bodies", "app.example.test__index-1.js"), "utf8") === js;
     const states = [junk, idea].map((id) => getCell(db, id)!.state).join();
-    const ok = first.join() === "api.example.test cart,api.example.test orders,api.example.test users" && second.length === 0 && asked.length === 2 && made.every((c) => c.host === "api.example.test") && made.some((c) => c.feature === "signed-in orders" && c.cls === "business-logic" && c.hint.includes("/api/orders/cancel")) && states === "parked,queued" && left[0].cls === "idor" && /cart|orders/.test(left[0].feature) && left.length === made.length;
-    return ok || JSON.stringify({ first, second, asked, made: made.map((c) => `${c.host} ${c.feature} ${c.cls}`), states, left: left.map((c) => `${c.feature} ${c.cls}`) });
+    const ok = first.join() === "api.example.test cart,api.example.test orders,api.example.test users" && second.length === 0 && asked.length === 2 && made.every((c) => c.host === "api.example.test") && made.some((c) => c.feature === "signed-in orders" && c.cls === "business-logic" && c.hint.includes("/api/orders/cancel")) && states === "parked,queued" && left[0].cls === "idor" && /cart|orders/.test(left[0].feature) && left.length === made.length && given === "2,0" && whole;
+    return ok || JSON.stringify({ given, whole, first, second, asked, made: made.map((c) => `${c.host} ${c.feature} ${c.cls}`), states, left: left.map((c) => `${c.feature} ${c.cls}`) });
+  });
+
+  await check("our own basket takes products of the shop, and nothing else of others", () => {
+    const say = (method: string, p: string, body: unknown, account: string | undefined = "A") => checkSafety({ method, url: `https://api.example.test${p}`, headers: {}, body: body ? JSON.stringify(body) : null, account }, scope, [], `basket-${p}-${method}`).ok;
+    const got = [
+      say("PUT", "/api/cart/products/33775/action", { storeId: 3, action: "increment" }),
+      say("POST", "/api/orders/v2/review", { storeId: 3, productIds: [33775] }),
+      say("PUT", "/api/cart/products/33775/action", { storeId: 3 }, ""),
+      say("DELETE", "/api/cart_items/v2/combination/991", null),
+      say("PUT", "/api/products/33775", { price: 1 }),
+      say("PUT", "/api/cart/products/33775/action", { storeId: 3, userId: 77 }),
+    ].join();
+    return got === "true,true,false,false,false,false" || got;
+  });
+
+  await check("an address ruled out next to one that is needed below it is blocked alone", () => {
+    const paths = (t: string) => readRulings(t).bans.map((b) => b.path).join();
+    const got = [paths("Use POST /api/orders/v2/review. Never send POST /api/orders: that places an order."), paths("Do not call /api/orders. Go on with /api/cart"), paths("Do not call /a and /a/b")].join(" | ");
+    return got === "/api/orders$ | /api/orders | /a,/a/b" || got;
   });
 
   await check("a worker that ended without an answer is worth another try, and the first pause is short", () => {

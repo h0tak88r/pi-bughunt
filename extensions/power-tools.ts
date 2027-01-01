@@ -90,7 +90,7 @@ export default function powerTools(pi: ExtensionAPI) {
           if (attacker !== Boolean(params.html)) return no(`html and the url https://${ATTACKER_HOST}/ belong together`);
           const d = checkUrl(url, scope);
           if (!attacker && !d.allowed) return no(`BLOCKED by scope-guard: ${d.reason}`);
-          if (!attacker && account && !account.hosts.includes(d.host)) return no(`account ${name} belongs to ${account.hosts.join(", ")}, not ${d.host}`);
+          // A page of a neighbouring host may open: the session of the account goes to its own hosts only, also from there.
           if (!attacker) {
             // Some applications take their session from the address: {{A.access_token}}.
             const filled = fillPlaceholders(url, accounts, d.host, "form");
