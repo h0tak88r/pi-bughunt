@@ -62,6 +62,7 @@ import { isRunStopped, liveLoop } from "./runs.ts";
 import { activeProfileName, effortFor, profileNames, rawSettings, removeProfile, researchHeader, saveProfile, saveSetting, settings, settingsFile, type ProfileSpec } from "./settings.ts";
 import { autoAnswer } from "./permissions.ts";
 import { banText, rulingsText } from "./rulings.ts";
+import { chatOf, PLANNER, plannerLines, readChat, writeTo, writeToCheck, writtenTo } from "./workerchat.ts";
 import { applyAsmPlan, fetchAsmCorpus, parseAsmCorpus, previewAsmApply } from "./asmrecon.ts";
 import { applyMatrix, CLASS_BY_ID } from "./matrix.ts";
 import { clampAllowance, permitted, runPlannerRound, reconLeads } from "./planner.ts";
@@ -552,7 +553,10 @@ async function processCell(
   printWorkerOutcome(outcome);
   if (outcome.verdict === "confirmed") {
     const title = `${CLASS_BY_ID.get(fresh.cls)?.name ?? fresh.cls} in ${fresh.feature} on ${fresh.host}`;
-    const findingId = addFinding(db, {
+    // A check that went on after it had found something keeps its finding.
+    const earlier = fresh.tries ? listFindings(db, run.id).find((f) => f.cell_id === fresh.id && f.report_state !== "duplicate") : undefined;
+    if (earlier) updateFinding(db, earlier.id, { severity: outcome.parsed.severity, summary: outcome.parsed.summary, validator_state: "pending" });
+    const findingId = earlier?.id ?? addFinding(db, {
       run_id: run.id,
       cell_id: fresh.id,
       host: fresh.host,
@@ -789,6 +793,34 @@ function cmdDig(db: DatabaseSync, parsed: Parsed): void {
   const texts = openLeads(db, run.id).find((l) => l.cell.id === id)?.texts ?? [];
   const made = digDeeper(db, id, /^\d+$/.test(rest) ? texts[Number(rest) - 1] : rest || undefined);
   console.log(`QUEUED check #${made}: a closer look at #${id}`);
+}
+
+/** The chat of a check, its validator (validate-12) or the planner. */
+function cmdChat(db: DatabaseSync, parsed: Parsed): void {
+  const run = resolveRun(db, parsed.flags);
+  const name = String(parsed.positional[0] ?? "").replace("#", "");
+  const chat = name === PLANNER ? name : /^validate-\d+$/.test(name) ? name : /^\d+$/.test(name) ? chatOf(name) : "";
+  if (!chat) throw new Error("usage: pi-bughunt chat CHECK | validate-CHECK | planner");
+  const lines = chat === PLANNER ? plannerLines(db, run.id) : readChat(run.id, chat).lines;
+  if (!lines.length) return console.log(`no chat of ${name} yet`);
+  for (const l of lines) {
+    const who = { start: "check", task: "task", say: chat === PLANNER ? "planner" : "worker", think: "thinks", tool: `-> ${l.tool}`, result: `<- ${l.tool}${l.failed ? " FAILED" : ""}`, you: "you", note: chat === PLANNER ? "asks" : "note", end: "end" }[l.kind];
+    console.log(`${l.at.slice(11, 19)} ${who}: ${l.text.slice(0, l.kind === "tool" || l.kind === "result" ? 400 : 4000)}`);
+  }
+}
+
+function cmdSay(db: DatabaseSync, parsed: Parsed): void {
+  const run = resolveRun(db, parsed.flags);
+  const to = String(parsed.positional[0] ?? "").replace("#", "");
+  const text = parsed.positional.slice(1).join(" ").trim();
+  if (!text || !(to === PLANNER || /^\d+$/.test(to))) throw new Error('usage: pi-bughunt say CHECK "..." | say planner "..."');
+  if (to === PLANNER) {
+    const r = writeTo(db, run.id, PLANNER, text);
+    console.log(`SAID to the planner; it reads this in its next round${r.note ? `\n${r.note}` : ""}`);
+    return;
+  }
+  const r = writeToCheck(db, run.id, Number(to), text);
+  console.log(`SAID to check #${to}; ${!r.ended ? "its worker reads this at its next step" : liveLoop(run.id) ? "it is not running now: it goes on with your message in the next round" : `it is not running now. Start it with: pi-bughunt run --cell ${to}`}${r.note ? `\n${r.note}` : ""}`);
 }
 
 function cmdUsage(db: DatabaseSync, parsed: Parsed): void {
@@ -1072,7 +1104,11 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
     const wasExplicit = hadExplicitFlag && explicitCells.length > 0;
     let cellIds: number[] = [];
     let leads: CellRow[] = [];
-    if (wasExplicit) {
+    const told = wasExplicit ? [] : writtenTo(db, run.id);
+    if (told.length) {
+      cellIds = told;
+      console.log(`ROUND ${round}/${totalRounds}: ${told.length} checks you wrote to, no planner needed`);
+    } else if (wasExplicit) {
       cellIds = explicitCells.slice();
       explicitCells = [];
       console.log(`ROUND ${round}/${totalRounds} explicit cells: ${cellIds.map((id) => `#${id}`).join(", ")} workers=${workers}`);
@@ -1340,6 +1376,10 @@ A run
 Your decisions
   questions                       every open question of every hunt, in full
   answer NUMBER "..."              answer a question of the planner
+  chat CHECK | chat validate-CHECK | chat planner
+       what a worker, a validator or the planner said and did
+  say CHECK "..." | say planner "..."
+       write to a worker while it works, or to the planner; a check that ended goes on with your message
   answer --auto                    answer every open question that only asks permission (needs the setting permissions.skip)
   scope [--test-hosts a,b] [--accounts FILE] [--scripts on|off] [--blind-xss on|off]
        [--race on|off] [--callback on|off]
@@ -1514,6 +1554,12 @@ async function main(argv: string[]): Promise<number> {
         return 0;
       case "session":
         cmdSession(db, parsed);
+        return 0;
+      case "chat":
+        cmdChat(db, parsed);
+        return 0;
+      case "say":
+        cmdSay(db, parsed);
         return 0;
       case "leads":
         cmdLeads(db, parsed);

@@ -9,7 +9,8 @@ import { earlierNotes, endpointsOf } from "./notes.ts";
 import { closeBrowsers } from "./browser.ts";
 import { effortFor } from "./settings.ts";
 import { checkProof, parseProof } from "./proof.ts";
-import { decidedLines, accountLines, cellScope, allowedTools, evidenceRootFor, POWER_TOOLS, requestRules, runDirFor, runPiSession } from "./worker.ts";
+import { validatorChatOf } from "./workerchat.ts";
+import { decidedLines, sessionChat, accountLines, cellScope, allowedTools, evidenceRootFor, POWER_TOOLS, requestRules, runDirFor, runPiSession } from "./worker.ts";
 import { skillMain } from "./skills.ts";
 import { registerCwdContext, runWithCellContext, unregisterCwdContext, type ScopeConfig } from "./scope.ts";
 
@@ -129,6 +130,8 @@ export async function runValidator(
   let error: string | undefined;
   const valCtx = { scopeFile, evidenceDir, cellId: checkId, dbPath: ctx.dbPath, worker: true };
   registerCwdContext(cwd, valCtx);
+  const chat = sessionChat(db, run.id, validatorChatOf(cell.id), scopeFile);
+  chat.log.add("start", `Checks the claim of check #${cell.id} from zero: ${finding.title ?? cell.cls}`);
   try {
     const res = await runWithCellContext(valCtx, () =>
       runPiSession({
@@ -136,6 +139,7 @@ export async function runValidator(
         prompt,
         timeoutMs: Number(process.env.PI_BUGHUNT_VALIDATOR_TIMEOUT_MS || 10 * 60_000),
         thinkingLevel: effortFor("validator"),
+        chat,
         tools: ["read", "http", "scope_check", "save_evidence", "check_proof", ...POWER_TOOLS, ...allowedTools(cell, { blind: false })],
         onSession: (sid) => {
           sessionId = sid;
@@ -166,6 +170,7 @@ export async function runValidator(
     parsed.severity = "None";
     parsed.summary = `Not proven: ${proof.reason}. ${parsed.summary}`.slice(0, 800);
   }
+  chat.log.end(`${parsed.verdict}${parsed.severity !== "None" ? `, ${parsed.severity}` : ""}${parsed.summary ? `: ${parsed.summary}` : ""}`);
   const outcome: ValidatorOutcome = {
     ...parsed,
     proof: `${proof.ok ? "ok" : "failed"}: ${proof.reason}`,

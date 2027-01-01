@@ -1,0 +1,148 @@
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { clearJars } from "./accounts.ts";
+import { addBlocker, answerBlocker, createRun, finishCell, getCell, getRun, insertCells, listForbidden, openDb } from "./ledger.ts";
+import { boardText } from "./planner.ts";
+import { resetCounters, type ScopeConfig } from "./scope.ts";
+import { chatOf, messagesFor, PLANNER, plannerLines, readChat, writeTo, writeToCheck, writtenTo } from "./workerchat.ts";
+import { runCellWorker } from "./worker.ts";
+
+interface Check {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+interface Ask {
+  messages: Array<{ role: string; content: unknown }>;
+}
+/** What the scripted model says to one request: text, or the call of a tool. `hold` keeps it thinking. */
+interface Reply {
+  text?: string;
+  tool?: [string, Record<string, unknown>];
+  hold?: () => Promise<void>;
+}
+
+/** A model that follows a script, on this machine only. It speaks the OpenAI chat format. */
+function scripted(script: Array<(ask: Ask) => Reply>): { server: http.Server; asks: Ask[] } {
+  const asks: Ask[] = [];
+  const server = http.createServer((q, a) => {
+    let body = "";
+    q.on("data", (d) => (body += d));
+    q.on("end", async () => {
+      const ask = JSON.parse(body) as Ask;
+      const r = (script[asks.length] ?? (() => ({ text: "VERDICT: BLOCKED\nSUMMARY: the script is over" })))(ask);
+      asks.push(ask);
+      a.writeHead(200, { "content-type": "text/event-stream" });
+      const send = (delta: unknown, finish: string | null = null) => a.write(`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
+      send({ role: "assistant", content: "" });
+      if (r.text) send({ content: r.text });
+      await r.hold?.();
+      if (r.tool) send({ tool_calls: [{ index: 0, id: `call_${asks.length}`, type: "function", function: { name: r.tool[0], arguments: JSON.stringify(r.tool[1]) } }] });
+      send({}, r.tool ? "tool_calls" : "stop");
+      a.end("data: [DONE]\n\n");
+    });
+  });
+  return { server, asks };
+}
+
+const until = async (ok: () => boolean, ms = 15_000): Promise<void> => {
+  for (const end = Date.now() + ms; !ok(); await new Promise((r) => setTimeout(r, 50))) if (Date.now() > end) throw new Error("waited too long");
+};
+const said = (a: Ask | undefined): string => JSON.stringify(a?.messages ?? []);
+
+/** The chats with workers and planner, with a scripted model instead of a real one. */
+export async function runChatChecks(): Promise<Check[]> {
+  const out: Check[] = [];
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bughunt-chat-"));
+  const keep = ["PI_BUGHUNT_CONFIG", "PI_BUGHUNT_STATE_DIR", "PI_BUGHUNT_DB", "PI_BUGHUNT_SCOPE", "PI_BUGHUNT_MODEL", "PI_BUGHUNT_CHAT_QUIET_MS", "PI_CODING_AGENT_DIR"].map((k) => [k, process.env[k]] as const);
+  for (const [k] of keep) delete process.env[k];
+  const cfg = path.join(tmp, "config.json");
+  fs.writeFileSync(cfg, JSON.stringify({ state_dir: path.join(tmp, "state"), header: { name: "X-T", value: "t" } }));
+  Object.assign(process.env, { PI_BUGHUNT_CONFIG: cfg, PI_BUGHUNT_MODEL: "script/m", PI_CODING_AGENT_DIR: path.join(tmp, "agent") });
+  const check = async (name: string, fn: () => Promise<string | true>) => {
+    try {
+      const r = await fn();
+      out.push({ name, ok: r === true, detail: r === true ? "" : r });
+    } catch (e) {
+      out.push({ name, ok: false, detail: `error=${e instanceof Error ? (e.stack ?? e.message).slice(0, 600) : e}` });
+    }
+  };
+  const db = openDb();
+  const dbFile = path.join(tmp, "state", "swarm.db");
+  const scope: ScopeConfig = { in_scope: ["*.example.test"], max_requests: 10, min_interval_ms: 2000 };
+  const run = getRun(db, createRun(db, { target: "chat", program: "chat", goal: "g", brief_path: "", scope_json: JSON.stringify(scope) }))!;
+  /** One check with a model that follows `script`. */
+  const work = async (id: number, script: Array<(a: Ask) => Reply>): Promise<{ asks: Ask[]; outcome: Awaited<ReturnType<typeof runCellWorker>> }> => {
+    const { server, asks } = scripted(script);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    fs.mkdirSync(path.join(tmp, "agent"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "agent", "models.json"), JSON.stringify({ providers: { script: { baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, api: "openai-completions", apiKey: "x", models: [{ id: "m", contextWindow: 200000, maxTokens: 4000 }] } } }));
+    try {
+      return { asks, outcome: await runCellWorker({ db, dbPath: dbFile, run, scope, briefPath: "", briefText: "b" }, getCell(db, id)!) };
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  };
+  const look = { host: "a.example.test" };
+  const [id, quiet] = insertCells(db, run.id, [{ host: "a.example.test", feature: "root", cls: "idor", hint: "HINT" }, { host: "a.example.test", feature: "other", cls: "idor" }]);
+
+  await check("a worker reads what you write at its next step, answers, waits for your reply and then ends", async () => {
+    const r = await work(id, [
+      // Written while the model still thinks; the tool it chose runs all the same.
+      () => ({ text: "Looking at the host.", tool: ["scope_check", look], hold: async () => void (writeToCheck(db, run.id, id, "FIRST-WORDS. Do not call /secret."), await until(() => readChat(run.id, chatOf(id)).live.includes("Looking")), await new Promise((x) => setTimeout(x, 900))) }),
+      () => ({ text: "Understood, I leave /secret alone. Should I look at /b?" }),
+      () => ({ text: "VERDICT: NOT CONFIRMED\nSEVERITY: None\nSUMMARY: nothing there" }),
+    ].map((f, i) => (a: Ask) => {
+      // The worker only answered: the operator writes again while it waits.
+      if (i === 1) setTimeout(() => writeToCheck(db, run.id, id, "SECOND-WORDS"), 700);
+      return f(a);
+    }));
+    const kinds = readChat(run.id, chatOf(id)).lines.map((l) => l.kind).join();
+    const ok = r.asks.length === 3 && !said(r.asks[0]).includes("FIRST-WORDS") && said(r.asks[1]).includes("FIRST-WORDS") && r.asks[1].messages.some((m) => m.role === "tool") && said(r.asks[2]).includes("SECOND-WORDS") && r.outcome.verdict === "not_confirmed" && messagesFor(db, run.id, chatOf(id), "waiting").length === 0;
+    const order = "start,say,tool,result,you,say,note,you,say,end";
+    const banned = listForbidden(db, run.id).map((b) => `${b.host}${b.path}`).join();
+    return (ok && kinds === order && banned === "a.example.test/secret" && readChat(run.id, chatOf(id)).live === "") || JSON.stringify({ n: r.asks.length, kinds, banned, verdict: r.outcome.verdict, second: said(r.asks[1]).slice(-900) });
+  });
+
+  await check("a check that ended goes on with your message and all it knew", async () => {
+    const w = writeToCheck(db, run.id, id, "THIRD-WORDS");
+    const queued = getCell(db, id)!.state === "queued" && writtenTo(db, run.id).join() === String(id) && w.ended;
+    const r = await work(id, [() => ({ text: "Here is why. VERDICT lines follow.\nVERDICT: PARTIAL\nSEVERITY: Medium\nSUMMARY: a sign" })]);
+    const first = said(r.asks[0]);
+    const cap = JSON.parse(fs.readFileSync(path.join(tmp, "state", "runs", `run-${run.id}`, "scopes", `cell-${id}.json`), "utf8")).max_requests;
+    return (queued && r.asks.length === 1 && first.includes("FIRST-WORDS") && first.includes("nothing there") && first.includes("THIRD-WORDS") && r.outcome.verdict === "partial" && writtenTo(db, run.id).length === 0 && cap === 20) || JSON.stringify({ queued, n: r.asks.length, verdict: r.outcome.verdict, cap, first: first.slice(-600) });
+  });
+
+  await check("without a reply the worker goes on by itself, and a verdict is not lost to small talk", async () => {
+    process.env.PI_BUGHUNT_CHAT_QUIET_MS = "600";
+    writeToCheck(db, run.id, quiet, "HELLO");
+    const r = await work(quiet, [() => ({ text: "Hello. What do you want to know?" }), () => ({ text: "VERDICT: BLOCKED\nSEVERITY: None\nSUMMARY: needs a login" })]);
+    delete process.env.PI_BUGHUNT_CHAT_QUIET_MS;
+    return (r.asks.length === 2 && said(r.asks[0]).includes("HELLO") && said(r.asks[0]).includes("# Your cell") && said(r.asks[1]).includes("has not written again") && r.outcome.verdict === "blocked") || JSON.stringify({ n: r.asks.length, verdict: r.outcome.verdict });
+  });
+
+  await check("the planner reads what you write, and open questions stand at the end of its chat", async () => {
+    const one = addBlocker(db, { run_id: run.id, question: "QUESTION-ONE" });
+    addBlocker(db, { run_id: run.id, question: "QUESTION-TWO" });
+    answerBlocker(db, one, "ANSWER-ONE");
+    writeTo(db, run.id, PLANNER, "Look at the API first");
+    const board = boardText(db, run, scope, "");
+    const lines = plannerLines(db, run.id);
+    const last = lines[lines.length - 1];
+    finishCell(db, quiet, { state: "done", verdict: "blocked" });
+    return (board.includes("(new) Look at the API first") && lines.some((l) => l.text === "ANSWER-ONE") && last.text === "QUESTION-TWO" && last.open === true) || JSON.stringify(lines);
+  });
+
+  db.close();
+  for (const [k, v] of keep) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  clearJars();
+  resetCounters();
+  fs.rmSync(tmp, { recursive: true, force: true });
+  return out;
+}

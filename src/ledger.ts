@@ -246,6 +246,14 @@ CREATE TABLE IF NOT EXISTS usage (
   cost REAL NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL,
+  chat TEXT NOT NULL,
+  text TEXT NOT NULL,
+  state TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_cells_run_state ON cells(run_id, state);
 CREATE INDEX IF NOT EXISTS idx_hosts_run_status ON hosts(run_id, status);
 `;
@@ -307,7 +315,7 @@ export function listRuns(db: DatabaseSync): RunRow[] {
   return db.prepare("SELECT * FROM runs ORDER BY id").all() as unknown as RunRow[];
 }
 
-export const RUN_TABLES = ["hosts", "features", "cells", "findings", "rounds", "blockers", "approvals", "forbidden", "blind_payloads", "usage"];
+export const RUN_TABLES = ["hosts", "features", "cells", "findings", "rounds", "blockers", "approvals", "forbidden", "messages", "blind_payloads", "usage"];
 
 /** Remove a run and every row that belongs to it. The files of the run are left to the caller. */
 export function deleteRun(db: DatabaseSync, id: number): Record<string, number> {

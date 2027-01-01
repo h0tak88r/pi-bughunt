@@ -12,7 +12,9 @@ import { accountsFromText, cleanPath, looksLikePath, readPolicy, readScope } fro
 import { allHunts, configFiles, findHunt, withConfig, type Hunt } from "../src/hunts.ts";
 import { readSession, saveSession, sessionText } from "../src/sessions.ts";
 import { listTrash } from "../src/trash.ts";
-import { runDir, runState } from "../src/runs.ts";
+import { liveLoop, runDir, runState } from "../src/runs.ts";
+import { chatOf, hasChat, messagesFor, PLANNER, plannerLines, writeTo, writeToCheck } from "../src/workerchat.ts";
+import { CHAT_KEY, ChatScreen, QuestionBox, type Asked, type ChatActions } from "./screens/chat.ts";
 import { checkHost, dbPath, stateDir, signinHosts } from "../src/scope.ts";
 import { closeAllBrowsers } from "../src/browser.ts";
 import { settingsFile } from "../src/settings.ts";
@@ -26,8 +28,8 @@ const LAUNCHER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 const IN_CHAT = process.env.PI_BUGHUNT_CHAT === "1";
 /** These take minutes and run on their own; the rest answers at once. */
 const LONG = new Set(["hunt", "run", "recon", "plan", "practice", "dream"]);
-const READS = new Set(["status", "dup", "blind", "help", "stop", "leads", "questions", "usage"]);
-const ASKS = new Set(["hunt", "run", "recon", "init", "scope", "allow", "forbid", "answer", "park", "dig", "report", "traffic", "practice", "plan", "dream", "sync"]);
+const READS = new Set(["chat", "status", "dup", "blind", "help", "stop", "leads", "questions", "usage"]);
+const ASKS = new Set(["hunt", "run", "recon", "init", "scope", "allow", "forbid", "answer", "say", "park", "dig", "report", "traffic", "practice", "plan", "dream", "sync"]);
 
 interface View {
   run: RunRow;
@@ -144,7 +146,7 @@ function questionsOf(h: Hunt): ReturnType<typeof listBlockers> {
 }
 
 type Tab = "checks" | "leads" | "findings" | "questions";
-type BoardResult = { do: "answer"; id: number } | { do: "dig"; cell: number; lead: number } | { do: "draft"; id: number } | { do: "stop" } | { do: "start" } | undefined;
+type BoardResult = { do: "answer"; id: number } | { do: "chat"; cell: number } | { do: "dig"; cell: number; lead: number } | { do: "draft"; id: number } | { do: "stop" } | { do: "start" } | undefined;
 const STATE_COLOR = { hunting: "success", stopping: "warning", idle: "muted", stopped: "muted" } as const;
 
 /** One hunt as a line of the list: state, program, what it did, what it needs from you. */
@@ -220,7 +222,7 @@ class Board implements Component {
         line: `${t.fg("dim", `F${f.id}`.padEnd(5))} ${t.fg(f.validator_state === "passed" ? "warning" : "muted", clean(f.report_state === "duplicate" ? "duplicate" : f.validator_state).padEnd(12))} ${clean(f.severity).padEnd(9)} ${clean(f.title)}`,
         detail: [clean(f.summary), f.evidence_path ? `Evidence: ${f.evidence_path}` : "", "", ...tail(path.join(runDir(v.run.id), "answers", `validate-cell-${f.cell_id}.md`), 400).split("\n").map(clean)],
       }));
-    return v.questions.map((b) => ({ id: b.id, line: `${t.fg("dim", `#${b.id}`.padEnd(5))} ${clean(b.question)}`, detail: [clean(b.question), "", "Press a to answer. The planner reads the answer in its next round."] }));
+    return v.questions.map((b) => ({ id: b.id, line: `${t.fg("dim", `#${b.id}`.padEnd(5))} ${clean(b.question)}`, detail: [clean(b.question), "", "Press enter to answer. The planner reads the answer in its next round."] }));
   }
 
   render(width: number): string[] {
@@ -244,7 +246,7 @@ class Board implements Component {
       if (!rows.length) body = [v.live ? t.fg("muted", "  nothing here yet") : t.fg("warning", "  Not hunting. Press s to start.")];
     }
     while (body.length < height) body.push("");
-    const keys = this.open ? "up/down scroll   esc back" : `tab next list   up/down   enter open${this.tab === "questions" ? "   a answer" : this.tab === "leads" ? "   d dig deeper" : this.tab === "findings" ? "   r draft report" : ""}${v.state === "hunting" ? "   s stop the hunt" : v.state === "stopping" ? "" : "   s start the hunt"}   esc close`;
+    const keys = this.open ? "up/down scroll   esc back" : `tab next list   up/down   ${this.tab === "questions" ? "enter answer" : this.tab === "checks" ? "enter chat   i details" : "enter open"}${this.tab === "questions" ? "" : this.tab === "leads" ? "   d dig deeper" : this.tab === "findings" ? "   r draft report" : ""}${v.state === "hunting" ? "   s stop the hunt" : v.state === "stopping" ? "" : "   s start the hunt"}   esc close`;
     return [...head, ...body, cut(t.fg("dim", keys))];
   }
 
@@ -259,12 +261,13 @@ class Board implements Component {
     else if (matchesKey(data, "up") || data === "k") step(-1);
     else if (matchesKey(data, "pageDown")) step(15);
     else if (matchesKey(data, "pageUp")) step(-15);
-    else if (matchesKey(data, "enter")) {
-      this.open = !this.open;
-      this.scroll = 0;
-    } else if (data === "a" && this.tab === "questions") {
+    else if (!this.open && this.tab === "questions" && (data === "a" || matchesKey(data, "enter"))) {
       const row = this.rows()[this.at];
       if (row) return this.done({ do: "answer", id: row.id });
+    } else if (!this.open && this.tab === "checks" && matchesKey(data, "enter") && this.canChat()) return this.done({ do: "chat", cell: this.rows()[this.at].id });
+    else if (matchesKey(data, "enter") || (data === "i" && this.tab === "checks")) {
+      this.open = !this.open;
+      this.scroll = 0;
     } else if (data === "d" && this.tab === "leads") {
       const row = this.rows()[this.at];
       if (row) return this.done({ do: "dig", cell: row.id, lead: row.lead ?? 1 });
@@ -275,6 +278,12 @@ class Board implements Component {
     this.at = Math.max(0, this.at);
     this.scroll = Math.max(0, this.scroll);
     this.tui.requestRender();
+  }
+
+  /** Checks from before chats were kept have only their answer, which the details show. */
+  private canChat(): boolean {
+    const id = this.rows()[this.at]?.id;
+    return Boolean(id && this.view && (hasChat(this.view.run.id, chatOf(id)) || this.view.cells.some((c) => c.id === id && c.state === "running")));
   }
 
   private go(n: number): void {
@@ -296,6 +305,26 @@ export default function bughunt(pi: ExtensionAPI) {
   let home: Hunt[] = [];
   let atHome = true;
   let shown = "";
+  /** A screen or a question of ours is open, so no other may come up over it. */
+  let busy = false;
+  let lastKey = 0;
+  /** Questions that were shown and left for later. */
+  const later = new Set<string>();
+  const questionKey = (h: Hunt, id: number): string => `${h.config}#${h.run.id}/${id}`;
+  /** A command may ask things of its own; no question comes up over it. */
+  const command_: ExtensionAPI["registerCommand"] = (name, o) =>
+    pi.registerCommand(name, {
+      ...o,
+      handler: async (line, ctx) => {
+        const was = busy;
+        busy = true;
+        try {
+          await o.handler(line, ctx);
+        } finally {
+          busy = was;
+        }
+      },
+    });
   const isShown = (h: Hunt): boolean => `${h.config}#${h.run.id}` === shown;
 
   /** Put another hunt on screen. Not while the model works: its next request would go under other rules. */
@@ -357,24 +386,26 @@ export default function bughunt(pi: ExtensionAPI) {
       const before = waiting.get(key);
       waiting.set(key, h);
       if (isOnScreen(h, v)) continue;
-      if (before && h.newest_question > before.newest_question) for (const q of questionsOf(h).filter((x) => x.id > before.newest_question)) ctx.ui.notify(`${h.n}. ${clean(h.run.target)} asks (#${q.id}): ${clean(q.question)}  —  answer: /hunt-answer ${h.n} ${q.id} <your answer>`, "info");
+      if (!IN_CHAT && before && h.newest_question > before.newest_question) for (const q of questionsOf(h).filter((x) => x.id > before.newest_question)) ctx.ui.notify(`${h.n}. ${clean(h.run.target)} asks (#${q.id}): ${clean(q.question)}  —  answer: /hunt-answer ${h.n} ${q.id} <your answer>`, "info");
       if (before && h.findings > before.findings) ctx.ui.notify(`${clean(h.run.target)}: new finding. Open it with /hunt-board ${h.n}`, "warning");
     }
     if (!v && !others.length) return ctx.ui.setWidget("pi-bughunt", undefined);
     const now = !v ? new Set<string>() : new Set([...proven(v).map((f) => `F${v!.run.id}/${f.id}`), ...v.questions.map((q) => `Q${v!.run.id}/${q.id}`)]);
     if (known && v) {
       for (const f of proven(v)) if (!known.has(`F${v.run.id}/${f.id}`)) ctx.ui.notify(`Finding F${f.id} (${clean(f.severity)}): ${clean(f.title)}. Open it with /hunt-board`, "warning");
-      for (const q of v.questions) if (!known.has(`Q${v.run.id}/${q.id}`)) ctx.ui.notify(`The planner asks (#${q.id}): ${clean(q.question)}  —  answer: /hunt-answer ${q.id} yes|no|<your answer>`, "info");
+      if (!IN_CHAT) for (const q of v.questions) if (!known.has(`Q${v.run.id}/${q.id}`)) ctx.ui.notify(`The planner asks (#${q.id}): ${clean(q.question)}  —  answer: /hunt-answer ${q.id} yes|no|<your answer>`, "info");
     }
     known = new Set([...(known ?? []), ...now]);
     if (!v?.live && !IN_CHAT && !others.length) return ctx.ui.setWidget("pi-bughunt", undefined);
     const theme = ctx.ui.theme;
     const mine = v && (v.live || IN_CHAT) ? v : undefined;
     const running = mine?.live ? mine.cells.filter((c) => c.state === "running") : [];
+    const open = IN_CHAT ? all.reduce((n, h) => n + h.questions, 0) : 0;
     ctx.ui.setWidget("pi-bughunt", (_tui, t) => ({
       render: (w: number) => [
         ...(mine ? [truncateToWidth(summary(mine, theme, number), w, "…")] : []),
         ...running.slice(0, 6).map((c) => truncateToWidth(`  ${t.fg("dim", `#${c.id}`)} ${clean(c.cls)} ${t.fg("muted", clean(c.host))} ${t.fg("accent", clean(c.doing ?? "starting"))}`, w, "…")),
+        ...(IN_CHAT && (running.length || open) ? [truncateToWidth(`  ${open ? t.fg("warning", `${open} question${open > 1 ? "s" : ""} for you  `) : ""}${t.fg("dim", `${CHAT_KEY} ${open ? "answer, and " : ""}read and write in the chats of the workers`)}`, w, "…")] : []),
         // In the chat the home screen lists them.
         ...(IN_CHAT ? [] : others.slice(0, 5)).map((h) => truncateToWidth(huntLine(h, t), w, "…")),
       ],
@@ -395,26 +426,19 @@ export default function bughunt(pi: ExtensionAPI) {
           ...(home.length ? home.map((h) => ` ${isShown(h) ? t.fg("accent", ">") : " "} ${huntLine(h, t)}`) : [` ${t.fg("muted", "No hunt yet. Make one with /hunt-new.")}`]),
           "",
           ` ${t.fg("dim", "/hunt-board 2 open hunt 2   /hunt-rm 2 remove it   /hunt-new make one")}`,
-          ` ${t.fg("dim", "for the hunt on screen (>):  /hunt start   /hunt-stop   /hunt-session A   /hunt-answer 8 yes   /hunt-answer 3 14 yes (hunt 3)")}`,
+          ` ${t.fg("dim", `for the hunt on screen (>):  ${CHAT_KEY} chats with its workers and your questions   /hunt start   /hunt-stop   /hunt-session A`)}`,
           "",
         ].map((l) => truncateToWidth(l, w, "…")),
         invalidate() {},
       }));
     }
     refresh(ctx);
-    if (IN_CHAT) {
-      // Every open question of every hunt is put in the chat when it starts, so it can be answered right there.
-      const list = allQuestions();
-      if (list.length) {
-        try {
-          pi.sendMessage({ customType: "pi-bughunt", content: `Your hunts wait for ${list.length} answer${list.length > 1 ? "s" : ""}:\n\n${list.join("\n\n")}`, display: true }, { triggerTurn: false });
-        } catch {
-          /* the chat is closing */
-        }
-      }
-    }
+    ctx.ui.onTerminalInput(() => ((lastKey = Date.now()), undefined));
     clearInterval(timer);
-    timer = setInterval(() => refresh(ctx), 2000);
+    timer = setInterval(() => {
+      refresh(ctx);
+      void askOpen(ctx);
+    }, 2000);
     timer.unref?.();
   });
   pi.on("session_shutdown", async () => clearInterval(timer));
@@ -423,6 +447,77 @@ export default function bughunt(pi: ExtensionAPI) {
     atHome = false;
     if (event.messageType === "user") useScope();
   });
+
+  /** Save an answer for a hunt of any config. Returns what to say about it. */
+  const answerFor = (h: Hunt, id: number, text: string): string => {
+    const note = withConfig(h.config, () => withDb((db) => {
+      const q = getBlocker(db, id);
+      if (q?.run_id !== h.run.id) return undefined;
+      if (q.status !== "open") return `Question #${id} has an answer already: ${clean(q.answer)}`;
+      answerBlocker(db, id, text);
+      const said = rulingsText(rulingsOf(db, getBlocker(db, id)!));
+      return `Saved. The planner reads it in its next round, and every check that starts from now on.${said ? `\n${said}` : ""}`;
+    }));
+    if (note === undefined) throw new Error(`question #${id} could not be answered`);
+    return note;
+  };
+
+  /** Put new questions in place of the editor, where the answer can be typed at once. Never while you write or the model works. */
+  const askOpen = async (ctx: ExtensionContext): Promise<void> => {
+    if (!IN_CHAT || busy || !ctx.isIdle() || ctx.ui.getEditorText().trim() || Date.now() - lastKey < 4000) return;
+    const hunts = allHunts().filter((h) => h.questions);
+    const list: Array<Asked & { h: Hunt }> = hunts.flatMap((h) => questionsOf(h).filter((q) => !later.has(questionKey(h, q.id))).map((q) => ({ h, hunt: `${h.n}. ${clean(h.run.target)}`, id: q.id, question: clean(q.question) })));
+    if (!list.length) return;
+    for (const q of list) later.add(questionKey(q.h, q.id));
+    busy = true;
+    try {
+      let last = "";
+      await ctx.ui.custom<void>((tui, theme, _keys, done) => new QuestionBox(tui, theme, list, (q, text) => {
+        try {
+          last = `#${q.id}: ${answerFor((q as Asked & { h: Hunt }).h, q.id, text)}`;
+        } catch (e) {
+          last = e instanceof Error ? e.message : String(e);
+        }
+        return last;
+      }, () => done()));
+      if (last) say(ctx, last);
+    } finally {
+      busy = false;
+      refresh(ctx);
+    }
+  };
+
+  /** The chats of the hunt on screen: its planner with the open questions, and every worker. */
+  const openChat = async (ctx: ExtensionContext, chat?: string, question?: number): Promise<void> => {
+    if (ctx.mode !== "tui") return say(ctx, "The chats need a terminal; here use: pi-bughunt chat CHECK, pi-bughunt say CHECK \"...\"");
+    const h = allHunts().find((x) => isOnScreen(x));
+    if (!h) return say(ctx, "There is no run yet. Make one with /hunt-new.", "warning");
+    const act: ChatActions = {
+      look: () => withDb((db) => {
+        const v = look();
+        if (!v) return undefined;
+        return { runId: v.run.id, title: `${h.n}. ${clean(v.run.target)}`, live: v.live, cells: v.cells, validating: v.live ? v.findings.filter((f) => f.validator_state === "pending" && f.cell_id).map((f) => Number(f.cell_id)) : [], questions: v.questions, planner: plannerLines(db, v.run.id) };
+      }),
+      messages: (c) => withDb((db) => messagesFor(db, h.run.id, c)) ?? [],
+      answer: (id, text) => answerFor(h, id, text),
+      toPlanner: (text) => `Sent. The planner reads it in its next round.${withDb((db) => writeTo(db, h.run.id, PLANNER, text).note.replace(/^(?=.)/, "\n")) ?? ""}`,
+      toValidator: (c, text) => withDb((db) => writeTo(db, h.run.id, c, text).note) ?? "",
+      toCheck: (cell, text, start) => {
+        const r = withDb((db) => writeToCheck(db, h.run.id, cell, text))!;
+        if (start && !liveLoop(h.run.id)) startLong(ctx, ["run", "--cell", String(cell), "--run", String(h.run.id)]);
+        return [!r.ended ? "" : start ? "Starting; the worker answers here in a moment." : "It goes on with your message in the next round.", r.note].filter(Boolean).join("\n");
+      },
+    };
+    const was = busy;
+    busy = true;
+    for (const q of questionsOf(h)) later.add(questionKey(h, q.id));
+    try {
+      await ctx.ui.custom<void>((tui, theme, _keys, done) => new ChatScreen(tui, theme, act, () => done(), chat, question));
+    } finally {
+      busy = was;
+      refresh(ctx);
+    }
+  };
 
   const startLong = (ctx: ExtensionContext, args: string[]): string => {
     const log = background(args, (code, file) => {
@@ -450,12 +545,12 @@ export default function bughunt(pi: ExtensionAPI) {
     startLong(ctx, which(["hunt", ...args]));
     say(ctx, "Hunting. It goes on when you close this terminal.");
   };
-  pi.registerCommand("hunt", {
+  command_("hunt", {
     description: "Start hunting on the current run, e.g. /hunt --workers 4 --rounds 10",
     handler: async (line, ctx) => startHunt(ctx, line),
   });
 
-  pi.registerCommand("hunt-new", {
+  command_("hunt-new", {
     description: "Make a run for a program: name, scope or CSV, policy, test accounts",
     handler: async (_line, ctx) => {
       /** Ask until the answer can be used; esc leaves. */
@@ -514,6 +609,11 @@ export default function bughunt(pi: ExtensionAPI) {
         else if (await ctx.ui.confirm(`Stop the hunt on ${clean(look()?.run.target)}?`, "Checks that already run are finished first.")) say(ctx, (await command(which(["stop"]))).text);
         continue;
       }
+      if (r.do === "chat") {
+        tab = "checks";
+        await openChat(ctx, chatOf(r.cell));
+        continue;
+      }
       if (r.do === "dig") {
         tab = "leads";
         const text = look()?.leads.find((l) => l.cell.id === r.cell)?.texts[r.lead - 1];
@@ -529,12 +629,7 @@ export default function bughunt(pi: ExtensionAPI) {
         continue;
       }
       tab = "questions";
-      const q = look()?.questions.find((b) => b.id === r.id);
-      const text = q && (await ctx.ui.input(clean(q.question), "your answer"));
-      if (text?.trim()) {
-        const said = withDb((db) => (answerBlocker(db, r.id, text.trim()) ? rulingsText(rulingsOf(db, getBlocker(db, r.id)!)) : ""));
-        if (said) say(ctx, said, "info");
-      }
+      await openChat(ctx, PLANNER, r.id);
     }
   };
   /** The hunt the operator names by number or name; without one, the numbered list to choose from. */
@@ -553,7 +648,7 @@ export default function bughunt(pi: ExtensionAPI) {
     const picked = await ctx.ui.select(title, rows);
     return picked === undefined ? undefined : all[rows.indexOf(picked)];
   };
-  pi.registerCommand("hunt-board", {
+  command_("hunt-board", {
     description: "Open a hunt and watch it, e.g. /hunt-board 2. Without a number: the list of your hunts",
     handler: async (line, ctx) => {
       if (ctx.mode !== "tui") return say(ctx, (await command(which(["status"]))).text);
@@ -562,7 +657,17 @@ export default function bughunt(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerCommand("hunt-questions", {
+  command_("hunt-chat", {
+    description: "Read and write in the chats of the planner and the workers, and answer questions: /hunt-chat, or /hunt-chat 59 for check 59. Same as the key shown above the editor",
+    handler: async (line, ctx) => {
+      const id = Number(line.trim().replace("#", ""));
+      if (line.trim() && !look()?.cells.some((c) => c.id === id)) return say(ctx, `There is no check "${clean(line.trim())}" in the hunt on screen.`, "warning");
+      await openChat(ctx, id ? chatOf(id) : undefined);
+    },
+  });
+  pi.registerShortcut(CHAT_KEY, { description: "Chats with the planner and the workers of the hunt", handler: async (ctx) => (busy ? undefined : openChat(ctx)) });
+
+  command_("hunt-questions", {
     description: "The open questions of all your hunts, in full",
     handler: async (_line, ctx) => {
       const list = allQuestions();
@@ -571,7 +676,7 @@ export default function bughunt(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerCommand("hunt-answer", {
+  command_("hunt-answer", {
     description: "Answer a question: /hunt-answer 8 yes for the hunt on screen, /hunt-answer 3 14 yes for question 14 of hunt 3",
     handler: async (line, ctx) => {
       const all = allHunts();
@@ -613,7 +718,7 @@ export default function bughunt(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerCommand("hunt-stop", {
+  command_("hunt-stop", {
     description: "Stop the hunt after the checks that run now",
     handler: async (_line, ctx) => {
       say(ctx, (await command(which(["stop"]))).text);
@@ -621,7 +726,7 @@ export default function bughunt(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerCommand("hunt-run", {
+  command_("hunt-run", {
     description: "Switch to another hunt: pick it from the list, or name it, e.g. /hunt-run example",
     handler: async (line, ctx) => {
       const hunt = await pick(ctx, line, "Switch to which hunt?");
@@ -629,7 +734,7 @@ export default function bughunt(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerCommand("hunt-session", {
+  command_("hunt-session", {
     description: "Give a session you signed in by hand, e.g. /hunt-session A. Paste a request copied as cURL, a token, cookies or the path of a HAR file",
     handler: async (line, ctx) => {
       const v = look();
@@ -661,7 +766,7 @@ export default function bughunt(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerCommand("hunt-undo", {
+  command_("hunt-undo", {
     description: "Bring back the hunt you removed last; it stays stopped",
     handler: async (_line, ctx) => {
       // Each config has a trash of its own; the newest of all of them is the last one removed.
@@ -674,7 +779,7 @@ export default function bughunt(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerCommand("hunt-rm", {
+  command_("hunt-rm", {
     description: "Remove a hunt, e.g. /hunt-rm 2. It asks first, and /hunt-undo brings it back",
     handler: async (line, ctx) => {
       const hunt = await pick(ctx, line, "Remove which hunt?");

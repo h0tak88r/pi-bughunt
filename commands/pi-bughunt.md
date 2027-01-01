@@ -20,11 +20,12 @@ Request: $ARGUMENTS
    - "remove", "delete": `pi-bughunt rm --hunt NAME`, only after the operator said yes to this one hunt. It goes to the trash for 30 days; `--now` deletes it for good and needs its own yes. It is refused while the hunt works; an idle one also needs `--force`.
    - "leads", "what is promising": `pi-bughunt leads --hunt NAME`; "look closer at check 90": `pi-bughunt dig 90 --hunt NAME`
    - "draft the report for finding 4": `pi-bughunt report 4 --hunt NAME`. Show the path; never submit it.
+   - "what is worker 59 doing": `pi-bughunt chat 59 --hunt NAME` (also `validate-59` and `planner`). "Tell worker 59 to ...": `pi-bughunt say 59 "..." --hunt NAME` with the operator's own words
    - "cost", "tokens": `pi-bughunt usage --hunt NAME`
    - "sign in", "here is a token": ask for a file or let the operator run `pi-bughunt session add A --hunt NAME -` with the request in their clipboard. Never print a token, and never put one on a command line.
    - "traffic", "HAR", "the phone app": `pi-bughunt traffic FILE --hunt NAME`
    - "export", "back up": `pi-bughunt export FILE.tgz --hunt NAME`
-3. **Before `run`, `hunt`, `recon` or `init`:** the first three send requests to the target. Say in one line which target it is and what you start. Then start it when the operator's request names that command or clearly asks for it; otherwise ask once. If they name a target that is in no list, stop: a new target needs `pi-bughunt init` with its scope and brief, and the operator has to give both. `allow`, `forbid`, `scope` and `answer` are the operator's own decisions: never run them unless they typed them.
+3. **Before `run`, `hunt`, `recon` or `init`:** the first three send requests to the target. Say in one line which target it is and what you start. Then start it when the operator's request names that command or clearly asks for it; otherwise ask once. If they name a target that is in no list, stop: a new target needs `pi-bughunt init` with its scope and brief, and the operator has to give both. `allow`, `forbid`, `scope`, `say` and `answer` are the operator's own decisions: never run them unless they typed them.
 4. **Long commands** (`run`, `hunt`, `practice`, `recon`, `serve`) get `--background`: `pi-bughunt hunt --hunt NAME --background`. It prints the process and its log file, and it goes on when this app closes. Do not use `nohup ... &` for them: some apps end everything they started when they close. Do not start a second run of the same target; pi-bughunt refuses it.
 5. **Report** in a few lines, from the output only: checks done, findings with severity and whether the proof check passed, blockers, and what workers were missing. A finding whose proof failed is not a bug. For a passed one, give the path of its evidence folder. If nothing was found, say so.
 6. **Never** submit a report, post a comment or publish anything from here. Offer the next step in one line.
@@ -32,4 +33,4 @@ Request: $ARGUMENTS
 
 A hunt that is missing from the list was removed by the operator. That is not a fault: never restore it from the trash, a backup or an export, and never start it again, unless they ask for it. `pi-bughunt status` says why a hunt is not running. Keeping hunts alive is the job of `pi-bughunt watchdog` (the operator installs it), not of this chat.
 
-In the terminal (`pi-bughunt`) the operator has the same: the home screen lists the hunts, `/hunt-board 2` opens hunt 2 and switches to it, `/hunt-rm 2` removes it after asking, `/hunt-questions` shows the questions of every hunt, and `/hunt-answer 3 14 the answer` answers question 14 of hunt 3.
+In the terminal (`pi-bughunt`) the operator has the same: the home screen lists the hunts, `/hunt-board 2` opens hunt 2 and switches to it, `/hunt-rm 2` removes it after asking, questions open by themselves and are answered by typing, and `ctrl+q` opens the chats of the planner and the workers, to read and to write.

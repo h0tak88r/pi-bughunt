@@ -60,7 +60,9 @@ This opens the terminal chat. Its home screen lists all your hunts with a number
  >  2  example-two   hunting   4 running, 12 done, 9 waiting     1 question for you
 ```
 
-The chat works on one hunt at a time, marked with `>`. `/hunt-board 2` opens hunt 2 and switches the chat to it. New questions and findings of every hunt show up in the chat, whichever one is on screen.
+The chat works on one hunt at a time, marked with `>`. `/hunt-board 2` opens hunt 2 and switches the chat to it. New findings of every hunt show up in the chat, whichever one is on screen. **A question of any hunt opens by itself above the keys: type the answer and press enter**, or `esc` for later. It never comes up while you write.
+
+`ctrl+q` (Windows: `alt+w`) opens the chats of the hunt: the planner, and every worker and validator as it works, with what it thinks, sends and gets back. `tab` goes to the next one. Write to a worker and it reads your message at its next step, without losing its work; it answers, and waits a moment for your reply. A message gives it up to 10 more requests and some more time. Write to a check that ended and it goes on with all it knew. What you write to the planner counts from its next round. Scope, rules and "do not call ..." are still enforced in code.
 
 A program with rules of its own (another header or user agent) can have its own config next to `config.json`, for example `~/.config/pi-bughunt/example.json`, with its own `state_dir`. Without a `state_dir` the file is not listed. Its hunts are in the same list, and its settings hold as soon as you switch to one. `/hunt-new` always makes the run in the config you started with.
 
@@ -68,8 +70,9 @@ A program with rules of its own (another header or user agent) can have its own 
 | --- | --- |
 | `/hunt-new` | asks for the program's name, scope (or the scope CSV), policy and, if you have them, test accounts; then looks for hosts |
 | `/hunt` | shows the scope, asks once, starts the team in the background |
-| `/hunt-board 2` | opens hunt 2 (without a number: the list of your hunts) with its live checks, leads, findings and questions; `enter` opens one, `a` answers, `d` digs deeper into a lead, `r` drafts a report, `s` starts or stops |
+| `/hunt-board 2` | opens hunt 2 (without a number: the list of your hunts) with its live checks, leads, findings and questions; `enter` opens the chat of a check or answers a question, `i` shows the details of a check, `d` digs deeper into a lead, `r` drafts a report, `s` starts or stops |
 | `/hunt-stop` | stops after the checks that run now; until they end the hunt is "stopping" |
+| `/hunt-chat`, `/hunt-chat 59` | the chats, as with `ctrl+q`; or the one of check 59 |
 | `/hunt-questions` | every open question of every hunt, in full |
 | `/hunt-answer 8 yes`, `/hunt-answer 3 14 yes` | answers question 8 of the hunt on screen, or question 14 of hunt 3 without switching |
 | `/hunt-session A` | signs an account of yours in with a session you paste |
@@ -101,6 +104,8 @@ pi-bughunt runs                        # ends with the list of all hunts
 pi-bughunt status --hunt example
 pi-bughunt questions                   # every open question of every hunt, in full
 pi-bughunt answer 8 "yes" --hunt example
+pi-bughunt chat 59 --hunt example      # what the worker of check 59 said and did
+pi-bughunt say 59 "look at /export too" --hunt example   # or: say planner "..."
 pi-bughunt stop --hunt example
 ```
 

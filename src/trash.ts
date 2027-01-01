@@ -127,7 +127,7 @@ export function exportRun(db: DatabaseSync, run: RunRow, file: string): string {
     delete scope.accounts_file;
     p.run.scope_json = JSON.stringify(scope);
     fs.writeFileSync(path.join(tmp, "run.json"), JSON.stringify({ ...p, state_dir: stateDir() }), { mode: 0o600 });
-    const copy = (from: string, to: string) => fs.existsSync(from) && fs.cpSync(from, path.join(tmp, to), { recursive: true, filter: (f) => !/^(?:accounts\.json|loop\.pid|signup-.*\.json)$/.test(path.basename(f)) });
+    const copy = (from: string, to: string) => fs.existsSync(from) && fs.cpSync(from, path.join(tmp, to), { recursive: true, filter: (f) => !/^(?:accounts\.json|loop\.pid|signup-.*\.json|sessions|.*\.live)$/.test(path.basename(f)) });
     copy(runDirFor(run.id), "run");
     copy(evidenceRootFor(run.id), "evidence");
     fs.mkdirSync(path.dirname(out), { recursive: true });

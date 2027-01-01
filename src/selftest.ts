@@ -6,6 +6,7 @@ import path from "node:path";
 import { parseAsmCorpus, applyAsmPlan, previewAsmApply } from "./asmrecon.ts";
 import { syncRun } from "./autoar.ts";
 import { runBrowserChecks, runSafetyChecks } from "./checks.ts";
+import { runChatChecks } from "./chatchecks.ts";
 import { runMustChecks } from "./mustchecks.ts";
 import { runNewChecks } from "./newchecks.ts";
 import { runSignupChecks } from "./signupchecks.ts";
@@ -294,6 +295,7 @@ export async function runSelftest(opts: { offline?: boolean; verbose?: boolean; 
   if (part("scripts")) for (const c of await runNewChecks()) add(c.name, c.ok, c.detail);
   if (part("signup")) for (const c of await runSignupChecks()) add(c.name, c.ok, c.detail);
   if (part("more")) for (const c of await runMustChecks()) add(c.name, c.ok, c.detail);
+  if (part("chat")) for (const c of await runChatChecks()) add(c.name, c.ok, c.detail);
   if (part("browser")) for (const c of await runBrowserChecks()) add(c.name, c.ok, c.detail);
   if (part("run")) {
 

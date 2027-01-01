@@ -23,6 +23,8 @@ Fixed:
 
 New:
 
+- Chats with the team in the terminal (`ctrl+q`, `/hunt-chat`): follow every worker and validator live and write to them while they work, go on with a check that ended, and write to the planner. On the command line: `chat` and `say`.
+- Questions open by themselves in the terminal chat. Type the answer and press enter; no command and no number needed.
 - `forbid [METHOD] [HOST]/path` rules an address out by hand; `forbid` lists them and `forbid rm N` takes one back.
 - Sessions: `session add` and `/hunt-session` take a cURL command, headers, cookies, a token or a HAR file.
 - `/hunt-answer 3 14 yes` answers a question of any hunt, and its full text shows up in the chat.

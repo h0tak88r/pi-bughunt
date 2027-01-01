@@ -27,6 +27,7 @@ import {
   type CellVerdict,
   type RunRow, addUsage, setNote, setOutcome, SIGNED_IN, type Usage } from "./ledger.ts";
 import { banText } from "./rulings.ts";
+import { ChatLog, chatOf, GO_ON, markRead, messagesFor, operatorWords } from "./workerchat.ts";
 import { accountsForHost, loadAccounts, ownValues, sessionFor } from "./accounts.ts";
 import { knownLines } from "./known.ts";
 import { browserMissing, closeBrowsers } from "./browser.ts";
@@ -37,7 +38,7 @@ import { findModel, workerModel } from "./models.ts";
 import { effortFor, researchHeader, type Effort, ownMailboxes } from "./settings.ts";
 import { skillFiles, skillMain } from "./skills.ts";
 import { earlierNotes, endpointsIn } from "./notes.ts";
-import { checkHost, currentDbPath, hostMatches, readForbidden, registerCwdContext, runWithCellContext, stateDir, unregisterCwdContext, type ScopeConfig, metPause } from "./scope.ts";
+import { DEFAULT_MAX_REQUESTS, HARD_MAX_REQUESTS, checkHost, currentDbPath, hostMatches, readForbidden, registerCwdContext, runWithCellContext, stateDir, unregisterCwdContext, type ScopeConfig, metPause } from "./scope.ts";
 
 /** Requests one check may send: signing in and comparing two accounts takes more than ten. */
 export const REQUESTS_SIGNED_IN = 25;
@@ -100,6 +101,24 @@ export interface PiRunOptions {
   tools?: string[];
   onEvent?: (e: AgentSessionEvent) => void;
   onSession?: (sessionId: string, model: string) => void;
+  /** Keep the session in this folder, and with `resume` go on with the one that is there. */
+  sessionDir?: string;
+  resume?: boolean;
+  /** The chat with the operator: where it is written down and where their messages come from. */
+  chat?: SessionChat;
+}
+
+export interface SessionChat {
+  log: ChatLog;
+  /** Messages nobody has read yet. Each comes as the worker reads it. */
+  waiting: () => Array<{ id: number; text: string }>;
+  read: (id: number) => void;
+  /** Lets the worker send some more requests because of a message, and says how many. */
+  more?: () => number;
+  /** The session starts with a message of the operator. */
+  opened?: boolean;
+  /** How long a worker that only answered the operator waits for their next message. */
+  quiet_ms?: number;
 }
 
 export interface PiRunResult {
@@ -150,7 +169,7 @@ export async function runPiSession(opts: PiRunOptions): Promise<PiRunResult> {
   });
   await loader.reload();
 
-  const sessionManager = SessionManager.inMemory(cwd);
+  const sessionManager = !opts.sessionDir ? SessionManager.inMemory(cwd) : opts.resume ? SessionManager.continueRecent(cwd, opts.sessionDir) : SessionManager.create(cwd, opts.sessionDir);
   const { session } = await createAgentSession({
     cwd,
     ...(model ? { model } : {}),
@@ -168,6 +187,7 @@ export async function runPiSession(opts: PiRunOptions): Promise<PiRunResult> {
       if (event.type === "tool_execution_start") {
         toolCalls.push({ name: String((event as unknown as { toolName?: string }).toolName ?? "tool") });
       }
+      opts.chat?.log.event(event);
       opts.onEvent?.(event);
     } catch {
       /* keep the agent running even if logging fails */
@@ -175,15 +195,88 @@ export async function runPiSession(opts: PiRunOptions): Promise<PiRunResult> {
   });
   let timedOut = false;
   const timeoutMs = Math.max(10_000, opts.timeoutMs ?? 10 * 60_000);
-  const timer = setTimeout(() => {
-    timedOut = true;
-    void session.abort().catch(() => {});
-  }, timeoutMs);
+  const began = Date.now();
+  let until = began + timeoutMs;
+  let timer: ReturnType<typeof setTimeout>;
+  const arm = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      timedOut = true;
+      void session.abort().catch(() => {});
+    }, Math.max(0, until - Date.now()));
+  };
+  arm();
+  // What the operator writes reaches the model at its next step; each message buys some time, up to three times the usual.
+  const chat = opts.chat;
+  const handed = new Map<number, string>();
+  let talked = Boolean(chat?.opened);
+  const moreTime = () => {
+    until = Math.min(began + 3 * timeoutMs, Math.max(until, Date.now() + Math.min(timeoutMs, 5 * 60_000)));
+    arm();
+  };
+  const next = () => (chat?.waiting() ?? []).filter((m) => !handed.has(m.id));
+  const seen = (words: string) => {
+    for (const [id, said] of handed) {
+      if (!words.includes(said)) continue;
+      handed.delete(id);
+      talked = true;
+      chat!.read(id);
+      chat!.log.add("you", said, { message: id });
+    }
+  };
+  if (chat) chat.log.onRead = seen;
+  const poll = chat && setInterval(() => {
+    if (!session.isStreaming || timedOut) return;
+    try {
+      for (const m of next()) {
+        handed.set(m.id, m.text);
+        moreTime();
+        void session.steer(operatorWords(m.text, chat.more?.())).catch(() => handed.delete(m.id));
+      }
+    } catch {
+      /* the ledger is busy; the next look finds it */
+    }
+  }, 500);
   let text = "";
+  const isFinal = (t: string) => /^[\s*_#>`-]*VERDICT/im.test(t);
+  /** One prompt. An answer without a verdict does not replace one that has it. */
+  const ask = async (words: string) => {
+    await session.prompt(words);
+    const said = session.getLastAssistantText() ?? "";
+    if (isFinal(said) || !isFinal(text)) text = said;
+  };
+  const answered = async (): Promise<void> => {
+    for (let nudged = false; chat && !timedOut; ) {
+      // Steps that came too late for the run that just ended are still in the queue: they start the next one.
+      session.clearQueue();
+      handed.clear();
+      const late = next();
+      if (late.length) {
+        for (const m of late) handed.set(m.id, m.text);
+        moreTime();
+        nudged = false;
+        await ask(operatorWords(late.map((m) => m.text).join("\n\n"), chat.more?.()));
+        // The model failed before it read them: try once, not for ever.
+        for (const [id] of handed) chat.read(id);
+        handed.clear();
+        talked = true;
+        continue;
+      }
+      // A worker that only answered the operator has not finished. They get a moment to write again.
+      if (!talked || isFinal(text) || nudged) return;
+      const wait = Date.now() + (chat.quiet_ms ?? 90_000);
+      chat.log.add("note", "Waiting a moment for your reply.");
+      moreTime();
+      while (Date.now() < wait && !timedOut && !next().length) await new Promise((r) => setTimeout(r, 300));
+      if (next().length) continue;
+      nudged = true;
+      if (!timedOut) await ask(GO_ON);
+    }
+  };
   try {
-    await session.prompt(opts.prompt);
-    text = session.getLastAssistantText() ?? "";
-    if (timedOut && opts.lastWords && !/^[\s*_#>`-]*VERDICT/im.test(text)) {
+    await ask(opts.prompt);
+    await answered();
+    if (timedOut && opts.lastWords && !isFinal(text)) {
       session.setActiveToolsByName([]);
       const end = setTimeout(() => void session.abort().catch(() => {}), 90_000);
       try {
@@ -198,7 +291,8 @@ export async function runPiSession(opts: PiRunOptions): Promise<PiRunResult> {
     const last = [...session.messages].reverse().find((m) => m.role === "assistant") as { stopReason?: string; errorMessage?: string } | undefined;
     if (last?.stopReason === "error" && !timedOut) throw new Error(`the model failed: ${String(last.errorMessage ?? "unknown error").slice(0, 300)}`);
   } finally {
-    clearTimeout(timer);
+    clearTimeout(timer!);
+    clearInterval(poll);
     unsubscribe();
   }
   const usage = usageOfMessages(session.messages);
@@ -391,6 +485,28 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
   return lines.join("\n");
 }
 
+/** The chat of one check: its record, the messages of the operator, and the requests a message adds. */
+export function sessionChat(db: DatabaseSync, runId: number, name: string, scopeFile: string): SessionChat {
+  return {
+    log: new ChatLog(runId, name),
+    waiting: () => messagesFor(db, runId, name, "waiting"),
+    read: (id) => markRead(db, id),
+    ...(Number(process.env.PI_BUGHUNT_CHAT_QUIET_MS) > 0 ? { quiet_ms: Number(process.env.PI_BUGHUNT_CHAT_QUIET_MS) } : {}),
+    more: () => {
+      try {
+        const s = JSON.parse(fs.readFileSync(scopeFile, "utf8")) as ScopeConfig;
+        const now = Number(s.max_requests ?? DEFAULT_MAX_REQUESTS);
+        const then = Math.min(HARD_MAX_REQUESTS, now + MORE_REQUESTS);
+        if (then > now) fs.writeFileSync(scopeFile, JSON.stringify({ ...s, max_requests: then }, null, 2) + "\n", { mode: 0o600 });
+        return Math.max(0, then - now);
+      } catch {
+        return 0;
+      }
+    },
+  };
+}
+const MORE_REQUESTS = 10;
+
 export interface RunCellContext {
   db: DatabaseSync;
   dbPath: string;
@@ -446,7 +562,22 @@ export async function runCellWorker(ctx: RunCellContext, cell: CellRow): Promise
   fs.writeFileSync(scopeFile, JSON.stringify(workerScope, null, 2) + "\n", { mode: 0o600 });
 
   const briefText = ctx.briefText ?? (ctx.briefPath && fs.existsSync(ctx.briefPath) ? fs.readFileSync(ctx.briefPath, "utf8") : "(brief file not found)");
-  const prompt = ctx.promptOverride ?? ctx.job?.prompt ?? buildWorkerPrompt(db, run, scope, cell, briefText);
+  let prompt = ctx.promptOverride ?? ctx.job?.prompt ?? buildWorkerPrompt(db, run, scope, cell, briefText);
+  // What the operator wrote before this start. A check that ended goes on in its own session, with all it knows.
+  const chat = ctx.promptOverride ? undefined : sessionChat(db, run.id, chatOf(cell.id), scopeFile);
+  const sessionDir = ctx.promptOverride ? undefined : path.join(runDir, "sessions", `cell-${cell.id}`);
+  const written = chat?.waiting() ?? [];
+  const resume = Boolean(written.length && sessionDir && !ctx.job && fs.existsSync(sessionDir) && fs.readdirSync(sessionDir).some((f) => f.endsWith(".jsonl")));
+  chat?.log.add("start", `${cell.cls} on ${cell.host}, ${cell.feature}\n${cell.hint ?? ""}`.trim());
+  if (chat && written.length) {
+    const words = operatorWords(written.map((m) => m.text).join("\n\n"), chat.more?.());
+    prompt = resume ? words : `${prompt}\n\n${words}`;
+    chat.opened = true;
+    for (const m of written) {
+      chat.read(m.id);
+      chat.log.add("you", m.text, { message: m.id });
+    }
+  }
   let workerName = `pi:${workerModel() ?? "default model"}`;
   startCell(db, cell.id, workerName, null);
 
@@ -464,6 +595,9 @@ export async function runCellWorker(ctx: RunCellContext, cell: CellRow): Promise
           prompt,
           timeoutMs: ctx.timeoutMs ?? Number(process.env.PI_BUGHUNT_CELL_TIMEOUT_MS || 10 * 60_000),
           lastWords: ctx.promptOverride ? undefined : LAST_WORDS,
+          chat,
+          sessionDir,
+          resume,
           thinkingLevel: ctx.promptOverride ? "off" : effortFor(allowanceOf(cell).script ? "script_worker" : "worker"),
           tools: ctx.promptOverride ? undefined : ctx.job ? ctx.job.tools : ["read", "http", "scope_check", "save_evidence", "record_cell", "check_proof", ...POWER_TOOLS, ...allowedTools(cell)],
           onEvent: (e) => {
@@ -529,6 +663,7 @@ export async function runCellWorker(ctx: RunCellContext, cell: CellRow): Promise
   if (accountLines(scope, cell.host).length) setNote(db, cell.id, SIGNED_IN);
   if (result) addUsage(db, { run_id: run.id, cell_id: cell.id, role: ctx.job ? "signup" : "worker", model: result.model, ...result.usage });
   if (verdict && !fresh?.verdict) updateCellResult(db, cell.id, { verdict });
+  chat?.log.end(failure ? `The check failed: ${failure}` : `${(verdict ?? "no verdict").replace("_", " ")}${parsed.severity !== "None" ? `, ${parsed.severity}` : ""}${parsed.summary ? `: ${parsed.summary}` : ""}`);
   return {
     cellId: cell.id,
     state,
