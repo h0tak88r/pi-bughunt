@@ -123,11 +123,12 @@ export function plainPath(raw: string): string {
 
 const escape = (s: string): string => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
 
-/** The source of a pattern for a banned path and everything below it. */
+/** The source of a pattern for a banned path and everything below it; with a $ at the end only for the path itself. */
 export function banPattern(path: string): string {
-  const [p] = path.split(/[?#]/);
+  const exact = /\$$/.test(path.split(/[?#]/)[0]);
+  const p = path.split(/[?#]/)[0].replace(/\$$/, "");
   const parts = p.split("/").filter(Boolean).map((s) => (/^(?:<[\w-]+>|\{[\w-]+\}|:[\w-]+)$/.test(s) ? "[^/]+" : plainPath(s).slice(1).split("*").map(escape).join("[^/]*")));
-  return parts.length ? `/${parts.join("/")}(?:/|$)` : "/";
+  return parts.length ? `/${parts.join("/")}${exact ? "$" : "(?:/|$)"}` : "/";
 }
 
 /** Does this address fall under the ban? Without a method only a ban on every method counts. */

@@ -6,7 +6,7 @@ import { callbackServer } from "./callback-server.mjs";
 import { callbackHits, newCallback } from "./callbacks.ts";
 import { createDashboardServer, refuseForeign } from "./dashboard.ts";
 import { allHunts } from "./hunts.ts";
-import { addBlocker, addFinding, addUsage, answerBlocker, createRun, digDeeper, finishCell, getCell, getRun, insertCells, insertDreamCells, KNOWN_CLASSES, listForbidden, removeForbidden, leadsOf, listCells, listFeatures, listFindings, openDb, openLeads, reopenCell, setNeed, setNote, setOutcome, setRunScope, SIGNED_IN, upsertHost, usageOf, type RunRow } from "./ledger.ts";
+import { addForbidden, addBlocker, addFinding, addUsage, answerBlocker, createRun, digDeeper, finishCell, getCell, getRun, insertCells, insertDreamCells, KNOWN_CLASSES, listForbidden, removeForbidden, leadsOf, listCells, listFeatures, listFindings, openDb, openLeads, reopenCell, setNeed, setNote, setOutcome, setRunScope, SIGNED_IN, upsertHost, usageOf, type RunRow } from "./ledger.ts";
 import { BUG_CLASSES } from "./matrix.ts";
 import { askedBefore, autoAnswer } from "./permissions.ts";
 import { boardText, retryable } from "./planner.ts";
@@ -514,13 +514,17 @@ export async function runMustChecks(): Promise<Check[]> {
         await go("/g"), await go("/g/requests"), await go("/item"),
       ].join();
       const list = listForbidden(db, r.id);
+      addForbidden(db, r.id, { host: "*", path: "/only$", method: "" }, "you");
+      const exact = [await go("/only"), await go("/only/"), await go("/only/below")].join();
+      removeForbidden(db, r.id, listForbidden(db, r.id).find((b) => b.path === "/only$")!.id);
+      hits.splice(hits.indexOf("GET /only/below"), 1);
       removeForbidden(db, r.id, list[0].id);
       const back = await go("/g/request");
       const skips = crawlSkips(scopeFromRun(getRun(db, r.id)!));
       answerBlocker(db, q, "Do not send anything to api.example.test.");
       const now = scopeFromRun(getRun(db, r.id)!);
       const hosts = [checkHost("api.example.test", now).allowed, checkHost("b.example.test", now).allowed].join();
-      const ok = first === "sent" && got === "no,no,no,no,no,no,no,no,sent,sent,sent" && back === "sent" && hits.join() === "GET /g/request,GET /g,GET /g/requests,GET /item,GET /g/request" && list.length === 2 && hosts === "false,true" && skips === "";
+      const ok = exact === "no,no,sent" && first === "sent" && got === "no,no,no,no,no,no,no,no,sent,sent,sent" && back === "sent" && hits.join() === "GET /g/request,GET /g,GET /g/requests,GET /item,GET /g/request" && list.length === 2 && hosts === "false,true" && skips === "";
       return ok || JSON.stringify({ first, got, back, hits, list, hosts, skips });
     } finally {
       await close(s);

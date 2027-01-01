@@ -1401,7 +1401,7 @@ Your decisions
   allow --host HOST --ids 1[,2] [--cell N] --reason "..." | allow | allow rm N
        your yes for up to 3 real records; without it workers use 0, -1 and our own ids
   forbid [METHOD] [HOST]/path | forbid HOST | forbid | forbid rm N
-       addresses no check may call, for checks that run now too. An answer such as "do not call /x" adds one by itself
+       addresses no check may call, for checks that run now too; /path$ means this path only, not what is below it. An answer such as "do not call /x" adds one by itself
   dup list | dup pull | dup add --host GLOB --cls CLASS|'*' [--feature GLOB] --ref ID --reason "..." | dup rm N
        bugs that are known already
 
