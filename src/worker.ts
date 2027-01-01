@@ -464,6 +464,7 @@ export function accountLines(scope: ScopeConfig, host: string): string[] {
     ...(open.length === list.length ? [] : [`Send a request as an account with the http argument account: "${list[0].name}". Its cookies are kept between calls and shared with the validator. Sign in by loading the login page with that account, then posting the form with the placeholders {{${list[0].name}.login}} and {{${list[0].name}.password}}; the tool fills them in. Try each account's password once: if it fails, record BLOCKED.`]),
     ...list.map((a) => `- ${a.name}: ${Object.entries(a.fields).map(([k, v]) => `${k}=${v}`).join(", ") || "only its session is known; read its profile first"}`),
     `Check first that you are signed in (a page that shows the account's own name or company).`,
+    `An access check has three sides: a guest, one of our accounts, and the role it is made for. Send what refused a guest again as ${list[0].name}: a valid token of an ordinary user often opens what "no token" and a made-up token do not. For a change, use id 0 or -1 and a body that cannot be valid: another refusal than the guest's says who got past the check.`,
     list.length > 1
       ? `Prove cross-account bugs between ${list.map((a) => a.name).join(" and ")}: a value of one of them in an answer to the other.`
       : `There is only one account here. A test that needs a second one is BLOCKED: second account.`,

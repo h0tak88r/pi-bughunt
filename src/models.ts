@@ -194,12 +194,22 @@ export interface AskOptions {
 }
 
 /** First model of the role that returns a valid answer. */
+const TRANSIENT = /timed? ?out|timeout|429|5\d\d|overload|rate.?limit|busy|temporar|network|socket|fetch failed|ECONN|EAI_AGAIN|terminated|no answer|empty/i;
+
 export async function askModel(opts: AskOptions): Promise<{ model: string; answer: Record<string, unknown> }> {
-  const models = modelsFor(opts.role);
-  const effort = effortFor(opts.role);
+  const list = modelsFor(opts.role);
+  let effort = effortFor(opts.role);
   let lastWhy = "";
+  // A model that is slow or busy for once gets a second turn, after all others; it thinks less then.
+  const models = [...list, ...list];
   for (let i = 0; i < models.length; i++) {
     const name = models[i];
+    if (i === list.length) {
+      if (!TRANSIENT.test(lastWhy)) break;
+      if (/timed out/i.test(lastWhy)) effort = ({ max: "high", xhigh: "high", high: "medium", medium: "low" } as Record<string, typeof effort>)[String(effort)] ?? effort;
+      opts.log?.(`${opts.role}: asking once more, effort ${effort}`);
+      await new Promise((r) => setTimeout(r, Number(process.env.PI_BUGHUNT_MODEL_PAUSE_MS ?? 20_000)));
+    }
     try {
       let out: { model: string; answer: Record<string, unknown>; usage: Usage };
       if (name.startsWith("claude:")) {
@@ -216,7 +226,7 @@ export async function askModel(opts: AskOptions): Promise<{ model: string; answe
       return out;
     } catch (e) {
       lastWhy = e instanceof Error ? e.message : String(e);
-      opts.log?.(`${opts.role}: ${name || "Pi's default model"} failed: ${lastWhy.slice(0, 200)}${i + 1 < models.length ? "; trying the next" : ""}`);
+      opts.log?.(`${opts.role}: ${name || "Pi's default model"} failed: ${lastWhy.slice(0, 200)}${i + 1 < list.length ? "; trying the next" : ""}`);
     }
   }
   throw new Error(`no model answered as ${opts.role}; the last one said: ${lastWhy}`);

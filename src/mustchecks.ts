@@ -15,10 +15,10 @@ import { boardText, retryable } from "./planner.ts";
 import { applySignedIn, buildMatrix } from "./matrix.ts";
 import { parkHopeless } from "./preflight.ts";
 import { crawlSkips } from "./recon.ts";
-import { addSignedInRoutes, giveScripts, laneOf, signedInLeft } from "./routes.ts";
+import { addAppRoutes, addSignedInRoutes, giveScripts, laneOf, signedInLeft } from "./routes.ts";
 import { readRulings } from "./rulings.ts";
 import { burst, runRace } from "./race.ts";
-import { draftReport, redact } from "./report.ts";
+import { cvssScore, draftReport, extraFields, redact } from "./report.ts";
 import { sendRequest } from "./request.ts";
 import { checkHost, FIRST_PAUSE_MS, HOST_PAUSE_MS, noteHostResult, pausedUntil, resetCounters, runWithCellContext, type ScopeConfig } from "./scope.ts";
 import { mayLookUp } from "./smartrecon.ts";
@@ -26,7 +26,7 @@ import { checkSafety } from "./safety.ts";
 import { expiresAt, readSession, saveSession, shellWords } from "./sessions.ts";
 import { importTraffic, routeOf } from "./traffic.ts";
 import { exportRun, importRun, listTrash, restoreRun, trashRun } from "./trash.ts";
-import { checkHunts, launchAgent, needsStart, ROUNDS_USED, systemdUnits } from "./watchdog.ts";
+import { BROKE, checkHunts, launchAgent, needsStart, ROUNDS_USED, systemdUnits } from "./watchdog.ts";
 import { buildWorkerPrompt, cellScope, evidenceRootFor, nearbyLines, parseVerdict, runDirFor, scopeFromRun } from "./worker.ts";
 
 interface Check {
@@ -428,8 +428,10 @@ export async function runMustChecks(): Promise<Check[]> {
     const lost = mk("w-lost", "active", null, true);
     mk("w-rounds", "active", ROUNDS_USED, false);
     mk("w-done", "active", "the named checks are done", false);
+    const broke = mk("w-broke", "active", `${BROKE}the planner did not answer`, false);
     const go: string[] = [];
     for (let i = 0; i < 4; i++) await checkHunts((h) => (go.push(h.run.target), 1));
+    if (go.filter((x) => x === "w-broke").length !== 3 || getRun(db, broke.id)!.status !== "stopped") return `broke ${go.join()}`;
     const counts = ["w-never", "w-stopped", "w-lost", "w-rounds", "w-done"].map((t) => go.filter((x) => x === t).length).join();
     const after = getRun(db, lost.id)!;
     const p = launchAgent();
@@ -591,8 +593,10 @@ export async function runMustChecks(): Promise<Check[]> {
       say("DELETE", "/api/cart_items/v2/combination/991", null),
       say("PUT", "/api/products/33775", { price: 1 }),
       say("PUT", "/api/cart/products/33775/action", { storeId: 3, userId: 77 }),
+      say("GET", "/assets/create-4f2a.js", null, ""),
+      say("GET", "/api/create", null, ""),
     ].join();
-    return got === "true,true,false,false,false,false" || got;
+    return got === "true,true,false,false,false,false,true,false" || got;
   });
 
   await check("our own phone number counts in every form, and a list under SUMMARY is read whole", () => {
@@ -613,6 +617,25 @@ export async function runMustChecks(): Promise<Check[]> {
     for (const [id, text] of [[one, "WALLET-SUMMARY"], [far, "FAR-SUMMARY"]] as const) done(id, "partial", { summary: text, leads: ["NEAR-SIGN"] });
     const near = nearbyLines(db, r, getCell(db, two)!).join("\n");
     return (all < 2_000 && near.includes("WALLET-SUMMARY") && near.includes("NEAR-SIGN") && !near.includes("FAR-SUMMARY")) || `${all} ${near}`;
+  });
+
+  await check("the other API servers of an app get our sessions, and only those", () => {
+    const r = newRun("link");
+    saveSession(db, r, "A", readSession("Authorization: Bearer token-of-account-a"), ["api.example.test"]);
+    const now = getRun(db, r.id)!;
+    const sc = scopeFromRun(now);
+    const file = path.join(tmp, "link-routes.txt");
+    fs.writeFileSync(file, "https://api.example.test https://food-api-prod.example.test https://www.example.test https://api.other.test https://no.example.test https://api-no.other-example.test\n/api/receivers\n/food-service/api/v1/favorites/{id}\n");
+    const added = addAppRoutes(db, now, sc, file).sort().join();
+    const hosts = loadAccounts(scopeFromRun(getRun(db, r.id)!).accounts_file).find((a) => a.name === "A")!.hosts.sort().join();
+    return (hosts === "api.example.test,food-api-prod.example.test" && added === "api.example.test favorites,api.example.test receivers,food-api-prod.example.test favorites") || `${hosts} | ${added}`;
+  });
+
+  await check("a CVSS vector gives its score, and the draft names what only the attack shows", () => {
+    const s = (v: string) => `${cvssScore(`CVSS:3.1/${v}`)?.score} ${cvssScore(`CVSS:3.1/${v}`)?.severity}`;
+    const got = [s("AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"), s("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"), s("AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"), s("AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N"), s("AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H"), s("AV:N/AC:L")].join();
+    const extra = extraFields('{"data":{"id":1,"fin":{"rate":12,"free":true},"list":[{"hub":"x"}]}}', '{"data":{"id":1,"fin":{"free":true}}}').join();
+    return (got === "6.5 Medium,9.8 Critical,6.1 Medium,4.3 Medium,10 Critical,undefined undefined" && extra === "data.fin.rate,data.list[].hub" && !extraFields("no json", "{}").length) || `${got} | ${extra}`;
   });
 
   await check("no real order, payment, message to a person or end of the shared session", () => {
