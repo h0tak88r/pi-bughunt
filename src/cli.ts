@@ -3,6 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  digDeeper,
+  openLeads,
+  setOutcome,
+  setWhy,
+  usageByRole,
+  usageOf,
+  usageText,
   addApproval,
   addFinding,
   createRun,
@@ -51,13 +58,19 @@ import { applyAsmPlan, fetchAsmCorpus, parseAsmCorpus, previewAsmApply } from ".
 import { applyMatrix, CLASS_BY_ID } from "./matrix.ts";
 import { clampAllowance, permitted, runPlannerRound } from "./planner.ts";
 import { runDreamRound, type DreamResult } from "./dreamer.ts";
-import { evidenceRootFor, runCellWorker, runDirFor, scopeFromRun } from "./worker.ts";
+import { evidenceRootFor, runCellWorker, runDirFor, scopeFromRun, parseVerdict } from "./worker.ts";
 import { runValidator } from "./validator.ts";
 import { runPool } from "./pool.ts";
 import { addDupRule, formatDupRule, listDupRules, reconcileDuplicates, removeDupRule } from "./dedup.ts";
 import { notify } from "./notify.ts";
 import { autoarAuth, programFindings, syncRun } from "./autoar.ts";
-import { loadAccounts } from "./accounts.ts";
+import { loadAccounts, sessionOver } from "./accounts.ts";
+import { callbackMissing } from "./callbacks.ts";
+import { DRAFTABLE, draftReport } from "./report.ts";
+import { readSession, removeSession, saveSession, sessionText } from "./sessions.ts";
+import { importTraffic } from "./traffic.ts";
+import { emptyTrash, exportRun, findTrash, importRun, KEEP_DAYS, listTrash, restoreRun, trashRun } from "./trash.ts";
+import { checkHunts, installWatchdog, logLines, removeWatchdog, ROUNDS_USED, watchdogStatus } from "./watchdog.ts";
 import { listKnown, matchKnown, saveKnown } from "./known.ts";
 import { endpointsOf } from "./notes.ts";
 import { addAccountHosts, dropSilentHosts, parkHopeless } from "./preflight.ts";
@@ -162,7 +175,7 @@ const onOff = (flags: Parsed["flags"], key: string): boolean | undefined => {
 function applyMay(scope: ScopeConfig, flags: Parsed["flags"], signupDefault = false): void {
   const script = onOff(flags, "scripts");
   const blind = onOff(flags, "blind-xss");
-  scope.may = { script: script ?? scope.may?.script ?? true, blind_xss: blind ?? scope.may?.blind_xss ?? false, signup: onOff(flags, "signup") ?? scope.may?.signup ?? signupDefault };
+  scope.may = { script: script ?? scope.may?.script ?? true, blind_xss: blind ?? scope.may?.blind_xss ?? false, signup: onOff(flags, "signup") ?? scope.may?.signup ?? signupDefault, race: onOff(flags, "race") ?? scope.may?.race ?? false, callback: onOff(flags, "callback") ?? scope.may?.callback ?? true };
 }
 
 async function cmdInit(db: DatabaseSync, parsed: Parsed): Promise<void> {
@@ -215,8 +228,8 @@ async function cmdInit(db: DatabaseSync, parsed: Parsed): Promise<void> {
 function printSafety(scope: ScopeConfig, run: RunRow): void {
   console.log(`  test hosts: ${(scope.test_hosts ?? []).join(", ") || "(none: every host is treated as production)"}`);
   const accounts = loadAccounts(scope.accounts_file);
-  console.log(`  our accounts: ${accounts.map((a) => `${a.name}@${a.host}`).join(", ") || `(none; ${signupMissing(run, scope) ? `sign-up by a worker: no, ${signupMissing(run, scope)}` : "a worker signs up two of ours if the policy allows it"})`}`);
-  console.log(`  the planner may hand out: scripts ${scope.may?.script === false ? "off" : "on"}, blind XSS ${scope.may?.blind_xss ? "on" : "off"}`);
+  console.log(`  our accounts: ${accounts.map((a) => `${a.name}@${a.hosts.join("+")}${a.session ? (sessionOver(a) ? " (session over)" : " (signed in)") : ""}`).join(", ") || `(none; ${signupMissing(run, scope) ? `sign-up by a worker: no, ${signupMissing(run, scope)}` : "a worker signs up two of ours if the policy allows it"})`}`);
+  console.log(`  the planner may hand out: scripts ${scope.may?.script === false ? "off" : "on"}, blind XSS ${scope.may?.blind_xss ? "on" : "off"}, race tests ${scope.may?.race ? "on" : "off"}, callbacks ${scope.may?.callback === false ? "off" : callbackMissing() ? "off (no server set)" : "on"}`);
 }
 
 /** Show or change which hosts are test hosts and where our accounts are. */
@@ -390,7 +403,7 @@ async function cmdPlan(db: DatabaseSync, parsed: Parsed): Promise<void> {
 }
 
 function allowText(a: Allowance): string {
-  return [a.script ? "script" : "", a.blind_xss ? "blind XSS" : "", a.requests ? `${a.requests} requests` : ""].filter(Boolean).join(", ") || "single requests";
+  return [a.script ? "script" : "", a.blind_xss ? "blind XSS" : "", a.race ? "race" : "", a.callback ? "callback" : "", a.requests ? `${a.requests} requests` : ""].filter(Boolean).join(", ") || "single requests";
 }
 
 function dreamStatePath(runId: number): string {
@@ -528,10 +541,41 @@ async function processCell(
     }
     console.log(`  validator summary: ${val.summary}`);
     console.log(`  validator answer: ${val.answerPath}`);
+    if (DRAFTABLE.has(String(listFindings(db, run.id).find((f) => f.id === findingId)?.validator_state))) await writeDraft(db, run, findingId);
     await notify(`[pi-bughunt] validator verdict=${val.verdict} reproduced=${val.reproduced} severity=${val.severity} for finding #${findingId} (run #${run.id} cell #${fresh.id})`);
     return { findingId, val };
   }
+  if (outcome.verdict === "partial" && /^(?:critical|high|medium)$/i.test(outcome.parsed.severity)) {
+    await notify(`[pi-bughunt] lead (run #${run.id} cell #${fresh.id}, ${outcome.parsed.severity}): ${outcome.parsed.summary.slice(0, 300)}`);
+  }
   return {};
+}
+
+/** A draft is a help, never a reason for a hunt to fail. */
+async function writeDraft(db: DatabaseSync, run: RunRow, findingId: number): Promise<void> {
+  const f = listFindings(db, run.id).find((x) => x.id === findingId);
+  if (!f) return;
+  try {
+    const d = await draftReport(db, run, f);
+    console.log(`  report draft: ${d.file}${d.warnings.length ? ` (${d.warnings.join("; ")})` : ""}`);
+  } catch (e) {
+    console.log(`  no report draft: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
+/** Checks from before summaries were kept in the ledger: read them from their answer files, once. */
+function backfillOutcomes(db: DatabaseSync, run: RunRow): void {
+  for (const c of listCells(db, run.id, "done")) {
+    if (c.leads !== null && c.leads !== undefined) continue;
+    try {
+      const text = fs.readFileSync(path.join(runDirFor(run.id), "answers", `cell-${c.id}.md`), "utf8");
+      const p = parseVerdict(text);
+      const paused = /left alone until|is paused|paused by/i.test(text) && (c.verdict === "blocked" || c.verdict === "partial");
+      setOutcome(db, c.id, { summary: p.summary, severity: p.severity, leads: p.leads, stop: /^verdict: .*\(TIMED OUT\)/m.test(text) ? "timeout" : paused ? "paused" : null });
+    } catch {
+      setOutcome(db, c.id, { summary: "", severity: "", leads: [], stop: null });
+    }
+  }
 }
 
 /** A blind XSS payload can run days later, so every round and `pi-bughunt blind` look again. */
@@ -651,6 +695,141 @@ function cmdQuestions(only: string | undefined): void {
   if (!n) console.log("no open questions");
 }
 
+/** Text given as a file, on standard input ("-"), or as the words of the command. */
+function inputText(parsed: Parsed, from: number): string {
+  const file = strFlag(parsed.flags, "file", "");
+  const word = parsed.positional[from] ?? "";
+  if (file === "-" || word === "-") return fs.readFileSync(0, "utf8");
+  if (file) return fs.readFileSync(path.resolve(file), "utf8");
+  return sessionText(parsed.positional.slice(from).join(" "));
+}
+
+function cmdSession(db: DatabaseSync, parsed: Parsed): void {
+  const run = resolveRun(db, parsed.flags);
+  const scope = JSON.parse(run.scope_json || "{}") as ScopeConfig;
+  const [sub = "list", name = ""] = parsed.positional;
+  if (sub === "add") {
+    const hosts = strFlag(parsed.flags, "host", "").split(",").map((h) => h.trim()).filter(Boolean);
+    const text = inputText(parsed, 2).trim();
+    const s = saveSession(db, run, name, text ? readSession(text, (h) => checkHost(h, scope).allowed) : undefined, hosts);
+    console.log(`SESSION of ${s.name} saved for ${s.hosts.join(", ")}${text ? `: ${[...Object.keys(s.headers), ...(s.cookies ? [`${s.cookies.split(";").length} cookies`] : [])].join(", ")}` : ""}${s.expires_at ? `; it ends ${s.expires_at}` : ""}`);
+    console.log("A hunt that runs uses it from its next round. Checks that were blocked for want of an account are offered again.");
+    return;
+  }
+  if (sub === "rm") {
+    console.log(removeSession(db, run, name) ? `SESSION of ${name} removed` : `there is no session of "${name}"`);
+    return;
+  }
+  if (sub !== "list") throw new Error("usage: pi-bughunt session [list] | add NAME [--host a,b] [--file F | - | TEXT] | rm NAME");
+  const list = loadAccounts(scope.accounts_file);
+  console.log(`ACCOUNTS run #${run.id} ${run.target} (${list.length})`);
+  for (const a of list) console.log(`  ${a.name.padEnd(14)} ${a.hosts.join(", ")}  ${a.session ? (sessionOver(a) ? `session over since ${a.session.expires_at}` : `signed in${a.session.expires_at ? ` until ${a.session.expires_at}` : ""}`) : a.password ? "password" : ""}`);
+}
+
+function cmdLeads(db: DatabaseSync, parsed: Parsed): void {
+  const run = resolveRun(db, parsed.flags);
+  backfillOutcomes(db, run);
+  const list = openLeads(db, run.id);
+  console.log(`LEADS run #${run.id} ${run.target} (${list.length}), the most serious first`);
+  for (const l of list) console.log(`\n#${l.cell.id} ${l.cell.verdict === "partial" ? `[partial, ${l.cell.severity ?? "?"}] ` : ""}${l.cell.host} :: ${l.cell.feature} :: ${l.cell.cls}\n${l.texts.map((t, i) => `  ${i + 1}. ${t}`).join("\n")}`);
+  if (list.length) console.log(`\nQueue a closer look with: pi-bughunt dig CHECK [NUMBER]`);
+}
+
+function cmdDig(db: DatabaseSync, parsed: Parsed): void {
+  const run = resolveRun(db, parsed.flags);
+  const id = Number(String(parsed.positional[0] ?? "").replace("#", ""));
+  const c = getCell(db, id);
+  if (!c || c.run_id !== run.id) throw new Error("usage: pi-bughunt dig CHECK [NUMBER of the lead | your own words]");
+  const rest = parsed.positional.slice(1).join(" ").trim();
+  const texts = openLeads(db, run.id).find((l) => l.cell.id === id)?.texts ?? [];
+  const made = digDeeper(db, id, /^\d+$/.test(rest) ? texts[Number(rest) - 1] : rest || undefined);
+  console.log(`QUEUED check #${made}: a closer look at #${id}`);
+}
+
+function cmdUsage(db: DatabaseSync, parsed: Parsed): void {
+  const run = resolveRun(db, parsed.flags);
+  const rows = usageByRole(db, run.id);
+  console.log(`USAGE run #${run.id} ${run.target}: ${rows.length ? usageText(usageOf(db, run.id)) : "nothing recorded yet"}`);
+  for (const r of rows) console.log(`  ${r.role.padEnd(10)} ${String(r.calls).padStart(4)}x ${String(r.model ?? "").padEnd(36)} ${usageText(r)}`);
+  const l = settings().limits;
+  console.log(`limit of one start: ${l?.cost ? `$${l.cost}` : "no cost limit"}, ${l?.tokens ? `${l.tokens} million tokens` : "no token limit"} (config set limits.cost 5, limits.tokens 20, or hunt --max-cost 5)`);
+  console.log("Cost is the list price that Pi or Claude Code reports; a model without a price counts as $0.");
+}
+
+async function cmdReport(db: DatabaseSync, parsed: Parsed): Promise<void> {
+  const run = resolveRun(db, parsed.flags);
+  const id = Number(String(parsed.positional[0] ?? "").replace(/^F#?/i, ""));
+  const f = listFindings(db, run.id).find((x) => x.id === id);
+  if (!f) throw new Error(`usage: pi-bughunt report FINDING. There are: ${listFindings(db, run.id).map((x) => `F${x.id} (${x.validator_state})`).join(", ") || "none"}`);
+  const d = await draftReport(db, run, f, undefined, (l) => console.log(`  ${l}`));
+  console.log(`DRAFT of F${id}: ${d.file}`);
+  for (const w of d.warnings) console.log(`  check: ${w}`);
+  console.log("Read it against the evidence before you send it. Nothing was submitted.");
+}
+
+function cmdTraffic(db: DatabaseSync, parsed: Parsed): void {
+  const run = resolveRun(db, parsed.flags);
+  const scope = JSON.parse(run.scope_json || "{}") as ScopeConfig;
+  const file = parsed.positional[0] ?? strFlag(parsed.flags, "file", "");
+  if (!file) throw new Error("usage: pi-bughunt traffic FILE.har [--account NAME]   (HAR of a proxy or browser, or Burp's Save items)");
+  const text = fs.readFileSync(path.resolve(file), "utf8");
+  const r = importTraffic(db, run.id, scope, text, `recorded traffic (${path.basename(file)})`);
+  console.log(`TRAFFIC ${r.requests} requests: ${r.routes} new routes on ${r.hosts.join(", ") || "no host in scope"}`);
+  if (r.outside.length) console.log(`  left out, not in scope: ${r.outside.slice(0, 20).join(", ")}${r.outside.length > 20 ? ` and ${r.outside.length - 20} more` : ""}`);
+  const account = strFlag(parsed.flags, "account", "");
+  if (account) {
+    const s = saveSession(db, run, account, readSession(text, (h) => checkHost(h, scope).allowed), []);
+    console.log(`  session of ${s.name} taken from it for ${s.hosts.join(", ")}`);
+  }
+}
+
+function cmdTrash(db: DatabaseSync, parsed: Parsed): void {
+  const [sub = "list", what = ""] = parsed.positional;
+  if (sub === "restore") {
+    const t = findTrash(what);
+    if (!t) throw new Error(`nothing in the trash fits "${what}"`);
+    console.log(`RESTORED run #${restoreRun(db, t)} (${t.target}); it is stopped until you start it`);
+  } else if (sub === "empty") {
+    const gone = emptyTrash(0);
+    console.log(`DELETED for good: ${gone.map((t) => `${t.target} (run #${t.run})`).join(", ") || "nothing, the trash was empty"}`);
+  } else if (sub === "list") {
+    emptyTrash();
+    const all = listTrash();
+    console.log(`TRASH (${all.length}), kept for ${KEEP_DAYS} days`);
+    for (const t of all) console.log(`  ${t.id}  ${t.target}  ${humanBytes(dirSize(t.dir))}  removed ${t.removed_at.slice(0, 16).replace("T", " ")}`);
+  } else throw new Error("usage: pi-bughunt trash [list] | restore ID | empty");
+}
+
+function cmdExport(db: DatabaseSync, parsed: Parsed): void {
+  const run = resolveRun(db, parsed.flags);
+  const name = `${run.target.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-run-${run.id}-${new Date().toISOString().slice(0, 10)}.tgz`;
+  const file = exportRun(db, run, strFlag(parsed.flags, "out", "") || parsed.positional[0] || name);
+  console.log(`EXPORTED run #${run.id} (${run.target}): ${file}, ${humanBytes(fs.statSync(file).size)}`);
+  console.log("Passwords and sessions of your accounts are left out, but the evidence holds answers of the target as they came: keep the file private.");
+}
+
+function cmdImport(parsed: Parsed): void {
+  const file = parsed.positional[0];
+  if (!file) throw new Error("usage: pi-bughunt import FILE.tgz");
+  const r = importRun(path.resolve(file));
+  console.log(`IMPORTED ${r.target} as a hunt of its own (${r.config}). It is stopped. Check its header and limits in that file, and give accounts again before you start it.`);
+}
+
+async function cmdWatchdog(parsed: Parsed): Promise<number> {
+  const sub = parsed.positional[0] ?? "status";
+  if (sub === "check") {
+    const done = await checkHunts();
+    logLines(done);
+    for (const l of done) console.log(l);
+  } else if (sub === "install") console.log(`WATCHDOG on: ${installWatchdog()}\nIt looks every two minutes and at login, and starts a hunt again that lost its process or used up its rounds. Stopped and finished hunts stay as they are.`);
+  else if (sub === "remove") console.log(removeWatchdog() ? "WATCHDOG off" : "there was no watchdog");
+  else if (sub === "status") {
+    const s = watchdogStatus();
+    console.log(`WATCHDOG ${s.installed ? "on" : "off; turn it on with: pi-bughunt watchdog install"}${s.log ? `\n${s.log}` : ""}`);
+  } else throw new Error("usage: pi-bughunt watchdog [status] | install | remove | check");
+  return 0;
+}
+
 const IN_BACKGROUND = new Set(["hunt", "run", "recon", "plan", "practice", "dream", "serve"]);
 
 /** Start the command as a process of its own: it goes on when the app or terminal that started it closes. */
@@ -693,14 +872,20 @@ function cmdRm(db: DatabaseSync, parsed: Parsed): void {
     if (pid) throw new Error(`run #${id} (${run.target}) is being worked on (process ${pid}); stop it first and wait until it ends`);
     const dirs = [runDirFor(id), evidenceRootFor(id)];
     const freed = dirs.reduce((n, d) => n + dirSize(d), 0);
+    if (!boolFlag(parsed.flags, "now")) {
+      const t = trashRun(db, run);
+      console.log(`REMOVED run #${id} (${run.target}), ${humanBytes(freed)}: in the trash for ${KEEP_DAYS} days. Back with: pi-bughunt trash restore ${t.id}`);
+      continue;
+    }
     const removed = deleteRun(db, id);
     for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
     const counts = Object.entries(removed)
       .filter(([, n]) => n)
       .map(([k, n]) => `${k} ${n}`)
       .join(", ");
-    console.log(`REMOVED run #${id} (${run.target}): ${counts}; folders ${humanBytes(freed)}`);
+    console.log(`DELETED run #${id} (${run.target}) for good: ${counts}; folders ${humanBytes(freed)}`);
   }
+  for (const t of emptyTrash()) console.log(`trash: ${t.target} (run #${t.run}) was there for ${KEEP_DAYS} days and is deleted`);
   if (kept.length) console.log(`kept, still active (add --force to remove it anyway): ${kept.map((n) => `#${n}`).join(", ")}`);
 }
 
@@ -787,7 +972,7 @@ function cmdConfig(parsed: Parsed): void {
   const shown = { ...settings(), ...(settings().discord_webhook ? { discord_webhook: "(set)" } : {}) };
   console.log(`${settingsFile()}\n${JSON.stringify(shown, null, 2)}`);
   console.log(`Effort in use: ${(["chat", "planner", "dreamer", "worker", "script_worker", "validator"] as const).map((r) => `${r} ${effortFor(r) ?? "(as in Pi)"}`).join(", ")}`);
-  console.log("Names: header.name, header.value, user_agent, models.worker, models.planner, models.dreamer, effort.(chat|planner|dreamer|worker|script_worker|validator), profile, profiles.NAME.models.(worker|planner|dreamer), profiles.NAME.effort.ROLE, autoar.url, autoar.token_file, autoar.platform, discord_webhook, signup.email, signup.fallback_email, signup.mail_command, skills_dirs, state_dir, recon.ssh, recon.ssh_key, python, mcp.files, mcp.allow, mcp.deny, captcha.api_key, captcha.api_key_file, browser.chrome, browser.operator_context, browser.background_window");
+  console.log("Names: header.name, header.value, user_agent, permissions.skip, limits.cost, limits.tokens, callback.url, callback.token_file, callback.wildcard, models.worker, models.planner, models.dreamer, effort.(chat|planner|dreamer|worker|script_worker|validator), profile, profiles.NAME.models.(worker|planner|dreamer), profiles.NAME.effort.ROLE, autoar.url, autoar.token_file, autoar.platform, discord_webhook, signup.email, signup.fallback_email, signup.mail_command, skills_dirs, state_dir, recon.ssh, recon.ssh_key, python, mcp.files, mcp.allow, mcp.deny, captcha.api_key, captcha.api_key_file, browser.chrome, browser.operator_context, browser.background_window");
   console.log(`Profile in use: ${activeProfileName() || "(none)"} — saved: ${profileNames().join(", ") || "none"}`);
 }
 
@@ -805,22 +990,39 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
 
   console.log(await pullKnown(db, run));
   const accountHosts = await addAccountHosts(db, run, scope);
-  const withAccounts = [...new Set(loadAccounts(scope.accounts_file).map((a) => a.host))];
+  const withAccounts = [...new Set(loadAccounts(scope.accounts_file).flatMap((a) => a.hosts))];
   if (withAccounts.length) console.log(`accounts: ${accountHosts.length} of ${withAccounts.length} hosts with our accounts answer (${accountHosts.join(", ") || "none"})`);
 
-  if (hadExplicitFlag && ["script", "blind-xss", "requests"].some((k) => parsed.flags[k] !== undefined)) {
+  if (hadExplicitFlag && ["script", "blind-xss", "race", "callback", "requests"].some((k) => parsed.flags[k] !== undefined)) {
     // Checks the operator names himself get what he says, inside the run's own limits.
     const may = await permitted(scope);
-    const allow = clampAllowance({ script: boolFlag(parsed.flags, "script"), blind_xss: boolFlag(parsed.flags, "blind-xss"), requests: numFlag(parsed.flags, "requests", 0) }, may, "chosen by the operator");
+    const allow = clampAllowance({ script: boolFlag(parsed.flags, "script"), blind_xss: boolFlag(parsed.flags, "blind-xss"), race: boolFlag(parsed.flags, "race"), callback: boolFlag(parsed.flags, "callback"), requests: numFlag(parsed.flags, "requests", 0) }, may, "chosen by the operator");
     for (const id of explicitCells) setAllowance(db, id, allow);
     console.log(`allowed for these checks: ${allowText(allow)}`);
   }
 
+  const began = new Date().toISOString();
+  const over = limitCheck(db, run.id, parsed.flags, began);
+  let why = hadExplicitFlag ? "the named checks are done" : mode === "run" ? "the small round is done" : ROUNDS_USED;
+  let full: string | undefined;
   for (let round = 1; round <= totalRounds; round++) {
     await lookForBlind(db, run);
     if (isRunStopped(db, run.id)) {
       console.log(`STOP run #${run.id}: stop file/status found before round ${round}`);
+      why = "stopped by the operator";
       break;
+    }
+    if ((full = over())) {
+      console.log(`LIMIT run #${run.id}: ${full}`);
+      break;
+    }
+    // Accounts and sessions that came in since the last round.
+    const now = getRun(db, run.id);
+    const file_ = now && (JSON.parse(now.scope_json || "{}") as ScopeConfig).accounts_file;
+    if (now && file_ && (file_ !== scope.accounts_file || round > 1)) {
+      run.scope_json = now.scope_json;
+      scope.accounts_file = file_;
+      if (round > 1) await addAccountHosts(db, run, scope);
     }
     const wasExplicit = hadExplicitFlag && explicitCells.length > 0;
     let cellIds: number[] = [];
@@ -838,11 +1040,13 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
       for (const s of plan.selected) console.log(`  picked #${s.cell_id} ${s.cell.host} :: ${s.cell.feature} :: ${s.cell.cls} (${allowText(s.allow)}): ${s.why}`);
       if (plan.done) {
         console.log("PLANNER: done=true — stopping");
+        why = "the planner sees nothing left worth a check";
         break;
       }
       cellIds = plan.selected.map((s) => s.cell_id);
       if (!cellIds.length) {
         console.log("  no cells selected; nothing to run");
+        why = "the planner picked no check; answer its questions or add accounts, then start again";
         break;
       }
     }
@@ -880,7 +1084,7 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
             return { error: msg };
           }
         },
-        { workers, maxPerHost: 1, hostOf: (c: CellRow) => c.host, shouldStop: () => isRunStopped(db, run.id) },
+        { workers, maxPerHost: 1, hostOf: (c: CellRow) => c.host, shouldStop: () => isRunStopped(db, run.id) || Boolean((full = over())) },
       );
       for (const r of results) {
         if (r.skipped) console.log(`WORKER cell #${(r.item as CellRow).id}: skipped (stop requested)`);
@@ -895,12 +1099,36 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
     }
   }
   await lookForBlind(db, run);
+  if (full) why = full;
+  // What ended for good must not be started again by the watchdog.
+  setWhy(db, run.id, why);
+  if (why !== ROUNDS_USED && !hadExplicitFlag && mode === "hunt") updateRunStatus(db, run.id, "stopped", true);
   const counts: Record<string, number> = {};
   for (const c of listCells(db, run.id)) counts[c.state] = (counts[c.state] ?? 0) + 1;
   const findings = listFindings(db, run.id);
+  const used = usageOf(db, run.id, began);
+  if (used.tokens_in || used.cost) console.log(`USAGE of this start: ${usageText(used)}`);
   const summary = `cells ${Object.entries(counts).map(([k, v]) => `${k}=${v}`).join(" ")} findings=${findings.length}`;
   console.log(`${mode.toUpperCase()} finished run #${run.id}: ${summary}`);
-  await notify(`[pi-bughunt] run #${run.id} (${run.target}) finished: ${summary}`);
+  await notify(`[pi-bughunt] run #${run.id} (${run.target}) ended, ${why}: ${summary}`);
+}
+
+/** Says why the hunt must stop when it has used what the operator set for one start, by option or setting. */
+function limitCheck(db: DatabaseSync, runId: number, flags: Parsed["flags"], since: string): () => string | undefined {
+  const num = (flag: string, setting: number | string | undefined): number => {
+    const v = Number(strFlag(flags, flag, "") || setting || 0);
+    if (!Number.isFinite(v) || v < 0) throw new Error(`--${flag} must be a number`);
+    return v;
+  };
+  const cost = num("max-cost", settings().limits?.cost);
+  const tokens = num("max-tokens", settings().limits?.tokens);
+  return () => {
+    if (!cost && !tokens) return undefined;
+    const u = usageOf(db, runId, since);
+    if (cost && u.cost >= cost) return `the cost limit of $${cost} is reached ($${u.cost.toFixed(2)})`;
+    if (tokens && (u.tokens_in + u.tokens_cached + u.tokens_out) / 1e6 >= tokens) return `the limit of ${tokens} million tokens is reached`;
+    return undefined;
+  };
 }
 
 /** One loop per run at a time; a run that was stopped starts again. */
@@ -915,6 +1143,9 @@ async function startLoop(db: DatabaseSync, parsed: Parsed, mode: "run" | "hunt")
     // Nothing else works on this run: a check that still says "running" lost its process.
     const lost = resetRunningCells(db, run.id);
     if (lost) console.log(`${lost} check(s) were cut off last time; they are back in the queue`);
+    setWhy(db, run.id, null);
+    run.why = null;
+    backfillOutcomes(db, run);
     if (run.status === "stopped") {
       updateRunStatus(db, run.id, "active");
       console.log(`run #${run.id} was stopped; it starts again`);
@@ -1021,6 +1252,7 @@ function cmdStop(db: DatabaseSync, parsed: Parsed): void {
   const run = resolveRun(db, parsed.flags);
   const reset = resetRunningCells(db, run.id);
   updateRunStatus(db, run.id, "stopped", true);
+  setWhy(db, run.id, "stopped by the operator");
   console.log(`STOPPED run #${run.id} target=${run.target}; running cells reset to queued: ${reset}`);
   if (liveLoop(run.id)) console.log("workers that already started finish their check first; nothing new starts");
 }
@@ -1046,21 +1278,37 @@ A run
   status [--json] | serve [--port 4790] | stop
        the ledger as text, as a local web page, or stop starting new checks
   runs                            every run in the ledger: cells, findings and disk it takes; then the hunts of all configs
-  rm --run N [--force] | rm --stopped [--force] | rm --all [--force]
-       remove a run: its rows in the ledger, its run folder and its evidence. An active run needs --force
+  rm --run N [--force] [--now] | rm --stopped | rm --all
+       remove a run to the trash, for 30 days; --now deletes it for good. An active run needs --force
+  trash [list] | trash restore ID | trash empty
+  export [FILE.tgz] | import FILE.tgz
+       one file with a whole hunt, without your passwords and sessions; import makes it a hunt of its own
 
 Your decisions
   questions                       every open question of every hunt, in full
   answer NUMBER "..."              answer a question of the planner
-  answer --auto                    answer every open question that only asks permission (permissions.skip, on by default)
+  answer --auto                    answer every open question that only asks permission (needs the setting permissions.skip)
   scope [--test-hosts a,b] [--accounts FILE] [--scripts on|off] [--blind-xss on|off]
+       [--race on|off] [--callback on|off]
        hosts that are test systems, our own accounts, and what the planner may hand out
   allow --host HOST --ids 1[,2] [--cell N] --reason "..." | allow | allow rm N
        your yes for up to 3 real records; without it workers use 0, -1 and our own ids
   dup list | dup pull | dup add --host GLOB --cls CLASS|'*' [--feature GLOB] --ref ID --reason "..." | dup rm N
        bugs that are known already
 
+  session [list] | session add NAME [--host a,b] [--file F | - | TEXT] | session rm NAME
+       use a session you signed in by hand: a request copied as cURL, header lines, cookies, a token or a HAR
+       file. With only --host, an account you have works on these hosts too
+  traffic FILE.har [--account NAME]
+       add the routes of recorded traffic (phone, emulator, browser, Burp) and, with --account, its session
+  leads | dig CHECK [NUMBER | "what to look at"]
+       partial results and signs nobody followed; dig queues a closer look
+  report FINDING                   write a draft report and a script with the requests; nothing is submitted
+  usage                            tokens and cost; hunt --max-cost 5 or --max-tokens 20 (million) stops a hunt
+
 More
+  watchdog [status] | install | remove
+       start hunts again that lost their process or used up their rounds, without any app, also after login
   blind                            look whether a blind XSS payload ran
   park                             take checks out of the queue that cannot be finished
   dream                            ask the dreamer for ideas from the workers' answers
@@ -1071,7 +1319,7 @@ More
        named sets of models and effort. "profile save NAME" with no field copies what the file has now
   profile rm NAME
        every command takes --profile NAME for one command (or PI_BUGHUNT_PROFILE=NAME in the environment)
-  selftest [--offline] [--verbose] [--only core|safety|scripts|browser|run|signup]
+  selftest [--offline] [--verbose] [--only core|safety|scripts|browser|run|signup|more]
        checks on this machine; --offline uses no model
   practice [TASK]                  real workers against a local server with 4 bugs and 4 fakes
 
@@ -1142,6 +1390,7 @@ async function main(argv: string[]): Promise<number> {
     cmdProfile(parsed);
     return 0;
   }
+  if (parsed.command === "watchdog") return cmdWatchdog(parsed);
   if (parsed.command === "questions") {
     cmdQuestions(huntName);
     return 0;
@@ -1204,6 +1453,33 @@ async function main(argv: string[]): Promise<number> {
         return 0;
       case "stop":
         cmdStop(db, parsed);
+        return 0;
+      case "session":
+        cmdSession(db, parsed);
+        return 0;
+      case "leads":
+        cmdLeads(db, parsed);
+        return 0;
+      case "dig":
+        cmdDig(db, parsed);
+        return 0;
+      case "usage":
+        cmdUsage(db, parsed);
+        return 0;
+      case "report":
+        await cmdReport(db, parsed);
+        return 0;
+      case "traffic":
+        cmdTraffic(db, parsed);
+        return 0;
+      case "trash":
+        cmdTrash(db, parsed);
+        return 0;
+      case "export":
+        cmdExport(db, parsed);
+        return 0;
+      case "import":
+        cmdImport(parsed);
         return 0;
       case "runs":
         cmdRuns(db);

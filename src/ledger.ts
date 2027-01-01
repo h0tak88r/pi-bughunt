@@ -17,6 +17,8 @@ export interface RunRow {
   created_at: string;
   ended_at: string | null;
   status: string;
+  /** Why nothing works on it now: "rounds used up", "stopped by the operator" and so on. */
+  why?: string | null;
 }
 
 export interface HostRow {
@@ -61,6 +63,13 @@ export interface CellRow {
   doing?: string | null;
   /** How often a blocked cell was given another try. */
   tries?: number | null;
+  /** What the worker proved, ruled out or was stopped by, in one sentence. */
+  summary?: string | null;
+  severity?: string | null;
+  /** JSON list: other things the worker saw and did not test. */
+  leads?: string | null;
+  /** Why it ended early, when that was not the worker's choice. */
+  stop?: "timeout" | "paused" | null;
   started_at: string | null;
   ended_at: string | null;
 }
@@ -219,6 +228,18 @@ CREATE TABLE IF NOT EXISTS sync_log (
   synced_at TEXT NOT NULL,
   PRIMARY KEY (kind, ref_id)
 );
+CREATE TABLE IF NOT EXISTS usage (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL,
+  cell_id INTEGER,
+  role TEXT NOT NULL,
+  model TEXT,
+  tokens_in INTEGER NOT NULL DEFAULT 0,
+  tokens_cached INTEGER NOT NULL DEFAULT 0,
+  tokens_out INTEGER NOT NULL DEFAULT 0,
+  cost REAL NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_cells_run_state ON cells(run_id, state);
 CREATE INDEX IF NOT EXISTS idx_hosts_run_status ON hosts(run_id, status);
 `;
@@ -235,9 +256,11 @@ export function openDb(file: string = dbPath()): DatabaseSync {
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec(SCHEMA);
   const have = new Set((db.prepare("PRAGMA table_info(cells)").all() as Array<{ name: string }>).map((c) => c.name));
-  for (const [name, type] of [["note", "TEXT"], ["need", "TEXT"], ["allow", "TEXT"], ["doing", "TEXT"], ["tries", "INTEGER DEFAULT 0"]]) {
+  for (const [name, type] of [["note", "TEXT"], ["need", "TEXT"], ["allow", "TEXT"], ["doing", "TEXT"], ["tries", "INTEGER DEFAULT 0"], ["summary", "TEXT"], ["severity", "TEXT"], ["leads", "TEXT"], ["stop", "TEXT"]]) {
     if (!have.has(name)) db.exec(`ALTER TABLE cells ADD COLUMN ${name} ${type}`);
   }
+  const runCols = new Set((db.prepare("PRAGMA table_info(runs)").all() as Array<{ name: string }>).map((c) => c.name));
+  if (!runCols.has("why")) db.exec("ALTER TABLE runs ADD COLUMN why TEXT");
   try {
     reconcileDuplicates(db);
   } catch {
@@ -275,7 +298,7 @@ export function listRuns(db: DatabaseSync): RunRow[] {
   return db.prepare("SELECT * FROM runs ORDER BY id").all() as unknown as RunRow[];
 }
 
-const RUN_TABLES = ["hosts", "features", "cells", "findings", "rounds", "blockers", "approvals", "blind_payloads"];
+export const RUN_TABLES = ["hosts", "features", "cells", "findings", "rounds", "blockers", "approvals", "blind_payloads", "usage"];
 
 /** Remove a run and every row that belongs to it. The files of the run are left to the caller. */
 export function deleteRun(db: DatabaseSync, id: number): Record<string, number> {
@@ -367,8 +390,10 @@ export function insertCells(
 export function insertDreamCells(
   db: DatabaseSync,
   runId: number,
-  ideas: Array<{ kind: string; text: string; evidence: Array<{ test: string; quote: string }> }>,
+  ideas: Array<{ kind: string; text: string; host?: string; feature?: string; class?: string; evidence: Array<{ test: string; quote: string }> }>,
 ): { inserted: number; dup: number } {
+  const hosts = new Set(listHosts(db, runId).map((h) => h.host.toLowerCase()));
+  const classes = new Set(cellClasses(db, runId));
   const cells = db.prepare("SELECT * FROM cells WHERE run_id = ?").all(runId) as unknown as CellRow[];
   const byId = new Map(cells.map((c) => [c.id, c]));
   const existingHints = new Set(cells.map((c) => c.hint ?? ""));
@@ -390,16 +415,61 @@ export function insertDreamCells(
     const quotes = (idea.evidence ?? []).map((e) => `"${String(e.quote).replace(/\s+/g, " ").slice(0, 180)}" (${e.test})`).join(" ; ");
     const hint = `[dreamer:${idea.kind}] ${String(idea.text).replace(/\s+/g, " ").slice(0, 600)} | grounded in ${quotes}`;
     if (existingHints.has(hint) || findHint.get(runId, hint)) continue;
-    const rule = matchDupRule(db, ref.host, ref.feature, ref.cls);
+    // The test goes to the host it sends its requests to, which is often not the one it was seen on:
+    // scope, pace, accounts and duplicates all hang on that host.
+    const said = String(idea.host ?? "").trim().toLowerCase();
+    const named = [...String(idea.text).matchAll(/\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b/gi)].map((m) => m[0].toLowerCase()).find((h) => hosts.has(h));
+    const host = hosts.has(said) ? said : named ?? ref.host;
+    const feature = host === ref.host && !idea.feature ? ref.feature : String(idea.feature ?? "").replace(/\s+/g, " ").trim().slice(0, 80) || "root";
+    const cls = classes.has(String(idea.class)) ? String(idea.class) : ref.cls;
+    // The same spot again and again without a result: the ideas have run dry there.
+    const before = cells.filter((c) => c.host === host && c.feature === feature && c.cls === cls && c.state === "done");
+    if (before.length >= 4 && !before.some((c) => c.verdict === "partial" || c.verdict === "confirmed")) {
+      dup++;
+      continue;
+    }
+    const rule = matchDupRule(db, host, feature, cls);
     if (rule) {
       dup++;
       continue;
     }
-    ins.run(runId, ref.host, ref.feature, ref.cls, hint.slice(0, 1500), "queued");
+    ins.run(runId, host, feature, cls, hint.slice(0, 1500), "queued");
     existingHints.add(hint);
     inserted++;
   }
   return { inserted, dup };
+}
+
+/** Bug classes a run knows, from its own cells and the usual ones. */
+function cellClasses(db: DatabaseSync, runId: number): string[] {
+  return [...KNOWN_CLASSES, ...(db.prepare("SELECT DISTINCT cls FROM cells WHERE run_id = ? AND cls <> 'signup'").all(runId) as Array<{ cls: string }>).map((c) => c.cls)];
+}
+/** The ids of BUG_CLASSES in matrix.ts, which imports this file; a selftest keeps the two the same. */
+export const KNOWN_CLASSES = ["idor", "bfla", "auth-bypass", "ato", "business-logic", "race-condition", "ssrf", "sqli", "xss", "file-upload", "oauth", "jwt", "saml", "graphql", "web-cache", "http-smuggling", "ssti", "cloud-misconfig", "mobile-app", "llm-ai"];
+
+const SEVERITY = ["critical", "high", "medium", "low"];
+
+/** Partial results and signs that no worker followed, the most serious first, without those dug into already. */
+export function openLeads(db: DatabaseSync, runId: number): Array<{ cell: CellRow; texts: string[] }> {
+  const all = listCells(db, runId);
+  const dug = all.map((c) => /^\[operator\] Dig deeper into check #\d+: ([\s\S]*)/.exec(c.hint ?? "")?.[1]).filter((x): x is string => Boolean(x));
+  const rank = (c: CellRow): number => (c.verdict === "partial" ? 0 : 10) + (SEVERITY.indexOf(String(c.severity).toLowerCase()) + 1 || 5);
+  return all
+    .filter((c) => c.state === "done")
+    .map((cell) => ({ cell, texts: [...(cell.verdict === "partial" && cell.summary ? [cell.summary] : []), ...leadsOf(cell)].map((t) => t.replace(/\s+/g, " ").trim()).filter((t) => t && !dug.includes(t.slice(0, 1400))) }))
+    .filter((l) => l.texts.length)
+    .sort((a, b) => rank(a.cell) - rank(b.cell) || b.cell.id - a.cell.id);
+}
+
+/** Queue a closer look at what a check left open; the planner picks it like any other. */
+export function digDeeper(db: DatabaseSync, id: number, lead?: string): number | undefined {
+  const c = getCell(db, id);
+  if (!c) return undefined;
+  const what = (lead ?? c.summary ?? c.hint ?? "").replace(/\s+/g, " ").trim();
+  const hint = `[operator] Dig deeper into check #${c.id}: ${what}`.slice(0, 1500);
+  const same = db.prepare("SELECT id FROM cells WHERE run_id = ? AND hint = ? LIMIT 1").get(c.run_id, hint) as { id: number } | undefined;
+  if (same) return same.id;
+  return asNumber(db.prepare("INSERT INTO cells (run_id, host, feature, cls, hint, state) VALUES (?, ?, ?, ?, ?, 'queued')").run(c.run_id, c.host, c.feature, c.cls, hint).lastInsertRowid);
 }
 
 export function listCells(db: DatabaseSync, runId: number, state?: CellState): CellRow[] {
@@ -438,13 +508,54 @@ export function setDoing(db: DatabaseSync, id: number, text: string | null): voi
   db.prepare("UPDATE cells SET doing = ? WHERE id = ?").run(text?.slice(0, 160) ?? null, id);
 }
 
-/** Finished checks that only lacked an allowance: the planner may give them one more try. */
-export function listRetryable(db: DatabaseSync, runId: number): CellRow[] {
-  return listCells(db, runId, "done").filter((c) => c.cls !== "signup" && (c.verdict === "blocked" || c.verdict === "partial") && /\ballowance\b/i.test(c.need ?? "") && !c.tries);
+/** What the worker of a check said, for the next planner round and the lists. */
+export function setOutcome(db: DatabaseSync, id: number, o: { summary: string; severity: string; leads: string[]; stop?: "timeout" | "paused" | null }): void {
+  db.prepare("UPDATE cells SET summary = ?, severity = ?, leads = ?, stop = ? WHERE id = ?").run(o.summary || null, o.severity || null, JSON.stringify(o.leads), o.stop ?? null, id);
+}
+
+export function leadsOf(cell: Pick<CellRow, "leads">): string[] {
+  try {
+    const l = JSON.parse(cell.leads || "[]");
+    return Array.isArray(l) ? l.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+const MAX_TRIES = 2;
+const NEEDS_SESSION = /\b(?:account|session|credential|signed.?in|log.?in|token|cookie)s?\b/i;
+
+/**
+ * Finished checks whose reason to stop is gone, with that reason: they get another try. `hasAccount`
+ * says whether we have an account for a host that this check did not have.
+ */
+export function listRetryable(db: DatabaseSync, runId: number, hasAccount: (host: string, since: string | null, wasSignedIn: boolean) => boolean = () => false): Array<CellRow & { again: string }> {
+  const answered = listBlockers(db, runId).filter((b) => b.status === "answered" && b.cell_id);
+  const out: Array<CellRow & { again: string }> = [];
+  for (const c of listCells(db, runId, "done")) {
+    if (c.cls === "signup" || (c.verdict !== "blocked" && c.verdict !== "partial") || (c.tries ?? 0) >= MAX_TRIES) continue;
+    const need = c.need ?? "";
+    const why =
+      c.stop === "timeout" ? "ran out of time"
+      : c.stop === "paused" ? "its host was paused"
+      : /\ballowance\b[\s\S]*\b(?:scripts?|requests?|blind|race|callback)\b/i.test(need) ? (c.tries ? "" : `asked for ${need}`)
+      : answered.some((b) => b.cell_id === c.id) && !c.tries ? "the operator answered its question"
+      : NEEDS_SESSION.test(need) && hasAccount(c.host, c.ended_at, c.note === SIGNED_IN || Boolean(c.tries)) ? "there is an account for this host now"
+      : "";
+    if (why) out.push({ ...c, again: why });
+  }
+  return out;
+}
+
+/** Note of a finished check that had an account of ours to use. */
+export const SIGNED_IN = "ran with our accounts";
+
+export function setNote(db: DatabaseSync, id: number, note: string | null): void {
+  db.prepare("UPDATE cells SET note = ? WHERE id = ?").run(note, id);
 }
 
 export function reopenCell(db: DatabaseSync, id: number): void {
-  db.prepare("UPDATE cells SET state = 'queued', verdict = NULL, need = NULL, started_at = NULL, ended_at = NULL, tries = COALESCE(tries, 0) + 1 WHERE id = ?").run(id);
+  db.prepare("UPDATE cells SET state = 'queued', verdict = NULL, need = NULL, stop = NULL, note = NULL, started_at = NULL, ended_at = NULL, tries = COALESCE(tries, 0) + 1 WHERE id = ?").run(id);
 }
 
 export interface BlindRow {
@@ -555,6 +666,39 @@ export function updateFinding(db: DatabaseSync, id: number, patch: Partial<Pick<
   );
 }
 
+export interface Usage {
+  tokens_in: number;
+  tokens_cached: number;
+  tokens_out: number;
+  cost: number;
+}
+
+export function addUsage(db: DatabaseSync, u: { run_id: number; cell_id?: number | null; role: string; model?: string } & Usage): void {
+  if (!(u.tokens_in || u.tokens_cached || u.tokens_out || u.cost)) return;
+  db.prepare("INSERT INTO usage (run_id, cell_id, role, model, tokens_in, tokens_cached, tokens_out, cost, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(u.run_id, u.cell_id ?? null, u.role, u.model ?? null, Math.round(u.tokens_in), Math.round(u.tokens_cached), Math.round(u.tokens_out), u.cost, nowIso());
+}
+
+const USAGE_SUM = "COALESCE(SUM(tokens_in),0) AS tokens_in, COALESCE(SUM(tokens_cached),0) AS tokens_cached, COALESCE(SUM(tokens_out),0) AS tokens_out, COALESCE(SUM(cost),0) AS cost";
+
+/** What a run has used, in all or since a time. Cost is the list price of the model; 0 when Pi knows none. */
+export function usageOf(db: DatabaseSync, runId: number, since = ""): Usage {
+  return db.prepare(`SELECT ${USAGE_SUM} FROM usage WHERE run_id = ? AND created_at >= ?`).get(runId, since) as unknown as Usage;
+}
+
+export function usageByRole(db: DatabaseSync, runId: number): Array<Usage & { role: string; model: string | null; calls: number }> {
+  return db.prepare(`SELECT role, model, COUNT(*) AS calls, ${USAGE_SUM} FROM usage WHERE run_id = ? GROUP BY role, model ORDER BY tokens_in + tokens_cached DESC`).all(runId) as never;
+}
+
+const short = (n: number): string => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
+export function usageText(u: Usage): string {
+  return `${short(u.tokens_in + u.tokens_cached)} tokens read${u.tokens_cached ? ` (${Math.round((100 * u.tokens_cached) / (u.tokens_in + u.tokens_cached))}% cached)` : ""}, ${short(u.tokens_out)} written${u.cost ? `, $${u.cost.toFixed(2)}` : ""}`;
+}
+
+/** Why a run is not being worked on, in words for the operator; null while it is. */
+export function setWhy(db: DatabaseSync, runId: number, why: string | null): void {
+  db.prepare("UPDATE runs SET why = ? WHERE id = ?").run(why, runId);
+}
+
 export function listFindings(db: DatabaseSync, runId: number): FindingRow[] {
   return db.prepare("SELECT * FROM findings WHERE run_id = ? ORDER BY id").all(runId) as unknown as FindingRow[];
 }
@@ -633,6 +777,9 @@ export function renderStatus(db: DatabaseSync, run: RunRow): string {
   const needs = listNeeds(db, run.id);
   if (needs.length) lines.push(`WORKERS WERE MISSING (${needs.length})`, ...needs.slice(0, 20).map((n) => `  ${n.need} (cells ${n.cells.join(", ")})`));
   const findings = listFindings(db, run.id);
+  const used = usageOf(db, run.id);
+  if (used.tokens_in || used.tokens_cached || used.cost) lines.push(`USAGE: ${usageText(used)}`);
+  if (run.why) lines.push(`NOT RUNNING: ${run.why}`);
   lines.push(`FINDINGS (${findings.length})`);
   for (const f of findings) lines.push(`  F#${f.id} [${f.severity ?? "-"} / validator=${f.validator_state ?? "-"} / report=${f.report_state ?? "-"}] ${f.title ?? "(untitled)"} @ ${f.host ?? "-"} (cell #${f.cell_id ?? "-"})`);
   const rounds = listRounds(db, run.id);

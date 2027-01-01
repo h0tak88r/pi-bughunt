@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { updateFinding, type CellRow, type FindingRow, type RunRow } from "./ledger.ts";
+import { addUsage, updateFinding, type CellRow, type FindingRow, type RunRow } from "./ledger.ts";
 import { loadAccounts, ownValues } from "./accounts.ts";
 import { maskString } from "./mask.ts";
 import { matchKnown } from "./known.ts";
@@ -142,6 +142,7 @@ export async function runValidator(
       }),
     );
     answer = res.text;
+    addUsage(db, { run_id: run.id, cell_id: cell.id, role: "validator", model: res.model, ...res.usage });
     timedOut = res.timedOut;
   } catch (e) {
     error = e instanceof Error ? e.message : String(e);

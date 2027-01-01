@@ -37,7 +37,7 @@ This opens the terminal chat. Its home screen lists all your hunts with a number
  >  2  example-two   hunting   4 running, 12 done, 9 waiting     1 question for you
 ```
 
-The chat works on one hunt at a time, marked with `>`. `/hunt-board 2` opens hunt 2 and switches the chat to it.
+The chat works on one hunt at a time, marked with `>`. `/hunt-board 2` opens hunt 2 and switches the chat to it. New questions and findings of every hunt show up in the chat, whichever one is on screen.
 
 A program with rules of its own (another header or user agent) can have its own config next to `config.json`, for example `~/.config/pi-bughunt/example.json`, with its own `state_dir`. Without a `state_dir` the file is not listed. Its hunts are in the same list, and its settings hold as soon as you switch to one. `/hunt-new` always makes the run in the config you started with.
 
@@ -45,10 +45,12 @@ A program with rules of its own (another header or user agent) can have its own 
 | --- | --- |
 | `/hunt-new` | asks for the program's name, scope (or the scope CSV), policy and, if you have them, test accounts; then looks for hosts |
 | `/hunt` | shows the scope, asks once, starts the team in the background |
-| `/hunt-board 2` | opens hunt 2 (without a number: the list of your hunts) with its live list of checks, findings and questions; `enter` opens one, `a` answers, `s` starts or stops |
+| `/hunt-board 2` | opens hunt 2 (without a number: the list of your hunts) with its live checks, leads, findings and questions; `enter` opens one, `a` answers, `d` digs deeper into a lead, `r` drafts a report, `s` starts or stops |
 | `/hunt-stop` | stops after the checks that run now; until they end the hunt is "stopping" |
-| `/hunt-questions`, `/hunt-answer 8 yes` | what the planner needs from you, and your answer |
-| `/hunt-rm 2` | removes hunt 2 with its results and evidence, after asking you; not while it hunts |
+| `/hunt-questions` | every open question of every hunt, in full |
+| `/hunt-answer 8 yes`, `/hunt-answer 3 14 yes` | answers question 8 of the hunt on screen, or question 14 of hunt 3 without switching |
+| `/hunt-session A` | signs an account of yours in with a session you paste |
+| `/hunt-rm 2`, `/hunt-undo` | moves hunt 2 to the trash for 30 days, after asking you and never while it hunts; and brings it back |
 | `/hunt-run 2` | only switches the chat to hunt 2 |
 
 You can also ask in your own words. Starting a hunt or recon asks you first. When you ask the chat to test something, its own tools send requests without asking again, within the scope, pace and caps below.
@@ -79,12 +81,16 @@ pi-bughunt answer 8 "yes" --hunt example
 pi-bughunt stop --hunt example
 ```
 
-Old runs are removed with their rows, run folder and evidence, never while a process works on them:
+Old runs go to the trash with their rows, run folder and evidence, never while a process works on them. They stay there for 30 days:
 
 ```bash
 pi-bughunt rm --hunt example           # the newest run of that program
 pi-bughunt rm --run 3                  # a stopped run; an active one needs --force
 pi-bughunt rm --stopped                # every run that is not active
+pi-bughunt rm --run 3 --now            # for good, without the trash
+pi-bughunt trash                       # what is in it; trash restore ID, trash empty
+pi-bughunt export hunt.tgz             # one file with a whole hunt, without your passwords and sessions
+pi-bughunt import hunt.tgz             # read it as a hunt of its own
 ```
 
 Models and effort can be saved as profiles, so one switch changes all agents:
@@ -109,6 +115,8 @@ A profile wins only for the keys it sets: worker, planner, dreamer and effort. E
 | `captcha` | 2captcha: see a captcha on the page, solve it (GeeTest v4/v3, Turnstile, reCAPTCHA v2/v3, hCaptcha) and put the token back |
 | `mcp` | every MCP server you already have (opencode's and Claude Code's): list, tools, call |
 | `script` | Python exploit scripts in a sandbox, when the planner allows it |
+| `race` | up to 10 copies of one request at the same moment, twice per check, as an account of yours and on its own object; only when you turn it on for the run (`scope --race on`) and the planner allows it |
+| `callback` | an address on your own server that shows whether the target called it (see below) |
 | `blind_xss` | a payload that reports back later, when you and the planner allow it (needs AutoAR) |
 | `inbox`, `codec`, `files`, `skill`, `check_proof` | test mailbox, encodings and tokens, saved files, playbooks, the proof check |
 
@@ -130,9 +138,11 @@ The sandbox is `sandbox-exec` on macOS and `bwrap` (bubblewrap) on Linux. Withou
 ## Rules in code
 
 - **Scope:** every request, redirect and page script is checked against the scope. Unknown hosts are refused.
-- **Pace:** one request at a time per host, 2 seconds apart, shared by all workers. After two failures in a row the host is left alone for 30 minutes.
+- **Pace:** one request at a time per host, 2 seconds apart, shared by all workers. Only a race test that you allowed sends copies together. After two failures in a row the host is left alone for 30 minutes.
 - **Other people's data:** at most 3 real ids that are not yours per check, and nothing that is not yours is changed.
-- **Accounts:** the model writes `{{A.password}}`; the tool fills it in. Answers of the target are saved as they are, so a password or token that the target sends back is in the evidence. Keep that folder private.
+- **Accounts:** the model writes `{{A.password}}`; the tool fills it in, and only for hosts you named for that account.
+- **Dashboard:** `serve` answers only on your own machine, and refuses requests that another web page sends.
+- **Evidence:** answers of the target are saved as they are, so a password or token that the target sends back is in the evidence. Keep that folder private.
 - **Proof:** a finding counts only when the saved requests show it next to a control request. XSS must run in the target's own page.
 - **Known bugs:** the same endpoint with the same kind of bug is marked as a duplicate.
 
@@ -146,6 +156,66 @@ Two accounts of your own are needed for most access control bugs. Put them in a 
 { "accounts": { "A": { "portal": "https://app.example.com", "login": "a@you.example", "password": "..." }, "B": { "portal": "https://app.example.com", "login": "b@you.example", "password": "..." } } }
 ```
 
+An account can work on more than one host, for example when the application signs in at one and keeps its API on another. Name them with `also`; its password and session go to these hosts and to no other:
+
+```json
+{ "accounts": { "A": { "portal": "https://login.example.com", "also": ["api.example.com", "app.example.com"], "login": "a@you.example", "password": "..." } } }
+```
+
+### Sessions you signed in by hand
+
+When a sign-in needs a phone, a code or an app, sign in yourself and hand over the session. Copy a request as cURL in your browser or proxy, then:
+
+```bash
+pbpaste | pi-bughunt session add A --hunt example -
+```
+
+It takes a cURL command, header lines, cookies, JSON with tokens, a bare token, or a HAR file (`--file traffic.har`), and `--host a,b` names the hosts that may get it. `/hunt-session A` does the same in the terminal. A hunt that runs uses it from its next round, and checks that were blocked for want of an account are offered to the planner again. `pi-bughunt session --hunt example` shows who is signed in and until when.
+
+### Traffic of a phone or an app
+
+Record the app behind a proxy (Burp, Caido, mitmproxy, HTTP Toolkit, Proxyman) or a browser, save it as HAR or with Burp's *Save items*, and read it in:
+
+```bash
+pi-bughunt traffic app.har --hunt example --account A
+```
+
+Routes on hosts in scope become features for the planner: method, path, names of parameters and fields, never their values. `--account` also takes the session from it.
+
+## Leads, drafts and costs
+
+- `pi-bughunt leads` lists partial results and signs that no worker followed, the most serious first. `pi-bughunt dig 90 2` queues a closer look at the second lead of check 90.
+- Every finding that the validator reproduces gets a draft in `runs/run-N/reports/`: a report with the saved requests word for word, and `poc.sh`, the same requests as a script. Sessions and passwords of your accounts are replaced by names such as `$TOKEN_A`. `pi-bughunt report 4` writes it again and keeps what you changed. Nothing is ever submitted.
+- `pi-bughunt usage` shows tokens and cost per role. `hunt --max-cost 5`, `hunt --max-tokens 20` (million) or the settings `limits.cost` and `limits.tokens` stop a hunt when one start has used that much. Checks that run are finished first, so it can go a little over.
+
+## Keep hunts going
+
+```bash
+pi-bughunt watchdog install
+```
+
+The system (launchd on macOS, a systemd user timer on Linux) then looks at your hunts every two minutes and at login. It starts one again that lost its process or used up its rounds. It leaves alone what was stopped, never started, reached its limit, or where the planner saw nothing left, and `pi-bughunt status` says which it was. A hunt that dies four times in an hour is stopped. `watchdog remove` turns it off.
+
+## Callback server
+
+Some bugs show only when the target calls out: SSRF, a trusted host header, a key address in a token. For these you need a small server of your own on the internet:
+
+```bash
+CALLBACK_TOKEN=$(openssl rand -hex 24) node src/callback-server.mjs --port 8088
+```
+
+Put your HTTPS proxy in front of it, and tell pi-bughunt where it is:
+
+```bash
+pi-bughunt config set callback.url https://cb.example.com
+```
+
+```bash
+pi-bughunt config set callback.token_file ~/.config/pi-bughunt/callback-token
+```
+
+With a wildcard DNS record and certificate, `callback.wildcard true` gives every check a host name of its own. The server sees HTTP requests only, no DNS lookups. Workers get an address when the planner allows it, can set what the server answers there, and can redirect only to hosts in scope.
+
 ## Settings
 
 `~/.config/pi-bughunt/config.json`, or `pi-bughunt config set NAME VALUE`. All of them are optional.
@@ -158,6 +228,9 @@ Two accounts of your own are needed for most access control bugs. Put them in a 
 | `profile`, `profiles` | the profile in use and the saved ones (`pi-bughunt profile ...`); `PI_BUGHUNT_PROFILE` or `--profile NAME` overrides for one command |
 | `effort.planner`, `effort.dreamer`, `effort.validator`, `effort.worker`, `effort.script_worker`, `effort.chat` | how hard each agent thinks: `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Defaults: planner and dreamer `high`, validator and workers with scripts `medium`, other workers `low`, the chat as in Pi. Some providers ignore it |
 | `signup.email`, `signup.mail_command` | when you give no accounts, a worker signs up two (`you+tag@…`) if the policy allows it. `mail_command` starts a Google Workspace MCP server that reads the confirmation mail |
+| `permissions.skip` | `true` answers the planner's permission questions ("may workers do this on our own accounts?") with yes, so a hunt runs without you. Off by default: a yes can go against a rule that only you know |
+| `limits.cost`, `limits.tokens` | stop a hunt when one start has used this many dollars or million tokens |
+| `callback.url`, `callback.token_file`, `callback.wildcard` | your callback server, see above |
 | `skills_dirs` | folders with your own hunting skills; they replace the built-in playbook of the same name |
 | `mcp.files`, `mcp.allow`, `mcp.deny` | extra MCP config files (the defaults are `~/.config/opencode/opencode.json` and `~/.claude.json`) and which servers the `mcp` tool may use; `{file:~/path}` values are read at call time |
 | `captcha.api_key`, `captcha.api_key_file` | the 2captcha key; without them it is read from `TWOCAPTCHA_API_KEY` or `~/.config/opencode/secrets/TWOCAPTCHA_API_KEY` |
@@ -191,8 +264,8 @@ Then `/pi-bughunt` lists your hunts, `/pi-bughunt status --hunt example` reads o
 ## Limits
 
 - Cost and quality depend on your model. Try `practice` first.
-- No real race conditions and no request smuggling: requests go out one at a time and well-formed.
-- No device for mobile applications.
+- No request smuggling: requests are well-formed.
+- No device for mobile applications: only their API, from traffic you record.
 - Pi packages run with your user's rights. Read the code before you install one, this one too.
 
 ## Development

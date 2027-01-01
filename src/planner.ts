@@ -16,12 +16,14 @@ import {
   listHosts,
   listRounds,
   type CellRow,
-  type RunRow,
-} from "./ledger.ts";
+  type RunRow, addUsage, leadsOf } from "./ledger.ts";
 import { knownLines } from "./known.ts";
 import { autoAnswer } from "./permissions.ts";
 import { applyMatrix } from "./matrix.ts";
-import { parkHopeless } from "./preflight.ts";
+import { parkHopeless, newAccountSince } from "./preflight.ts";
+import { skipPermissions } from "./settings.ts";
+import { loadAccounts } from "./accounts.ts";
+import { callbackMissing } from "./callbacks.ts";
 import { formatDupRule, listDupRules } from "./dedup.ts";
 import { askModel } from "./models.ts";
 import { blindMissing } from "./blind.ts";
@@ -38,12 +40,14 @@ How to decide:
 3. Pick ONLY from queued cells listed on the board (their integer id). Do not invent new cells. Pick at most 3 cells for this round, the best first, with a one-sentence "why" each.
 4. Do not repeat a cell that is running, done or failed. If the best next step waits for a running test, it is fine to pick fewer or none.
 5. After a confirmed bug: its sibling cells on the same host/feature and one escalation cell that builds the chain to higher impact come first.
-6. BLOCKED cells: change the approach or put what only a person can do into needs_operator, once. Ask only for what a person must supply: a sign-up made by hand, a credential, an order or an account that is the operator's. A question that merely asks permission ("may workers add a product to our own guest carts and change only our own ids?", "is it ok to ...") is answered yes at once (permissions.skip), so it is never worth a round of waiting: put it in needs_operator as usual, once, and plan the permissioned work.
+6. BLOCKED cells: change the approach or put what only a person can do into needs_operator, once. Ask only for what a person must supply: a sign-up made by hand, a credential, an order or an account that is the operator's. A question that merely asks permission ("may workers add a product to our own guest carts and change only our own ids?", "is it ok to ...") goes there too, once. @@PERMISSION@@
 7. Decide for each cell what its worker may do beyond single requests, and give no more than the check needs:
    - script: the worker may write and run Python exploit scripts in a sandbox. Give it for chains of dependent requests, signatures and token forging, comparing answers, or extracting one value blind.
    - blind_xss: the worker may put one blind XSS payload in a field that staff or other users read later. Only for such a field on the board.
+   - race: the worker may send a few copies of one request of our own account at the same moment. Give it only where a limit protects money, stock, a coupon, a vote or an invitation, and we have an account there.
+   - callback: the worker gets an address on the operator's own server. Give it for SSRF, trusted host headers, key or metadata addresses in tokens, webhooks and imports by address.
    - requests: how many requests the check may send. 10 is normal, 25 with our accounts, up to 50 for a script that needs them.
-   The board says what the operator permits in this run; anything else is ignored. Cells listed under "asked for an allowance" may be picked once more with it, when the reason is good.
+   The board says what the operator permits in this run; anything else is ignored. Cells listed under "worth another try" may be picked too: prefer them when they were close to something, with the allowance they asked for when the reason is good.
 8. Depth before coverage: push the best entry point further, keep two or three different routes open. A chain goes one step at a time.
 
 9. Test accounts: when the run has none, the board lists cells with class=signup. A worker then registers two accounts of ours through the normal sign-up form of that host. Pick one early, on the host with the main application, because most serious bugs need accounts. Do not pick it when the policy forbids making accounts, hands out its own credentials, or ties an account to an identity, a company, a payment or a phone: then ask for accounts in needs_operator. allow is ignored for these cells.
@@ -54,7 +58,7 @@ Your answer is JSON matching the schema:
 - assessment: where the hunt stands and why these cells come next, two or three sentences.
 - done: true only when the goal is met or no queued cell is worth a worker.
 - needs_operator: array of things only a person can do (an account, a code, a CAPTCHA); empty array if none.
-- cells: up to 3 objects {cell_id: integer, why: string, allow: {script, blind_xss, requests}}, best first; empty array if none.`;
+- cells: up to 3 objects {cell_id: integer, why: string, allow: {script, blind_xss, race, callback, requests}}, best first; empty array if none.`;
 
 export function planSchema(maxSelect = 3): Record<string, unknown> {
   const max = Math.max(1, Math.min(24, Math.floor(maxSelect || 3)));
@@ -79,10 +83,12 @@ export function planSchema(maxSelect = 3): Record<string, unknown> {
             allow: {
               type: "object",
               additionalProperties: false,
-              required: ["script", "blind_xss", "requests"],
+              required: ["script", "blind_xss", "race", "callback", "requests"],
               properties: {
                 script: { type: "boolean", description: "may run sandboxed Python exploit scripts" },
                 blind_xss: { type: "boolean", description: "may place one blind XSS payload" },
+                race: { type: "boolean", description: "may send up to 10 copies of one request of our own account at once" },
+                callback: { type: "boolean", description: "may use an address of our own server to see whether the target calls out" },
                 requests: { type: "integer", description: "requests this check may send, 10 to 50" },
               },
             },
@@ -93,17 +99,27 @@ export function planSchema(maxSelect = 3): Record<string, unknown> {
   };
 }
 
-/** What this run lets the planner hand out: the operator's choice, and what this machine can do. */
-export async function permitted(scope: ScopeConfig): Promise<{ script: boolean; blind_xss: boolean; notes: string[] }> {
-  const noScript = scope.may?.script === false ? "turned off by the operator" : await scriptsMissing();
-  const noBlind = scope.may?.blind_xss !== true ? "not turned on by the operator" : blindMissing();
-  return { script: !noScript, blind_xss: !noBlind, notes: [`script: ${noScript ? `no (${noScript})` : "yes"}`, `blind_xss: ${noBlind ? `no (${noBlind})` : "yes"}`, `requests: up to ${HARD_MAX_REQUESTS} for one check`] };
+export interface Permitted {
+  script: boolean;
+  blind_xss: boolean;
+  race: boolean;
+  callback: boolean;
+  notes: string[];
 }
 
-export function clampAllowance(raw: unknown, may: { script: boolean; blind_xss: boolean }, why = ""): Allowance {
+/** What this run lets the planner hand out: the operator's choice, and what this machine can do. */
+export async function permitted(scope: ScopeConfig): Promise<Permitted> {
+  const noScript = scope.may?.script === false ? "turned off by the operator" : await scriptsMissing();
+  const noBlind = scope.may?.blind_xss !== true ? "not turned on by the operator" : blindMissing();
+  const noRace = scope.may?.race === true ? (loadAccounts(scope.accounts_file).length ? "" : "no account of ours") : "not turned on by the operator";
+  const noCallback = scope.may?.callback === false ? "turned off by the operator" : callbackMissing();
+  return { script: !noScript, blind_xss: !noBlind, race: !noRace, callback: !noCallback, notes: [`race: ${noRace ? `no (${noRace})` : "yes"}`, `callback: ${noCallback ? `no (${noCallback})` : "yes"}`, `script: ${noScript ? `no (${noScript})` : "yes"}`, `blind_xss: ${noBlind ? `no (${noBlind})` : "yes"}`, `requests: up to ${HARD_MAX_REQUESTS} for one check`] };
+}
+
+export function clampAllowance(raw: unknown, may: Omit<Permitted, "notes">, why = ""): Allowance {
   const a = (raw ?? {}) as Allowance;
   const n = Math.floor(Number(a.requests));
-  return { script: a.script === true && may.script, blind_xss: a.blind_xss === true && may.blind_xss, ...(n > 0 ? { requests: Math.min(HARD_MAX_REQUESTS, n) } : {}), ...(why ? { why } : {}) };
+  return { script: a.script === true && may.script, blind_xss: a.blind_xss === true && may.blind_xss, race: a.race === true && may.race, callback: a.callback === true && may.callback, ...(n > 0 ? { requests: Math.min(HARD_MAX_REQUESTS, n) } : {}), ...(why ? { why } : {}) };
 }
 
 export const PLAN_SCHEMA: Record<string, unknown> = planSchema(3);
@@ -121,7 +137,9 @@ export function boardText(db: DatabaseSync, run: RunRow, scope: ScopeConfig, bri
   if (hosts.length > 60) lines.push(`... and ${hosts.length - 60} more live hosts`);
   const features = listFeatures(db, run.id);
   lines.push(`# Features (${features.length})`);
-  for (const f of features.slice(0, 60)) lines.push(`- ${f.host} :: ${f.name} (${f.method ?? "GET"} ${f.endpoint ?? "/"}) auth=${f.auth ?? "?"} — ${(f.about ?? "").slice(0, 200)}`);
+  // Routes with a session and those from recorded traffic say most about the application.
+  const rank = (f: (typeof features)[number]): number => Number(/signed|our accounts|both/.test(f.auth ?? "")) * 2 + Number(/^From /.test(f.about ?? ""));
+  for (const f of [...features].sort((a, b) => rank(b) - rank(a)).slice(0, 140)) lines.push(`- ${f.host} :: ${f.name} (${f.method ?? "GET"} ${f.endpoint ?? "/"}) auth=${f.auth ?? "?"} — ${(f.about ?? "").slice(0, 200)}`);
   const cells = listCells(db, run.id);
   // Sign-ups first: other cells wait for them.
   const queued = cells.filter((c) => c.state === "queued").sort((a, b) => Number(b.cls === SIGNUP) - Number(a.cls === SIGNUP));
@@ -131,18 +149,24 @@ export function boardText(db: DatabaseSync, run: RunRow, scope: ScopeConfig, bri
     lines.push(`- cell_id=${c.id} | host=${c.host} | feature=${c.feature} | class=${c.cls} | hint=${(c.hint ?? "").replace(/\s+/g, " ").slice(0, 260)}`);
   }
   if (queued.length > limit) lines.push(`... and ${queued.length - limit} more queued cells`);
-  const retry = listRetryable(db, run.id);
+  const retry = retryable(db, run, scope);
   if (retry.length) {
-    lines.push(`## Finished cells that asked for an allowance (you may pick each once more, with it)`);
-    for (const c of retry.slice(0, 15)) lines.push(`- cell_id=${c.id} | host=${c.host} | feature=${c.feature} | class=${c.cls} | had=${JSON.stringify(allowanceOf(c))} | asked: ${c.need}`);
+    lines.push(`## Cells worth another try (you may pick these too; the worker gets its earlier answer and goes on from there)`);
+    for (const c of retry.slice(0, 25)) lines.push(`- cell_id=${c.id} | host=${c.host} | feature=${c.feature} | class=${c.cls} | why again: ${c.again} | had=${JSON.stringify(allowanceOf(c))} | so far: ${(c.summary ?? "").slice(0, 220) || "-"}`);
   }
   const nonQueued = cells.filter((c) => c.state !== "queued" && c.state !== "parked");
   const parkedWhy = new Map<string, number>();
   for (const c of cells) if (c.state === "parked") parkedWhy.set(c.note ?? "parked", (parkedWhy.get(c.note ?? "parked") ?? 0) + 1);
   if (parkedWhy.size) lines.push(`## Parked cells (cannot run now)\n${[...parkedWhy].map(([k, n]) => `- ${n} x ${k}`).join("\n")}`);
   if (nonQueued.length) {
-    lines.push(`## Running / finished cells (do not pick again)`);
-    for (const c of nonQueued.slice(0, 60)) lines.push(`- cell_id=${c.id} state=${c.state} verdict=${c.verdict ?? "-"} | ${c.host} :: ${c.feature} :: ${c.cls}${c.evidence_path ? ` | evidence=${c.evidence_path}` : ""}`);
+    // What was learned is what the next choice rests on: the newest in words, the older ones in one line each.
+    const newest = [...nonQueued].sort((a, b) => String(b.ended_at ?? "9").localeCompare(String(a.ended_at ?? "9")));
+    lines.push(`## Running / finished cells, newest first (do not pick again unless listed above)`);
+    for (const c of newest.slice(0, 60)) lines.push(`- #${c.id} ${c.state === "done" ? (c.verdict ?? "-") : c.state} | ${c.host} :: ${c.feature} :: ${c.cls} | ${(c.summary ?? "").replace(/\s+/g, " ").slice(0, 260) || "no summary"}`);
+    for (const c of newest.slice(60, 260)) lines.push(`- #${c.id} ${c.verdict ?? c.state} | ${c.host} :: ${c.feature} :: ${c.cls}`);
+    if (newest.length > 260) lines.push(`... and ${newest.length - 260} older ones`);
+    const leads = newest.filter((c) => c.verdict === "partial" || leadsOf(c).length).slice(0, 30);
+    if (leads.length) lines.push(`## Open leads (partial results and signs the workers did not follow; build on the best)\n${leads.map((c) => `- from #${c.id} ${c.host}${c.verdict === "partial" ? ` [partial, ${c.severity ?? "?"}]` : ""}: ${[c.verdict === "partial" ? c.summary : "", ...leadsOf(c)].filter(Boolean).join(" | ").replace(/\s+/g, " ").slice(0, 500)}`).join("\n")}`);
   }
   const findings = listFindings(db, run.id);
   lines.push(`# Findings (${findings.length})`);
@@ -160,10 +184,15 @@ export function boardText(db: DatabaseSync, run: RunRow, scope: ScopeConfig, bri
   );
   const needs = listNeeds(db, run.id);
   if (needs.length) lines.push(`# What workers were missing\nPlan a cell that hits the same wall only if the wall is gone.\n${needs.slice(0, 15).map((n) => `- ${n.need} (cells ${n.cells.join(", ")})`).join("\n")}`);
-  lines.push(`# What workers can do\nSigned requests and a real browser (JavaScript pages, signed-in screens, XSS proof, attack pages for postMessage and CSRF), which can also be the operator's own Chrome (browser with chrome: operator) when a page is behind a bot check like Cloudflare that the hidden browser cannot pass, and a 2captcha solver for captcha widgets (GeeTest, Turnstile, reCAPTCHA, hCaptcha), search in loaded scripts, all hunting skills, JWT and encoding work, and mail of our own accounts. Not: parallel bursts, out-of-band callbacks other than blind XSS, mobile apps.\n${may.length ? `With your permission in this run:\n${may.map((m) => `- ${m}`).join("\n")}` : ""}`);
+  lines.push(`# What workers can do\nSigned requests and a real browser (JavaScript pages, signed-in screens, XSS proof, attack pages for postMessage and CSRF), which can also be the operator's own Chrome (browser with chrome: operator) when a page is behind a bot check like Cloudflare that the hidden browser cannot pass, and a 2captcha solver for captcha widgets (GeeTest, Turnstile, reCAPTCHA, hCaptcha), search in loaded scripts, all hunting skills, JWT and encoding work, and mail of our own accounts. Not: mobile apps themselves (only their API), and parallel bursts or callbacks unless permitted below.\n${may.length ? `With your permission in this run:\n${may.map((m) => `- ${m}`).join("\n")}` : ""}`);
   const known = knownLines(db, run.program, "", 60);
   lines.push(`# Bugs AutoAR already has for this program (${known.length} shown)\nDo not plan a cell whose likely result is one of these. Several hosts running the same software share a bug: one host is enough.\n${known.join("\n") || "none loaded; run pi-bughunt dup pull"}`);
   return lines.join("\n\n");
+}
+
+/** Finished cells whose wall is gone: more time, a host that answers again, an answer of the operator, a new account. */
+export function retryable(db: DatabaseSync, run: RunRow, scope: ScopeConfig): ReturnType<typeof listRetryable> {
+  return listRetryable(db, run.id, (host, since, signedIn) => newAccountSince(scope, host, since, signedIn));
 }
 
 export interface PlannerResult {
@@ -198,8 +227,14 @@ export async function runPlannerRound(
   if (!scope || !Array.isArray(scope.in_scope)) scope = { in_scope: [] };
   if (opts.buildMatrix !== false) {
     const allowedHost = (h: string) => checkHost(h, scope!).allowed;
-    const { inserted, candidates } = applyMatrix(db, run.id, { maxCells: opts.maxCells ?? 40, allowedHost });
-    log(`matrix: ${candidates.length} planned candidate cells, ${inserted.length} new cells inserted`);
+    // The queue is filled up when it runs low, with the best spots that had no check yet.
+    const waiting = listCells(db, run.id, "queued").length;
+    const first = !listCells(db, run.id).length;
+    const room = first ? (opts.maxCells ?? 40) : Math.max(0, 20 - waiting);
+    if (room) {
+      const { inserted } = applyMatrix(db, run.id, { maxCells: room, allowedHost });
+      log(`matrix: ${inserted.length} new cells for spots without a check`);
+    }
   }
   const signups = addSignupCells(db, run, scope);
   if (signups) log(`accounts: none given, ${signups} sign-up checks offered to the planner`);
@@ -214,18 +249,20 @@ export async function runPlannerRound(
   const roundNumber = prevPlanRounds.length + 1;
   const ask = `\n\n# Your round\nThis is planner round ${roundNumber}. Pick at most ${maxSelect} queued cells by their integer cell_id from the "Queued cells" list. If none is worth a worker now, return cells: [] and done: true only if the goal is met or nothing remains.`;
   const fullText = board + ask;
-  const systemPrompt = maxSelect === 3 ? PLANNER_PROMPT : PLANNER_PROMPT.replace(/at most 3/g, `at most ${maxSelect}`).replace(/up to 3/g, `up to ${maxSelect}`);
+  const permission = skipPermissions() ? "It is answered yes at once, so do not wait for it: plan the permissioned work." : "The operator answers it; until then plan other work, and never treat a missing answer as a yes.";
+  const PROMPT = PLANNER_PROMPT.replace("@@PERMISSION@@", permission);
+  const systemPrompt = maxSelect === 3 ? PROMPT : PROMPT.replace(/at most 3/g, `at most ${maxSelect}`).replace(/up to 3/g, `up to ${maxSelect}`);
   const roundsDir = path.join(runDirFor(run.id), "rounds");
   fs.mkdirSync(roundsDir, { recursive: true });
   const promptRef = path.join(roundsDir, `plan-${roundNumber}.md`);
   fs.writeFileSync(promptRef, `# System\n${systemPrompt}\n\n# User\n${fullText}\n`, { mode: 0o600 });
 
-  const { model, answer } = await askModel({ role: "planner", system: systemPrompt, text: fullText, schema: planSchema(maxSelect), log });
+  const { model, answer } = await askModel({ role: "planner", system: systemPrompt, text: fullText, schema: planSchema(maxSelect), log, used: (u) => addUsage(db, { run_id: run.id, role: "planner", ...u }) });
   const answerJson = JSON.stringify(answer);
   const roundId = addRound(db, run.id, "plan", promptRef, answerJson);
 
   const cellsNow = listCells(db, run.id);
-  const queuedById = new Map([...cellsNow.filter((c) => c.state === "queued"), ...listRetryable(db, run.id)].map((c) => [c.id, c]));
+  const queuedById = new Map([...cellsNow.filter((c) => c.state === "queued"), ...retryable(db, run, scope)].map((c) => [c.id, c]));
   const requested = Array.isArray(answer.cells) ? (answer.cells as Array<{ cell_id: number; why: string; allow?: unknown }>) : [];
   const selected: PlannerResult["selected"] = [];
   for (const item of requested.slice(0, maxSelect)) {
