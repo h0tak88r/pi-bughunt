@@ -6,7 +6,9 @@ import {
   digDeeper,
   openLeads,
   setOutcome,
+  NOTHING_LEFT,
   setWhy,
+  statusWord,
   usageByRole,
   usageOf,
   usageText,
@@ -707,7 +709,7 @@ function cmdRuns(db: DatabaseSync): void {
     const cells = Number((db.prepare("SELECT COUNT(*) AS c FROM cells WHERE run_id = ?").get(r.id) as { c: number }).c);
     const findings = Number((db.prepare("SELECT COUNT(*) AS c FROM findings WHERE run_id = ?").get(r.id) as { c: number }).c);
     console.log(
-      `${String(r.id).padEnd(4)} ${String(r.target ?? "").slice(0, 28).padEnd(28)} ${String(r.program ?? "").slice(0, 28).padEnd(28)} ${String(r.status ?? "").padEnd(9)} ${String(r.created_at ?? "").slice(0, 10)} ${String(cells).padStart(5)} ${String(findings).padStart(8)}  ${humanBytes(runDisk(r.id))}`,
+      `${String(r.id).padEnd(4)} ${String(r.target ?? "").slice(0, 28).padEnd(28)} ${String(r.program ?? "").slice(0, 28).padEnd(28)} ${statusWord(r).padEnd(9)} ${String(r.created_at ?? "").slice(0, 10)} ${String(cells).padStart(5)} ${String(findings).padStart(8)}  ${humanBytes(runDisk(r.id))}`,
     );
   }
   console.log(`\nremove: pi-bughunt rm --run N | rm --stopped | rm --all  (add --force for an active run)`);
@@ -1125,7 +1127,7 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
       for (const s of plan.selected) console.log(`  picked #${s.cell_id} ${s.cell.host} :: ${s.cell.feature} :: ${s.cell.cls} (${allowText(s.allow)}): ${s.why}`);
       if (plan.done) {
         console.log("PLANNER: done=true — stopping");
-        why = "the planner sees nothing left worth a check";
+        why = NOTHING_LEFT;
         break;
       }
       cellIds = plan.selected.map((s) => s.cell_id);

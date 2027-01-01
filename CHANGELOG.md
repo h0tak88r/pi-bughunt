@@ -20,6 +20,7 @@ Fixed:
 - Sign-ups are also offered when you gave accounts for other hosts, and a sign-up that made no account no longer uses up one of the three.
 - Your answers reached the planner only. Workers and the validator now see the ones about their check, its host or no host at all, and they stand above the check's idea.
 - "Do not call /x" in an answer was a wish. It is now refused in code for every check, also for those that already run, in any spelling of the address and for the crawler. Under a condition ("unless ...") it is only shown to the workers, and you are told so.
+- A hunt that came to its end was shown as "stopped", like one you stopped. It is now "finished".
 
 New:
 

@@ -717,6 +717,14 @@ export function usageText(u: Usage): string {
 }
 
 /** Why a run is not being worked on, in words for the operator; null while it is. */
+/** Why a hunt ends when its planner is done. */
+export const NOTHING_LEFT = "the planner sees nothing left worth a check";
+
+/** The status as the operator reads it: a hunt that came to its end was not stopped by anybody. */
+export function statusWord(run: Pick<RunRow, "status" | "why">): string {
+  return run.status === "stopped" && run.why === NOTHING_LEFT ? "finished" : String(run.status ?? "");
+}
+
 export function setWhy(db: DatabaseSync, runId: number, why: string | null): void {
   db.prepare("UPDATE runs SET why = ? WHERE id = ?").run(why, runId);
 }
@@ -843,7 +851,7 @@ export function markSynced(db: DatabaseSync, kind: string, refId: string): void 
 
 export function renderStatus(db: DatabaseSync, run: RunRow): string {
   const lines: string[] = [];
-  lines.push(`RUN #${run.id}  target=${run.target}  program=${run.program}  status=${run.status}`);
+  lines.push(`RUN #${run.id}  target=${run.target}  program=${run.program}  status=${statusWord(run)}`);
   lines.push(`  goal: ${run.goal}`);
   lines.push(`  brief: ${run.brief_path}`);
   lines.push(`  created: ${run.created_at}${run.ended_at ? `  ended: ${run.ended_at}` : ""}`);
@@ -876,7 +884,7 @@ export function renderStatus(db: DatabaseSync, run: RunRow): string {
   const findings = listFindings(db, run.id);
   const used = usageOf(db, run.id);
   if (used.tokens_in || used.tokens_cached || used.cost) lines.push(`USAGE: ${usageText(used)}`);
-  if (run.why) lines.push(`NOT RUNNING: ${run.why}`);
+  if (run.why) lines.push(`${statusWord(run) === "finished" ? "FINISHED" : "NOT RUNNING"}: ${run.why}`);
   lines.push(`FINDINGS (${findings.length})`);
   for (const f of findings) lines.push(`  F#${f.id} [${f.severity ?? "-"} / validator=${f.validator_state ?? "-"} / report=${f.report_state ?? "-"}] ${f.title ?? "(untitled)"} @ ${f.host ?? "-"} (cell #${f.cell_id ?? "-"})`);
   const rounds = listRounds(db, run.id);

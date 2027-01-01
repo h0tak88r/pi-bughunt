@@ -14,7 +14,7 @@ import { dreamDue } from "./cli.ts";
 import { createDashboardServer } from "./dashboard.ts";
 import { addDupRule, listDupRules, matchDupRule, reconcileDuplicates, removeDupRule } from "./dedup.ts";
 import { allHunts, configFiles, findHunt, withConfig } from "./hunts.ts";
-import { addBlocker, addFinding, createRun, finishCell, getBlocker, getCell, getRun, insertCells, insertDreamCells, listCells, listFeatures, listFindings, listHosts, openDb, updateRunStatus, upsertFeature, upsertHost } from "./ledger.ts";
+import { addBlocker, addFinding, createRun, finishCell, getBlocker, getCell, getRun, insertCells, insertDreamCells, listCells, listFeatures, listFindings, listHosts, NOTHING_LEFT, openDb, renderStatus, setWhy, updateRunStatus, upsertFeature, upsertHost } from "./ledger.ts";
 import { buildMatrix } from "./matrix.ts";
 import { applyRecon, Shown } from "./smartrecon.ts";
 import { notify } from "./notify.ts";
@@ -380,9 +380,14 @@ export async function runSelftest(opts: { offline?: boolean; verbose?: boolean; 
       seen.push(runState(tdb, id));
       fs.rmSync(lock);
       seen.push(runState(tdb, id));
+      // It came to its end; once the operator stops it, or starts and stops it, that is what counts.
+      setWhy(tdb, id, NOTHING_LEFT);
+      seen.push(runState(tdb, id), /status=finished[\s\S]*FINISHED: /.test(renderStatus(tdb, getRun(tdb, id)!)) ? "told" : "not told");
+      setWhy(tdb, id, "stopped by the operator");
+      seen.push(runState(tdb, id));
       tdb.prepare("DELETE FROM runs WHERE id = ?").run(id);
       seen.push(runState(tdb, id));
-      return { ok: seen.join() === "idle,hunting,stopping,stopped,stopped", detail: seen.join() };
+      return { ok: seen.join() === "idle,hunting,stopping,stopped,finished,told,stopped,stopped", detail: seen.join() };
     });
 
     await attempt("the list of hunts holds the runs of every config, each with its own settings", () => {

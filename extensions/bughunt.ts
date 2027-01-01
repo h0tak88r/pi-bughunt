@@ -147,7 +147,7 @@ function questionsOf(h: Hunt): ReturnType<typeof listBlockers> {
 
 type Tab = "checks" | "leads" | "findings" | "questions";
 type BoardResult = { do: "answer"; id: number } | { do: "chat"; cell: number } | { do: "dig"; cell: number; lead: number } | { do: "draft"; id: number } | { do: "stop" } | { do: "start" } | undefined;
-const STATE_COLOR = { hunting: "success", stopping: "warning", idle: "muted", stopped: "muted" } as const;
+const STATE_COLOR = { hunting: "success", stopping: "warning", idle: "muted", stopped: "muted", finished: "accent" } as const;
 
 /** One hunt as a line of the list: state, program, what it did, what it needs from you. */
 function huntLine(h: Hunt, t: Theme): string {
@@ -598,7 +598,7 @@ export default function bughunt(pi: ExtensionAPI) {
   const startHunt = async (ctx: ExtensionContext, line: string): Promise<void> => {
     const v = look();
     if (!v) return say(ctx, "There is no run yet. Make one with /hunt-new.", "warning");
-    if (v.state === "stopping") return say(ctx, `Run #${v.run.id} is stopping: its last checks finish first. Start it again when the line above says "stopped".`);
+    if (v.state === "stopping") return say(ctx, `Run #${v.run.id} is stopping: its last checks finish first. Start it again when the line above no longer says "stopping".`);
     if (v.live) return say(ctx, `Run #${v.run.id} is already hunting. Watch it with /hunt-board.`);
     const args = words(line).filter((a) => a !== "start");
     const scope = JSON.parse(v.run.scope_json || "{}");
@@ -846,7 +846,7 @@ export default function bughunt(pi: ExtensionAPI) {
       const hunt = await pick(ctx, line, "Remove which hunt?");
       if (!hunt) return;
       const name = `${hunt.n}. ${clean(hunt.run.target)}`;
-      if (hunt.state === "hunting" || hunt.state === "stopping") return say(ctx, `${name} is ${hunt.state}. Stop it first (/hunt-board ${hunt.n}, then s) and wait until it says "stopped".`, "warning");
+      if (hunt.state === "hunting" || hunt.state === "stopping") return say(ctx, `${name} is ${hunt.state}. Stop it first (/hunt-board ${hunt.n}, then s) and wait until it no longer says "stopping".`, "warning");
       // "No" comes first: one enter too many must not delete anything.
       const yes = "Yes, remove it";
       const now = "Delete it for good now";

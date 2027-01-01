@@ -13,6 +13,7 @@ import {
   listHosts,
   listRounds,
   rulingsOf,
+  statusWord,
   type CellRow,
   type RunRow,
 } from "./ledger.ts";
@@ -170,7 +171,7 @@ form.filters{display:flex;gap:8px;align-items:center;margin-bottom:10px;font-siz
 .blocker{background:#171a22;border:1px solid #262b38;border-radius:8px;padding:10px 12px;margin-bottom:8px}.blocker .question{margin:4px 0 8px}.blocker form{display:flex;gap:6px}.blocker input{flex:1}
 .answer{margin:4px 0 8px;color:#9fe0b6}.warn{color:#e9c46a;font-size:12px}pre{white-space:pre-wrap;background:#171a22;border:1px solid #262b38;border-radius:8px;padding:12px;font-size:12px}
 </style></head><body>
-<h1>pi-bughunt · run #${esc(run.id)} · ${esc(run.target)} <span class="muted">(${esc(run.status)})</span></h1>
+<h1>pi-bughunt · run #${esc(run.id)} · ${esc(run.target)} <span class="muted">(${esc(statusWord(run))}${run.why ? `: ${esc(run.why)}` : ""})</span></h1>
 <div class="muted">${esc(run.goal ?? "")}</div>
 <div class="cards">
 <div class="card"><div class="n">${esc(data.summary.cells)}</div><div class="l">cells</div></div>
