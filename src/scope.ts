@@ -75,7 +75,7 @@ export interface ScopeConfig {
   host?: string;
   max_requests?: number;
   /** What the operator lets the planner hand out in this run. */
-  may?: { script?: boolean; blind_xss?: boolean };
+  may?: { script?: boolean; blind_xss?: boolean; signup?: boolean };
   /** What this check was given. */
   allow?: Allowance;
   min_interval_ms?: number;
@@ -90,6 +90,8 @@ export interface Allowance {
   script?: boolean;
   /** The worker may place a blind XSS payload in fields of our own objects. */
   blind_xss?: boolean;
+  /** The worker registers test accounts of ours (signup.ts); never set by the planner. */
+  signup?: boolean;
   /** Requests for the check; the hard limit stays 50. */
   requests?: number;
   why?: string;
@@ -178,6 +180,16 @@ export interface HostDecision {
   rule?: string;
 }
 
+/**
+ * Where a site's sign-up form usually lives: the bare domain of a wildcard in scope, when the program does
+ * not list it. A sign-up check may use it to register and sign in; no other check may touch it.
+ */
+export function signinHosts(scope: ScopeConfig): string[] {
+  const apexes = scope.in_scope.flatMap((r) => (/^\*\.[^*/:]+\.[^*/:]+$/.test(r) ? [r.slice(2).toLowerCase()] : []));
+  const excluded = (h: string) => [...(scope.out_of_scope ?? []), ...(scope.third_party ?? [])].some((r) => hostMatches(h, r));
+  return [...new Set(apexes)].filter((h) => !excluded(h) && !scope.in_scope.some((r) => hostMatches(h, r)));
+}
+
 export function checkHost(rawHost: string, scope: ScopeConfig | null = loadScope()): HostDecision {
   const host = normalizeHost(rawHost);
   if (!scope) return { allowed: false, host, reason: "no scope configured (PI_BUGHUNT_SCOPE unset or unreadable) - default deny" };
@@ -190,6 +202,7 @@ export function checkHost(rawHost: string, scope: ScopeConfig | null = loadScope
   for (const rule of scope.in_scope ?? []) {
     if (hostMatches(host, rule)) return { allowed: true, host, reason: `host ${host} matches in-scope rule ${rule}`, rule };
   }
+  if (scope.allow?.signup && signinHosts(scope).includes(host)) return { allowed: true, host, reason: `host ${host} is open to this check for sign-up and sign-in only` };
   return { allowed: false, host, reason: `host ${host} is not in scope` };
 }
 

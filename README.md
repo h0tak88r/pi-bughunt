@@ -30,15 +30,26 @@ pi install git:github.com/h0tak88r/pi-bughunt
 pi-bughunt
 ```
 
-This opens the terminal chat.
+This opens the terminal chat. Its home screen lists all your hunts with a number:
+
+```text
+    1  example       stopped   0 running, 65 done, 23 waiting
+ >  2  example-two   hunting   4 running, 12 done, 9 waiting     1 question for you
+```
+
+The chat works on one hunt at a time, marked with `>`. `/hunt-board 2` opens hunt 2 and switches the chat to it.
+
+A program with rules of its own (another header or user agent) can have its own config next to `config.json`, for example `~/.config/pi-bughunt/example.json`, with its own `state_dir`. Without a `state_dir` the file is not listed. Its hunts are in the same list, and its settings hold as soon as you switch to one. `/hunt-new` always makes the run in the config you started with.
 
 | Command | What it does |
 | --- | --- |
-| `/hunt-new` | asks for the program's name, scope and your test accounts, then looks for hosts |
+| `/hunt-new` | asks for the program's name, scope (or the scope CSV), policy and, if you have them, test accounts; then looks for hosts |
 | `/hunt` | shows the scope, asks once, starts the team in the background |
-| `/hunt-board` | live list of checks, findings and questions; `enter` opens one, `a` answers, `s` stops |
-| `/hunt-stop` | stops after the checks that run now |
-| `/hunt-run 2` | changes to another run |
+| `/hunt-board 2` | opens hunt 2 (without a number: the list of your hunts) with its live list of checks, findings and questions; `enter` opens one, `a` answers, `s` starts or stops |
+| `/hunt-stop` | stops after the checks that run now; until they end the hunt is "stopping" |
+| `/hunt-questions`, `/hunt-answer 8 yes` | what the planner needs from you, and your answer |
+| `/hunt-rm 2` | removes hunt 2 with its results and evidence, after asking you; not while it hunts |
+| `/hunt-run 2` | only switches the chat to hunt 2 |
 
 You can also ask in your own words. Starting a hunt or recon asks you first. When you ask the chat to test something, its own tools send requests without asking again, within the scope, pace and caps below.
 
@@ -53,8 +64,39 @@ pi-bughunt recon
 ```
 
 ```bash
-pi-bughunt hunt --workers 4
+pi-bughunt hunt --workers 4 --background
 ```
+
+`--background` lets a long command go on when the terminal or app that started it closes, and prints where its output is. Checks that were cut off go back in the queue at the next start.
+
+With more than one hunt, name the one you mean. `--hunt` takes a number or a name and works with every command:
+
+```bash
+pi-bughunt runs                        # ends with the list of all hunts
+pi-bughunt status --hunt example
+pi-bughunt questions                   # every open question of every hunt, in full
+pi-bughunt answer 8 "yes" --hunt example
+pi-bughunt stop --hunt example
+```
+
+Old runs are removed with their rows, run folder and evidence, never while a process works on them:
+
+```bash
+pi-bughunt rm --hunt example           # the newest run of that program
+pi-bughunt rm --run 3                  # a stopped run; an active one needs --force
+pi-bughunt rm --stopped                # every run that is not active
+```
+
+Models and effort can be saved as profiles, so one switch changes all agents:
+
+```bash
+pi-bughunt profile save deepseek worker=omp/deepseek/deepseek-v4.1-flash \
+  planner=omp/deepseek/deepseek-v4.1-flash dreamer=omp/deepseek/deepseek-v4.1-flash
+pi-bughunt profile use deepseek         # from now on; `profile use off` clears it
+pi-bughunt --profile mix status         # one command with another profile
+```
+
+A profile wins only for the keys it sets: worker, planner, dreamer and effort. Everything else (header, AutoAR, the sign-up inbox) stays as it is. The `claude:<model>` entries still call the Claude Code command; `provider/model` entries run in Pi.
 
 `pi-bughunt practice` runs real workers against a small server on your own machine with 4 bugs and 4 fakes. Use it to see whether your model is good enough. `pi-bughunt help` lists every command.
 
@@ -63,7 +105,9 @@ pi-bughunt hunt --workers 4
 | Tool | Notes |
 | --- | --- |
 | `http` | every request and answer is saved as evidence |
-| `browser` | a hidden Chrome per check, with proof that a script really ran (optional, see below) |
+| `browser` | a hidden Chrome per check, with proof that a script really ran (optional, see below); `chrome: operator` uses your own Chrome |
+| `captcha` | 2captcha: see a captcha on the page, solve it (GeeTest v4/v3, Turnstile, reCAPTCHA v2/v3, hCaptcha) and put the token back |
+| `mcp` | every MCP server you already have (opencode's and Claude Code's): list, tools, call |
 | `script` | Python exploit scripts in a sandbox, when the planner allows it |
 | `blind_xss` | a payload that reports back later, when you and the planner allow it (needs AutoAR) |
 | `inbox`, `codec`, `files`, `skill`, `check_proof` | test mailbox, encodings and tokens, saved files, playbooks, the proof check |
@@ -111,8 +155,14 @@ Two accounts of your own are needed for most access control bugs. Put them in a 
 | `header.name`, `header.value` | header on every request, so the program knows it is you (default `X-Bug-Bounty: pi-bughunt`) |
 | `models.worker` | `provider/model` from Pi; without it Pi's default model |
 | `models.planner`, `models.dreamer` | tried in order; `claude:<model>` uses the Claude Code command |
+| `profile`, `profiles` | the profile in use and the saved ones (`pi-bughunt profile ...`); `PI_BUGHUNT_PROFILE` or `--profile NAME` overrides for one command |
 | `effort.planner`, `effort.dreamer`, `effort.validator`, `effort.worker`, `effort.script_worker`, `effort.chat` | how hard each agent thinks: `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Defaults: planner and dreamer `high`, validator and workers with scripts `medium`, other workers `low`, the chat as in Pi. Some providers ignore it |
+| `signup.email`, `signup.mail_command` | when you give no accounts, a worker signs up two (`you+tag@…`) if the policy allows it. `mail_command` starts a Google Workspace MCP server that reads the confirmation mail |
 | `skills_dirs` | folders with your own hunting skills; they replace the built-in playbook of the same name |
+| `mcp.files`, `mcp.allow`, `mcp.deny` | extra MCP config files (the defaults are `~/.config/opencode/opencode.json` and `~/.claude.json`) and which servers the `mcp` tool may use; `{file:~/path}` values are read at call time |
+| `captcha.api_key`, `captcha.api_key_file` | the 2captcha key; without them it is read from `TWOCAPTCHA_API_KEY` or `~/.config/opencode/secrets/TWOCAPTCHA_API_KEY` |
+| `browser.interceptor` | another path for the `interceptor` command, for example a wrapper that a program's rules need |
+| `browser.chrome`, `browser.operator_context`, `browser.background_window` | `hidden` (default) or `operator` for your own Chrome through Interceptor; the context id to use (default: the first connected one); `false` keeps the tabs in the operator's window instead of moving them to a background one |
 | `autoar.url`, `autoar.token_file` | an [AutoAR](https://github.com/h0tak88r/AutoAR) server for recon data, known bugs and blind XSS |
 | `recon.ssh`, `recon.ssh_key` | run subfinder, httpx, katana and waybackurls on another machine |
 | `discord_webhook` | messages about questions and findings |
@@ -121,6 +171,22 @@ Two accounts of your own are needed for most access control bugs. Put them in a 
 Recon uses AutoAR when it is set, else subfinder and its friends when they are installed, else one request to each host you name.
 
 The `browser` tool needs [Interceptor](https://github.com/Hacker-Valley-Media/Interceptor) and Chrome for Testing, and works on macOS. Without it the other tools still work, but XSS cannot be proven.
+
+With `chrome: operator` (or `browser.chrome` in the settings) the browser tool drives your own Chrome instead, through the Interceptor context you have open. Its tabs stay in their own group, which moves into a background window of its own (`interceptor window new`) so nothing covers your tabs; every page is checked against the scope before a script or a captcha runs on it. Use it for a page the hidden browser cannot get through (a bot check, a captcha that never loads) and for the `captcha` tool when the widget is there. A sign-up worker solves a captcha with the `captcha` tool and tries the operator's Chrome before it gives up.
+
+## From OpenCode or Claude Code
+
+[`commands/pi-bughunt.md`](commands/pi-bughunt.md) is a `/pi-bughunt` command for both. Link it from a checkout of this repository:
+
+```bash
+ln -s "$PWD/commands/pi-bughunt.md" ~/.claude/commands/pi-bughunt.md
+```
+
+```bash
+ln -s "$PWD/commands/pi-bughunt.md" ~/.config/opencode/commands/pi-bughunt.md
+```
+
+Then `/pi-bughunt` lists your hunts, `/pi-bughunt status --hunt example` reads one, and `/pi-bughunt questions` shows what waits for you.
 
 ## Limits
 

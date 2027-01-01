@@ -110,7 +110,7 @@ export const EXTENSION_PATHS = [
 ];
 
 /** Tools for looking things up and for the browser, for workers and validators alike. */
-export const POWER_TOOLS = ["browser", "files", "skill", "codec", "inbox"];
+export const POWER_TOOLS = ["browser", "captcha", "mcp", "files", "skill", "codec", "inbox"];
 
 export function runDirFor(runId: number): string {
   return path.join(stateDir(), "runs", `run-${runId}`);
@@ -260,7 +260,7 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
   lines.push(`Goal: ${run.goal || "high/critical bug"}`);
   lines.push(`Target: ${run.target} — run #${run.id}, cell #${cell.id}`);
   lines.push(``, `# Brief (binding)`);
-  lines.push(briefText.slice(0, 14_000).trim());
+  lines.push(briefText.slice(0, 20_000).trim());
   lines.push(``, workerRules());
   lines.push(``, `# Your cell`);
   lines.push(`Host: ${cell.host}`);
@@ -286,8 +286,9 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
   lines.push(`- Start by checking the host/feature with 1 benign request through the http tool (GET / or the endpoint named in the feature).`);
   lines.push(`- Keep the whole check to <= ${cap} requests. Every exchange is saved automatically under the evidence directory; use save_evidence for any extra note or output.`);
   lines.push(
-    `- Look things up instead of guessing: skill (search for techniques, payloads and bypasses), files (endpoints, secrets and sinks in the pages and scripts you loaded), codec (encoding, hashes, JWT), inbox (mail of our own accounts). These send nothing to the target.`,
-    browserMissing() ? `- There is no browser here; use http.` : `- browser is a real Chrome for JavaScript pages, signed-in screens and XSS. It has its own cap of 40 requests, and uses the same cookies as http.`,
+    `- Look things up instead of guessing: skill (search for techniques, payloads and bypasses), files (endpoints, secrets and sinks in the pages and scripts you loaded), codec (encoding, hashes, JWT), inbox (mail of our own accounts; give the account name or any address of the operator's own mailbox, e.g. an alias with a +tag you signed up with). These send nothing to the target.`,
+    browserMissing() ? `- There is no browser here; use http.` : `- browser is a real Chrome for JavaScript pages, signed-in screens and XSS. It has its own cap of 40 requests, and uses the same cookies as http. With chrome: operator it is the operator's own real Chrome (Interceptor): use it when a page is behind a bot check such as a Cloudflare challenge that the hidden browser cannot pass — it is a normal browser, so the challenge passes and the page loads. A captcha widget on the page is solved with the captcha tool (2captcha: balance, detect, solve). Only when the operator's Chrome is not linked, or the check still refuses, record BLOCKED.`,
+    `- The mcp tool reaches the operator's own MCP servers: mcp {action: list} names them, mcp {action: tools, server} lists one server's tools, mcp {action: call, server, tool, arguments} runs one. Useful here: asm and autoar (AutoAR: duplicates, findings, coverage), h1-brain and sec-88 (the operator's notes and disclosed reports), shodan and tavily (OSINT), interceptor, patchright and browse (real browsers; in-scope URLs only), caido, google-workspace-bounty (operator's Gmail/Drive), temp-mail, tempnumber, sms1001, 2captcha, memory. Never submit or comment on a report through hackerone, bugcrowd or yeswehack: that is the operator's alone.`,
     `- Before CONFIRMED, call check_proof with your saved files. If it says NOT PROVEN, get the missing proof or lower the verdict.`,
   );
   lines.push(`- If the test needs credentials you were not given, do not guess or create accounts: record BLOCKED with the exact reason.`);
@@ -312,6 +313,8 @@ export interface RunCellContext {
   briefText?: string;
   timeoutMs?: number;
   promptOverride?: string;
+  /** Another job than testing one bug class: its prompt and tools. */
+  job?: { prompt: string; tools: string[] };
 }
 
 export interface RunCellOutcome {
@@ -356,7 +359,7 @@ export async function runCellWorker(ctx: RunCellContext, cell: CellRow): Promise
   fs.writeFileSync(scopeFile, JSON.stringify(workerScope, null, 2) + "\n", { mode: 0o600 });
 
   const briefText = ctx.briefText ?? (ctx.briefPath && fs.existsSync(ctx.briefPath) ? fs.readFileSync(ctx.briefPath, "utf8") : "(brief file not found)");
-  const prompt = ctx.promptOverride ?? buildWorkerPrompt(db, run, scope, cell, briefText);
+  const prompt = ctx.promptOverride ?? ctx.job?.prompt ?? buildWorkerPrompt(db, run, scope, cell, briefText);
   let workerName = `pi:${workerModel() ?? "default model"}`;
   startCell(db, cell.id, workerName, null);
 
@@ -374,7 +377,7 @@ export async function runCellWorker(ctx: RunCellContext, cell: CellRow): Promise
           prompt,
           timeoutMs: ctx.timeoutMs ?? Number(process.env.PI_BUGHUNT_CELL_TIMEOUT_MS || 10 * 60_000),
           thinkingLevel: ctx.promptOverride ? "off" : effortFor(allowanceOf(cell).script ? "script_worker" : "worker"),
-          tools: ctx.promptOverride ? undefined : ["read", "http", "scope_check", "save_evidence", "record_cell", "check_proof", ...POWER_TOOLS, ...allowedTools(cell)],
+          tools: ctx.promptOverride ? undefined : ctx.job ? ctx.job.tools : ["read", "http", "scope_check", "save_evidence", "record_cell", "check_proof", ...POWER_TOOLS, ...allowedTools(cell)],
           onEvent: (e) => {
             if (e.type !== "tool_execution_start") return;
             const t = e as unknown as { toolName?: string; args?: Record<string, unknown> };

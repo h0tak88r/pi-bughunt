@@ -236,7 +236,7 @@ export async function syncRun(db: DatabaseSync, run: RunRow, opts: { forceOutbox
   const auth = autoarAuth();
   const findings = listFindings(db, run.id).filter((f) => !isSynced(db, "finding", String(f.id)) && f.report_state !== "duplicate" && (f.validator_state === "passed" || f.validator_state === "downgraded"));
   const cells = listCells(db, run.id).filter(
-    (c) => !isSynced(db, "cell", String(c.id)) && (c.state === "done" || c.state === "failed") && Boolean(c.verdict),
+    (c) => !isSynced(db, "cell", String(c.id)) && c.cls !== "signup" && (c.state === "done" || c.state === "failed") && Boolean(c.verdict),
   );
 
   const findingPayload = (f: (typeof findings)[number]): Record<string, unknown> => {

@@ -1,6 +1,8 @@
 import fs from "node:fs";
+import { mailsTo } from "./mailbox.ts";
+import { settings } from "./settings.ts";
 
-/** Reads the mailbox of one of our own test accounts (temporary mail services). Read only. */
+/** Reads the mailbox of one of our own test accounts (temporary mail services, or the operator's own). Read only. */
 export interface Mail {
   at: string;
   from: string;
@@ -13,14 +15,34 @@ interface Box {
   email: string;
   provider: string;
   sid?: string;
+  alt?: string;
 }
 
 function boxOf(file: string, name: string): Box | undefined {
   const raw = JSON.parse(fs.readFileSync(file, "utf8"));
   const e = raw.accounts?.[name] ?? Object.entries(raw).find(([k]) => k.replace(/\W+/g, "_") === name)?.[1];
+  if (!e && typeof raw.base === "string" && raw.base !== file) return boxOf(raw.base, name);
   if (!e?.client_email) return undefined;
+  if (e.mailbox === "own") return { email: String(e.client_email), provider: "own", ...(e.alt_login ? { alt: String(e.alt_login) } : {}) };
   const provider = String(e.tempmail_provider ?? (e.tempmail_api_token ? "temp-mail.io" : ""));
   return provider ? { email: String(e.tempmail_email ?? e.client_email), provider, sid: e.tempmail_sid_token } : undefined;
+}
+
+/** An address of the operator's own mailbox, named directly instead of by account: signup.email with a tag, such as you+pb1234abcd@example.com, or one of signup.aliases. */
+function ownAddress(name: string): string | undefined {
+  const addr = name.trim().toLowerCase();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(addr)) return undefined;
+  const s = settings().signup ?? {};
+  const own = [s.email, s.fallback_email, ...(s.aliases ?? [])].filter((a): a is string => Boolean(a)).map((a) => a.toLowerCase());
+  if (own.includes(addr)) return addr;
+  const [local, domain] = addr.split("@");
+  for (const o of own) {
+    const [olo, odom] = o.split("@");
+    if (odom !== domain) continue;
+    const base = olo.split("+")[0];
+    if (local === base || local.startsWith(`${base}+`)) return addr;
+  }
+  return undefined;
 }
 
 function plain(body: string): { text: string; links: string[] } {
@@ -36,8 +58,14 @@ async function getJson(url: string): Promise<any> {
 }
 
 export async function readInbox(file: string | undefined, name: string, max = 5): Promise<Mail[]> {
-  const box = file ? boxOf(file, name) : undefined;
+  const own = ownAddress(name);
+  const box = (file ? boxOf(file, name) : undefined) ?? (own ? { email: own, provider: "own" } : undefined);
   if (!box) throw new Error(`account "${name}" has no mailbox we can read`);
+  if (box.provider === "own") {
+    const found = await mailsTo(box.email, max);
+    if (!found.length && box.alt) found.push(...(await mailsTo(box.alt, max)));
+    return found.map((m) => ({ at: m.at, from: m.from, subject: m.subject, ...plain(m.body) }));
+  }
   if (box.provider === "temp-mail.io") {
     const list = (await getJson(`https://api.internal.temp-mail.io/api/v3/email/${encodeURIComponent(box.email)}/messages`)) as any[];
     return list

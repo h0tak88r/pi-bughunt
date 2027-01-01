@@ -3,6 +3,7 @@ import tls from "node:tls";
 import type { DatabaseSync } from "node:sqlite";
 import { accountsForHost, loadAccounts } from "./accounts.ts";
 import { listCells, listHosts, parkCell, unparkCell, upsertFeature, upsertHost, type RunRow } from "./ledger.ts";
+import { SIGNUP, signupMissing, signupsLeft } from "./signup.ts";
 import { checkHost, type ScopeConfig } from "./scope.ts";
 
 /** Classes that need a session of ours to prove anything. */
@@ -36,10 +37,12 @@ function connects(host: string, port: number, plain: boolean, timeoutMs = 6000):
 export function parkHopeless(db: DatabaseSync, run: RunRow, scope: ScopeConfig): { parked: number; back: number } {
   let parked = 0;
   let back = 0;
+  const noSignup = signupMissing(run, scope) ?? (signupsLeft(db, run.id) ? "" : "enough hosts with accounts in this run");
   for (const c of listCells(db, run.id)) {
     if (c.state !== "queued" && c.state !== "parked") continue;
     let why = "";
-    if (NEEDS_ACCOUNT.has(c.cls) && !accountsForHost(scope.accounts_file, c.host).length) why = NO_ACCOUNT;
+    if (c.cls === SIGNUP && (noSignup || accountsForHost(scope.accounts_file, c.host).length)) why = noSignup || "this host has accounts";
+    else if (NEEDS_ACCOUNT.has(c.cls) && !accountsForHost(scope.accounts_file, c.host).length) why = NO_ACCOUNT;
     else if (DEAD.test(c.hint ?? "")) why = NO_BACKEND;
     else if (c.note?.startsWith(SILENT) && Date.now() - Date.parse(c.note.slice(SILENT.length)) < RETRY_MS) why = c.note;
     if (why && c.state === "queued") {

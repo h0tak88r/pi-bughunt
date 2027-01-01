@@ -14,7 +14,10 @@ import {
   type CellRow,
   type RunRow,
 } from "./ledger.ts";
+import { spawn } from "node:child_process";
 import { evidenceRootFor, runDirFor } from "./worker.ts";
+import { isRunStopped, liveLoop, runDir } from "./runs.ts";
+import { autoAnswer } from "./permissions.ts";
 
 function esc(v: unknown): string {
   return String(v ?? "")
@@ -260,6 +263,87 @@ export function createDashboardServer(db: DatabaseSync, run: RunRow): http.Serve
       if (method === "GET" && url.pathname === "/") {
         const filters = { state: url.searchParams.get("state") ?? "", host: url.searchParams.get("host") ?? "" };
         send(200, "text/html; charset=utf-8", renderHtml(db, run, filters));
+        return;
+      }
+      if ((method === "POST" || method === "GET") && url.pathname === "/api/answer-auto") {
+        // Permissions skip: every open question that only asks permission is answered yes at once.
+        const answered: number[] = [];
+        for (const b of listBlockers(db, run.id)) {
+          if (b.status === "closed" || b.status === "answered") continue;
+          const a = autoAnswer(b.question);
+          if (a && answerBlocker(db, b.id, a)) answered.push(b.id);
+        }
+        send(200, "application/json; charset=utf-8", JSON.stringify({ ok: true, answered }));
+        return;
+      }
+      if (method === "GET" && url.pathname === "/api/health") {
+        // Is anything actually working on this run? Questions alone do not show a dead loop.
+        const loop = liveLoop(run.id);
+        const cells = listCells(db, run.id);
+        const rounds = listRounds(db, run.id);
+        const times = [...cells.flatMap((c) => [c.started_at, c.ended_at]), ...rounds.map((r) => r.created_at)].filter((x): x is string => Boolean(x)).sort();
+        const out = {
+          now: new Date().toISOString(),
+          run: { id: run.id, target: run.target, status: run.status, stopped: isRunStopped(db, run.id) },
+          loop: { alive: Boolean(loop), pid: loop ?? null },
+          cells: { total: cells.length, running: cells.filter((c) => c.state === "running").length, queued: cells.filter((c) => c.state === "queued").length },
+          last_activity_at: times.at(-1) ?? null,
+          last_round_at: rounds.at(-1)?.created_at ?? null,
+          open_questions: listBlockers(db, run.id).filter((b) => b.status !== "closed" && b.status !== "answered").length,
+        };
+        send(200, "application/json; charset=utf-8", JSON.stringify(out, null, 2));
+        return;
+      }
+      if ((method === "POST" || method === "GET") && url.pathname === "/api/hunt/start") {
+        // Start the hunt loop again when nothing works on the run any more (the watch asks for this).
+        const pid = liveLoop(run.id);
+        if (pid) {
+          send(200, "application/json; charset=utf-8", JSON.stringify({ ok: true, started: false, reason: "a loop is already working on this run", pid }));
+          return;
+        }
+        if (isRunStopped(db, run.id)) {
+          send(200, "application/json; charset=utf-8", JSON.stringify({ ok: false, started: false, reason: "the run is stopped; only the operator starts it again" }));
+          return;
+        }
+        let root = path.resolve(import.meta.dirname, "..");
+        if (!fs.existsSync(path.join(root, "bin", "pi-bughunt.mjs"))) {
+          const entry = process.argv[1] ? path.resolve(path.dirname(process.argv[1]), "..") : "";
+          if (entry && fs.existsSync(path.join(entry, "bin", "pi-bughunt.mjs"))) root = entry;
+        }
+        const bin = path.join(root, "bin", "pi-bughunt.mjs");
+        const log = path.join(runDir(run.id), "loop.log");
+        let fd: number | undefined;
+        try {
+          fd = fs.openSync(log, "a");
+        } catch {
+          fd = undefined;
+        }
+        const child = spawn(process.execPath, [bin, "hunt", "--run", String(run.id)], {
+          cwd: root,
+          detached: true,
+          stdio: ["ignore", fd ?? "ignore", fd ?? "ignore"],
+          env: process.env,
+        });
+        child.unref();
+        if (fd !== undefined) try { fs.closeSync(fd); } catch { /* the child keeps its own */ }
+        send(200, "application/json; charset=utf-8", JSON.stringify({ ok: true, started: true, pid: child.pid, log }));
+        return;
+      }
+      if (method === "GET" && url.pathname === "/api/blockers") {
+        const only = url.searchParams.get("open") === "1";
+        const rows = listBlockers(db, run.id).filter((b) => !only || (b.status !== "closed" && b.status !== "answered"));
+        send(
+          200,
+          "application/json; charset=utf-8",
+          JSON.stringify(
+            {
+              run: { id: run.id, target: run.target, status: run.status },
+              blockers: rows.map((b) => ({ id: b.id, cell_id: b.cell_id, kind: b.kind, status: b.status ?? "open", question: b.question, answer: b.answer ?? "", created_at: b.created_at })),
+            },
+            null,
+            2,
+          ),
+        );
         return;
       }
       const m = /^\/api\/blockers\/(\d+)\/answer$/.exec(url.pathname);

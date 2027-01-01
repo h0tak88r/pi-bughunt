@@ -1,3 +1,4 @@
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -6,13 +7,16 @@ import { parseAsmCorpus, applyAsmPlan, previewAsmApply } from "./asmrecon.ts";
 import { syncRun } from "./autoar.ts";
 import { runBrowserChecks, runSafetyChecks } from "./checks.ts";
 import { runNewChecks } from "./newchecks.ts";
+import { runSignupChecks } from "./signupchecks.ts";
 import { dreamDue } from "./cli.ts";
 import { createDashboardServer } from "./dashboard.ts";
 import { addDupRule, listDupRules, matchDupRule, reconcileDuplicates, removeDupRule } from "./dedup.ts";
-import { addBlocker, addFinding, createRun, finishCell, getBlocker, getCell, getRun, insertCells, insertDreamCells, listCells, listFeatures, listFindings, listHosts, openDb } from "./ledger.ts";
+import { allHunts, configFiles, findHunt, withConfig } from "./hunts.ts";
+import { addBlocker, addFinding, createRun, finishCell, getBlocker, getCell, getRun, insertCells, insertDreamCells, listCells, listFeatures, listFindings, listHosts, openDb, updateRunStatus } from "./ledger.ts";
 import { notify } from "./notify.ts";
 import { boardText } from "./planner.ts";
 import { runPool } from "./pool.ts";
+import { runDir, runState } from "./runs.ts";
 import { reconRootsFromScope } from "./recon.ts";
 import { checkHost, currentCellContext, currentDbPath, evidenceDirFor, isWorkerMode, loadScope, reserveRequest, resetCounters, runWithCellContext, stateDir, type ScopeConfig } from "./scope.ts";
 import { settings } from "./settings.ts";
@@ -285,6 +289,7 @@ export async function runSelftest(opts: { offline?: boolean; verbose?: boolean; 
   }
   if (part("safety")) for (const c of await runSafetyChecks()) add(c.name, c.ok, c.detail);
   if (part("scripts")) for (const c of await runNewChecks()) add(c.name, c.ok, c.detail);
+  if (part("signup")) for (const c of await runSignupChecks()) add(c.name, c.ok, c.detail);
   if (part("browser")) for (const c of await runBrowserChecks()) add(c.name, c.ok, c.detail);
   if (part("run")) {
 
@@ -334,6 +339,123 @@ export async function runSelftest(opts: { offline?: boolean; verbose?: boolean; 
         board.includes("Known duplicate classes") &&
         board.includes("REF 1001");
       return { ok, detail: `dup=${dup} queued=${queued} ids=${ids.join(",")} boardDup=${board.includes("Known duplicate classes")}` };
+    });
+
+    await attempt("a stopped run whose process still works is stopping, not hunting", () => {
+      const id = createRun(tdb, { target: "state", program: "state", goal: "state", brief_path: "" });
+      const lock = path.join(runDir(id), "loop.pid");
+      fs.mkdirSync(path.dirname(lock), { recursive: true });
+      const seen: string[] = [runState(tdb, id)];
+      // The parent process stands for a loop that works: it is alive and it is not this process.
+      fs.writeFileSync(lock, String(process.ppid));
+      seen.push(runState(tdb, id));
+      updateRunStatus(tdb, id, "stopped", true);
+      seen.push(runState(tdb, id));
+      fs.rmSync(lock);
+      seen.push(runState(tdb, id));
+      tdb.prepare("DELETE FROM runs WHERE id = ?").run(id);
+      seen.push(runState(tdb, id));
+      return { ok: seen.join() === "idle,hunting,stopping,stopped,stopped", detail: seen.join() };
+    });
+
+    await attempt("the list of hunts holds the runs of every config, each with its own settings", () => {
+      const dir = path.join(tmp, "hunts");
+      const env = { c: process.env.PI_BUGHUNT_CONFIG, s: process.env.PI_BUGHUNT_STATE_DIR, d: process.env.PI_BUGHUNT_DB };
+      fs.mkdirSync(dir, { recursive: true });
+      const put = (name: string, v: unknown) => fs.writeFileSync(path.join(dir, name), JSON.stringify(v));
+      try {
+        delete process.env.PI_BUGHUNT_STATE_DIR;
+        delete process.env.PI_BUGHUNT_DB;
+        put("config.json", { state_dir: path.join(dir, "a"), header: { name: "X-A", value: "a" } });
+        put("other.json", { state_dir: path.join(dir, "b"), header: { name: "X-B", value: "b" } });
+        put("shared.json", { state_dir: path.join(dir, "b") });
+        put("notes.json", { hello: 1 });
+        process.env.PI_BUGHUNT_CONFIG = path.join(dir, "config.json");
+        for (const [name, target] of [["config.json", "first"], ["other.json", "second"]])
+          withConfig(path.join(dir, name), () => {
+            const db = openDb();
+            createRun(db, { target, program: target, goal: "", brief_path: "" });
+            db.close();
+          });
+        const all = allHunts();
+        const headers = all.map((h) => `${h.run.target}:${h.run.id}:${withConfig(h.config, () => settings().header?.name)}`).sort().join();
+        const same = process.env.PI_BUGHUNT_CONFIG === path.join(dir, "config.json");
+        const found = ["1", "2", "sec", "3"].map((x) => findHunt(all, x)?.run.target ?? "-").join();
+        return { ok: headers === "first:1:X-A,second:1:X-B" && found === "first,second,second,-" && same && configFiles().length === 3, detail: `${headers} ${found}` };
+      } finally {
+        for (const [k, v] of [["PI_BUGHUNT_CONFIG", env.c], ["PI_BUGHUNT_STATE_DIR", env.s], ["PI_BUGHUNT_DB", env.d]] as const) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+      }
+    });
+
+    await attempt("--hunt reaches a hunt of another config, and cut off checks go back in the queue", () => {
+      const dir = path.join(tmp, "cli");
+      fs.mkdirSync(dir, { recursive: true });
+      const env: NodeJS.ProcessEnv = { ...process.env, PI_BUGHUNT_CONFIG: path.join(dir, "config.json") };
+      delete env.PI_BUGHUNT_STATE_DIR;
+      delete env.PI_BUGHUNT_DB;
+      const old = { s: process.env.PI_BUGHUNT_STATE_DIR, d: process.env.PI_BUGHUNT_DB };
+      delete process.env.PI_BUGHUNT_STATE_DIR;
+      delete process.env.PI_BUGHUNT_DB;
+      let cell = 0;
+      try {
+        for (const [name, target] of [["config.json", "first"], ["other.json", "second"]]) {
+          const file = path.join(dir, name);
+          fs.writeFileSync(file, JSON.stringify({ state_dir: path.join(dir, target) }));
+          withConfig(file, () => {
+            const db = openDb();
+            const run = createRun(db, { target, program: target, goal: "", brief_path: "" });
+            addBlocker(db, { run_id: run, kind: "operator", question: `May we test ${target}?` });
+            cell = insertCells(db, run, [{ host: "app.example.test", feature: "root", cls: "xss" }])[0];
+            db.prepare("UPDATE cells SET state = 'running' WHERE id = ?").run(cell);
+            db.close();
+          });
+        }
+      } finally {
+        if (old.s !== undefined) process.env.PI_BUGHUNT_STATE_DIR = old.s;
+        if (old.d !== undefined) process.env.PI_BUGHUNT_DB = old.d;
+      }
+      const cli = (...args: string[]) => {
+        const r = spawnSync(process.execPath, ["--no-warnings", path.join(import.meta.dirname, "..", "bin", "pi-bughunt.mjs"), ...args], { env, encoding: "utf8", timeout: 30_000 });
+        return `${r.stdout}${r.stderr}`;
+      };
+      const before = cli("questions");
+      const answered = cli("answer", "1", "yes", "--hunt", "second");
+      const after = cli("questions");
+      const stopped = cli("stop", "--hunt", "2");
+      const wrong = cli("status", "--hunt", "nobody");
+      const ok =
+        before.includes("May we test first?") && before.includes("May we test second?") && before.includes("--hunt 2") &&
+        answered.includes("ANSWER saved") && after.includes("first?") && !after.includes("second?") &&
+        stopped.includes("target=second; running cells reset to queued: 1") && wrong.includes('no hunt "nobody"');
+      return { ok, detail: ok ? "" : [before, answered, after, stopped, wrong].join(" | ").slice(0, 600) };
+    });
+
+    await attempt("a command that used an MCP server ends by itself", async () => {
+      // The server starts a helper that shares its output and ignores a polite stop, as npx and browser servers do.
+      const dir = path.join(tmp, "mcp-exit");
+      fs.mkdirSync(dir, { recursive: true });
+      const helper = "process.on('SIGTERM',()=>{});setTimeout(()=>process.exit(),20000)";
+      fs.writeFileSync(path.join(dir, "server.cjs"), `require("node:child_process").spawn(process.execPath,["-e",${JSON.stringify(helper)}],{stdio:"inherit"});
+require("node:readline").createInterface({input:process.stdin}).on("line",(l)=>{const m=JSON.parse(l);if(m.id!==undefined)console.log(JSON.stringify({jsonrpc:"2.0",id:m.id,result:m.method==="tools/list"?{tools:[{name:"ping"}]}:{}}))});setTimeout(()=>process.exit(),20000);`);
+      fs.writeFileSync(path.join(dir, "servers.json"), JSON.stringify({ mcpServers: { selftestserver: { command: process.execPath, args: [path.join(dir, "server.cjs")] } } }));
+      fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ state_dir: path.join(dir, "state"), mcp: { files: [path.join(dir, "servers.json")], allow: ["selftestserver"] } }));
+      const src = import.meta.dirname;
+      const code = `const {install}=await import(${JSON.stringify(path.join(src, "node-hooks.mjs"))});process.env.PI_BUGHUNT_PI_DIR=install();const {mcpTools}=await import(${JSON.stringify(path.join(src, "mcp.ts"))});const {start}=await import(${JSON.stringify(path.join(src, "cli.ts"))});console.log("tools",(await mcpTools("selftestserver")).length);await start(["help"]);`;
+      const child = spawn(process.execPath, ["--no-warnings", "--input-type=module", "-e", code], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, PI_BUGHUNT_CONFIG: path.join(dir, "config.json") } });
+      let out = "";
+      child.stdout.on("data", (d) => (out += d));
+      child.stderr.on("data", (d) => (out += d));
+      const began = Date.now();
+      const ended = await new Promise<boolean>((resolve) => {
+        const t = setTimeout(() => (child.kill("SIGKILL"), resolve(false)), 12_000);
+        child.once("exit", () => (clearTimeout(t), resolve(true)));
+      });
+      child.stdout.destroy();
+      child.stderr.destroy();
+      return { ok: ended && out.includes("tools 1") && child.exitCode === 0, detail: `ended=${ended} code=${child.exitCode} ms=${Date.now() - began} ${out.includes("tools 1") ? "" : out.slice(0, 200)}` };
     });
 
     await attempt("dedup add/rm rule + reconcile marks finding duplicate and cell dup", async () => {
