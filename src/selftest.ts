@@ -350,12 +350,14 @@ export async function runSelftest(opts: { offline?: boolean; verbose?: boolean; 
       const junk = upsertFeature(tdb, id, { host: "web.example.test", name: "url /manifest.json", endpoint: "/manifest.json", method: "GET" });
       const shown = new Shown();
       shown.addText(`fetch("/v1/orders/{id}")`);
+      shown.add("api.example.test", "/v0/orders/0");
+      const ids = shown.has("api.example.test", "/v0/orders/{id}") && !shown.has("web.example.test", "/v0/orders/{id}") && !shown.has("api.example.test", "/v0/users/{id}");
       const page = (host: string, endpoint: string) => ({ host, name: "orders API", endpoint, method: "GET", kind: "json-api", classes: ["idor"], why: "takes an id" });
       const r = applyRecon(tdb, id, sc, { pages: [page("api.example.test", "/v1/orders/{id}"), page("api.example.test", "/made/up"), page("evil.test", "/v1/orders/{id}"), page("dead.example.test", "/v1/orders/{id}")], junk: [junk] }, shown);
       const cells = buildMatrix(listHosts(tdb, id), listFeatures(tdb, id));
       tdb.prepare("DELETE FROM runs WHERE id = ?").run(id);
       const got = cells.map((c) => `${c.host} ${c.cls}`).join();
-      return { ok: r.kept === 1 && r.junk === 1 && r.dropped.length === 3 && got === "api.example.test idor", detail: `${JSON.stringify(r)} ${got}` };
+      return { ok: ids && r.kept === 1 && r.junk === 1 && r.dropped.length === 3 && got === "api.example.test idor", detail: `${JSON.stringify(r)} ${got}` };
     });
 
     await attempt("a stopped run whose process still works is stopping, not hunting", () => {

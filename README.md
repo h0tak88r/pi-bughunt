@@ -189,7 +189,7 @@ Two accounts of your own are needed for most access control bugs. Put them in a 
 | `discord_webhook` | messages about questions and findings |
 | `state_dir` | where the ledger and evidence are kept (default `~/.local/state/pi-bughunt`) |
 
-Recon uses AutoAR when it is set, else subfinder and its friends when they are installed, else one request to each host you name. Then the recon agent looks at the result: it searches AutoAR (read only), runs a recon tool or opens a page where data is thin, chooses the pages worth a check with the bug classes that fit, and leaves static files out. Code checks the scope of every host it names and throws away any page that no tool showed. `pi-bughunt recon --no-agent` leaves it out.
+Recon uses AutoAR when it is set, else subfinder and its friends when they are installed, else one request to each host you name. Then the recon agent looks at the result: it searches AutoAR (read only), runs a recon tool or opens a page where data is thin, tries a few reading requests of its own (at most 40), passes on what was odd, chooses the pages worth a check with the bug classes that fit, and leaves static files out. Code checks the scope of every host it names and throws away any page that no tool showed. `pi-bughunt recon --no-agent` leaves it out.
 
 The `browser` tool needs [Interceptor](https://github.com/Hacker-Valley-Media/Interceptor) and Chrome for Testing, and works on macOS. Without it the other tools still work, but XSS cannot be proven.
 

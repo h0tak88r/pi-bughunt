@@ -24,14 +24,21 @@ const TOOL_CAP = 20;
 const KINDS = ["login", "sso", "json-api", "graphql", "admin", "upload", "payment", "account", "app"];
 const CLASSES: string[] = BUG_CLASSES.map((c) => c.id);
 
-const SYSTEM = `You are the recon agent of an authorized bug bounty hunt. Plain code has already collected hosts and pages. You find what is missing and choose what the testers should look at. You do not test for bugs.
+const SYSTEM = `You are the recon agent of an authorized bug bounty hunt. Plain code has already collected hosts and pages. You find what is missing, poke at what looks interesting, and choose what the testers should look at.
 
 Work like this:
 1. ledger: see what is known. Look at every live host once.
 2. autoar (when available): search its recon data first; it costs the target nothing. Ask for endpoints, js and live hosts of each domain.
 3. tool: run subfinder, httpx, katana or waybackurls only where data is thin.
-4. page: open the main page and the main scripts of the interesting hosts. Scripts name the real API hosts and routes. Do not open routes that take an object id or do something; naming them is enough.
-5. answer, once, as your last action.
+4. page: open the main page and the main scripts of the interesting hosts. Scripts name the real API hosts and routes.
+5. Be curious: spend about half of your pages on experiments a scanner would not think of. Ideas:
+   - call an API route from a script without a session, and compare its answer with a neighbour route: one that answers 200 or 400 where the others say 401 is a clue
+   - older or sibling versions and names (/v1 next to /v3, /internal, /mobile, /partner), the same route on another host of the program
+   - API descriptions and source maps (/swagger.json, /openapi.json, /graphql, main.js.map), robots.txt, /.well-known/
+   - one odd header or path form on a refused route (X-Forwarded-Host, X-Original-URL, a trailing slash or ;, another Accept), next to the plain request
+   - put two facts together: a route named on one host and served by another, a role or feature flag in a script that no page shows
+   Only read: no request that changes, sends or deletes anything, also not by GET. No lists of guesses: a few good ones, each for a reason. Use ids 0, 1 or made-up ones, and stop at the first record of someone else's data.
+6. answer, once, as your last action. You prove nothing here: put what you tried and what was odd in "why", so a tester can go on from there. Say it as you saw it, and do not call it a bug.
 
 Choose pages a program pays High or Critical for: sign-in and account handling, APIs that take object ids, admin and partner panels, payment, uploads, imports and webhooks, GraphQL. An API route belongs to the host that serves it, not to the page whose script names it. Give each page 1 to 3 bug classes that fit it.
 Mark as junk: static files (manifest, icons, fonts, style sheets, build chunks), error pages, parked hosts, and repeats of one page.
@@ -59,7 +66,7 @@ export const RECON_SCHEMA: Record<string, unknown> = {
           method: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE"] },
           kind: { type: "string", enum: KINDS },
           classes: { type: "array", minItems: 1, maxItems: 3, items: { type: "string", enum: CLASSES } },
-          why: { type: "string", description: "one sentence: what a tool showed that makes it worth a check" },
+          why: { type: "string", description: "one to three sentences: what a tool showed, what you tried, what was odd" },
         },
       },
     },
@@ -106,7 +113,17 @@ export class Shown {
     for (const m of text.matchAll(/["'`](\/?[a-zA-Z0-9_][\w./:{}$-]{2,180})["'`?]/g)) if (m[1].includes("/")) this.named.add(cleanPath(m[1].startsWith("/") ? m[1] : `/${m[1]}`));
   }
   has(host: string, p: string): boolean {
-    return this.pairs.has(`${host.toLowerCase()}|${cleanPath(p)}`) || this.named.has(cleanPath(p));
+    const want = cleanPath(p);
+    if (this.pairs.has(`${host.toLowerCase()}|${want}`) || this.named.has(want)) return true;
+    // "/orders/{id}" stands for the "/orders/0" it opened; the fixed parts must still be the same.
+    const parts = want.split("/");
+    const open = (s: string) => /^(?:\{[^}]*\}|:\w+)$/.test(s);
+    if (!parts.some(open) || parts.every((s) => !s || open(s))) return false;
+    return [...this.pairs].some((k) => {
+      const [h, seen] = k.split("|");
+      const have = seen.split("/");
+      return h === host.toLowerCase() && have.length === parts.length && parts.every((s, i) => (open(s) ? have[i] !== "" : s === have[i]));
+    });
   }
 }
 
@@ -125,7 +142,7 @@ export function applyRecon(db: DatabaseSync, runId: number, scope: ScopeConfig, 
       continue;
     }
     const have = listFeatures(db, runId, host).find((f) => cleanPath(f.endpoint ?? "/") === endpoint && (f.method ?? "GET") === p.method && !picked.has(f.id));
-    const about = `${p.name}: ${p.why}`.replace(/\s+/g, " ").slice(0, 400);
+    const about = `${p.name}: ${p.why}`.replace(/\s+/g, " ").slice(0, 700);
     const id = have?.id ?? upsertFeature(db, runId, { host, name: `${p.name.replace(/\s+/g, " ").slice(0, 60)} ${endpoint}`.slice(0, 80), endpoint, method: p.method, auth: "unknown", about });
     rankFeature(db, id, { kind: p.kind, classes: p.classes, rank: kept + 1, skip: null, about });
     picked.add(id);
@@ -200,12 +217,14 @@ export async function smartRecon(db: DatabaseSync, run: RunRow, scope: ScopeConf
       const rows = a.list === "hosts" ? listHosts(db, run.id).map((h) => `${h.host} | ${h.status} | ${h.tech ?? "-"} | ${(h.notes ?? "").slice(0, 160)}`) : listFeatures(db, run.id, a.host ? String(a.host).toLowerCase() : undefined).map((f) => (shown.add(f.host, f.endpoint ?? "/"), featureLine(f)));
       return `${rows.slice(from, from + 150).join("\n") || "nothing"}\n${rows.length} rows${rows.length > from + 150 ? `; go on with offset ${from + 150}` : ""}`;
     }),
-    tool("page", `Send one GET to a page or script of a host in scope. At most ${PAGE_CAP} in all, 2 seconds apart per host.`, { url: str }, ["url"], async (a) => {
-      note("page", String(a.url).slice(0, 120));
-      const r = await runWithCellContext(cellCtx, () => sendRequest({ url: String(a.url), timeout_ms: 15_000 }, evidenceDir));
+    tool("page", `Send one reading request to a host in scope: GET, or HEAD or OPTIONS, with extra headers if you like. At most ${PAGE_CAP} in all, 2 seconds apart per host.`, { url: str, method: { type: "string", enum: ["GET", "HEAD", "OPTIONS"] }, headers: { type: "object", additionalProperties: str } }, ["url"], async (a) => {
+      const method = ["HEAD", "OPTIONS"].includes(a.method) ? a.method : "GET";
+      note("page", `${method === "GET" ? "" : `${method} `}${String(a.url).slice(0, 120)}${a.headers && Object.keys(a.headers).length ? ` with ${Object.keys(a.headers).join(", ").slice(0, 80)}` : ""}`);
+      const r = await runWithCellContext(cellCtx, () => sendRequest({ url: String(a.url), method, headers: a.headers ?? {}, timeout_ms: 15_000 }, evidenceDir));
       if (!r.ok) return r.text.slice(0, 500);
       const u = new URL(String(a.url));
-      shown.add(u.hostname, u.pathname);
+      // A path that is not there was only a guess.
+      if (r.status !== 404) shown.add(u.hostname, u.pathname);
       shown.addText(r.body);
       if (r.status < 500) noteHost(u.hostname.toLowerCase(), inferTech(`${JSON.stringify(r.headers)}\n${r.body.slice(0, 60_000)}`), "");
       const found = [...new Set([...r.body.matchAll(/(?:https?:\/\/[^\s"'`<>\\)]{4,160})|["'`](\/[a-zA-Z0-9_][\w./:{}$-]{2,140})["'`?]/g)].map((m) => m[1] ?? m[0]))].filter((x) => !/\.(?:png|svg|jpe?g|css|woff2?|ico|gif|webp)$/i.test(x));
