@@ -41,6 +41,10 @@ const NOT_AN_OBJECT = /client_?id|^tab_?id$|^flow_?id$|^interaction_?id$|^execut
 /** What a shop sells is nobody's object: putting it in our own cart or on our own bill changes only ours. */
 const CATALOGUE = /(?:^|[_\-.])(?:products?|stores?|skus?|variants?|categor(?:y|ies)|branch(?:es)?|famil(?:y|ies))(?:[_-]?ids?|[_-]?uuids?)?$|^(?:product|store|sku|variant|category|branch|family)(?:Id|ID|Ids|IDs|Uuid|UUID|UUIDs)$/;
 const OWN_BASKET = /\/(?:carts?|cart[_-]?items?|baskets?|checkout|wish-?_?lists?|favou?rites?|orders?(?:\/v\d+)?\/(?:review|preview|estimate)|coupons?(?:\/v\d+)?\/validate)(?:\/|$)/i;
+const ENDS_SESSION = /(?:^|[/_-])(?:log[_-]?(?:out|off)|sign[_-]?(?:out|off)|refresh[_-]?tokens?|revoke\w*|deactivate\w*)(?=$|[/_-])/i;
+/** Costs money or goods, or lands on somebody's desk. The last word of the address, ids and versions left out. */
+const SPENDS = /^(?:orders?|place-?_?orders?|confirm-?_?orders?|create-?_?orders?|checkout|pay|pay[_-][\w-]+|payments?|purchases?|buy|subscribe|renew|withdraw\w*|transfers?|top-?_?ups?|recharge|charge|donate|tips?|book|bookings?|reservations?)$/i;
+const REACHES_PEOPLE = /^(?:tickets?|contact(?:-?us)?|support|complaints?|feedbacks?|(?:customer[_-])?suggestions?|enquir(?:y|ies)|inquir(?:y|ies)|applications?|apply|call-?me|callbacks?)$|(?:tickets?|chats?|conversations?)\/(?:batch|create|new|start|messages?)$/i;
 const CHANGE_WORD = /^(?:delete|remove|save|submit|send|resend|release|execute|create|update|insert|add|set|reset|purge|approve|reject|disable|enable|invite|assign|import|upload|move|merge|cancel|revoke)/i;
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
 const SAFE_EMAIL = /@(?:example\.(?:com|org|net)|[\w.-]+\.(?:invalid|test|example))$/i;
@@ -217,6 +221,19 @@ export function checkSafety(req: SafetyRequest, scope: ScopeConfig | null, accou
     if (/phone|mobile|msisdn|imei/i.test(r.key) && r.value.replace(/\D/g, "").length >= 7 && !own.has(r.value.trim().toLowerCase())) {
       return deny(`the number in "${r.key}" is not one of our test numbers`);
     }
+  }
+
+  // Every check uses the same pasted sessions: a logout or a fresh token ends them for all.
+  const path_ = decode(new URL(req.url).pathname);
+  if (accounts.find((a) => a.name === req.account)?.session) {
+    if (ENDS_SESSION.test(path_)) return deny("this ends or renews the session that all checks share; test it only with a session made for it");
+    if (req.method.toUpperCase() === "DELETE" && /\/(?:users?|accounts?|profiles?|customers?)\/(?:me|self|[\w-]+)\/?$/i.test(path_) && !refs.some((r) => !isOurs(r, host, accounts))) return deny("this would delete our own account");
+  }
+
+  // Signed in at a production host, an order is delivered and a ticket is read by somebody.
+  if (req.account && production && scope?.may?.real !== true && !/^(?:GET|HEAD|OPTIONS|DELETE)$/i.test(req.method)) {
+    const words = path_.split("/").filter((s) => s && !/^(?:v\d+|-?\d+|[0-9a-f-]{24,})$/i.test(s));
+    if (SPENDS.test(words.at(-1) ?? "") || REACHES_PEOPLE.test(words.at(-1) ?? "") || REACHES_PEOPLE.test(words.slice(-2).join("/"))) return deny("this can place a real order, spend money or reach a person; only the operator allows that. A preview, a review or a validation of it is fine");
   }
 
   const approved = new Set((scope?.approved ?? []).filter((a) => hostMatches(host, a.host)).flatMap((a) => a.ids.map(String)));

@@ -108,6 +108,7 @@ pi-bughunt runs                        # ends with the list of all hunts
 pi-bughunt status --hunt example
 pi-bughunt questions                   # every open question of every hunt, in full
 pi-bughunt answer 8 "yes" --hunt example
+pi-bughunt routes app.apk --hunt example   # what a signed-in user can do, read from the app
 pi-bughunt chat 59 --hunt example      # what the worker of check 59 said and did
 pi-bughunt say 59 "look at /export too" --hunt example   # or: say planner "..."
 pi-bughunt stop --hunt example
@@ -170,6 +171,7 @@ The sandbox is `sandbox-exec` on macOS and `bwrap` (bubblewrap) on Linux. Withou
 ## Rules in code
 
 - **Scope:** every request, redirect and page script is checked against the scope. Unknown hosts are refused.
+- **Real orders, payments, people:** placing an order, paying, subscribing, and writing to support are refused in code with your accounts on production hosts. Previews and validations are fine. `pi-bughunt scope --real on` allows them for a run. A logout or a token refresh that would end the session all checks share is refused too.
 - **What you rule out:** an answer such as "do not call /admin/request" blocks that address and everything below it for every check, at once. With a condition ("unless ...", "without ...") it is only shown to the workers, and you are told so. `pi-bughunt forbid /path` adds one by hand, `forbid rm 2` takes one back. In your own Chrome only the addresses that are opened are checked, not what a page calls by itself.
 - **Pace:** one request at a time per host, 2 seconds apart, shared by all workers. Only a race test that you allowed sends copies together. After two failures in a row the host is left alone for 30 minutes.
 - **Other people's data:** at most 3 real ids that are not yours per check, and nothing that is not yours is changed.

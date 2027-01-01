@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { evidenceDirFor, checkHost, checkUrl, isWorkerMode, loadScope, normalizeHost, withCwdCellContext } from "../src/scope.ts";
@@ -50,9 +51,15 @@ async function scopeGuardToolCall(event: { toolName: string; input?: Record<stri
     if (tool === "read") {
       const p = typeof input.path === "string" ? input.path : "";
       const resolved = path.resolve(ctx.cwd, p);
-      // Its own evidence is its own work: the saved exchanges with every header.
-      if (worker && !isInside(ctx.cwd, resolved) && !isInside(evidenceDirFor(), resolved)) {
-        return { block: true, reason: `scope-guard: read outside the task workspace (${ctx.cwd}) and its evidence folder is denied` };
+      // A worker builds on what the other checks of its run saved. A validator sees only its own work: it starts from zero.
+      const own = evidenceDirFor();
+      const shelf = path.basename(own).startsWith("cell-") ? path.dirname(own) : own;
+      if (worker && !isInside(ctx.cwd, resolved) && !isInside(shelf, resolved)) {
+        return { block: true, reason: `scope-guard: read outside the task workspace (${ctx.cwd}) and the evidence of this run is denied` };
+      }
+      if (worker && fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+        const names = fs.readdirSync(resolved).sort();
+        return { block: true, reason: `${resolved} is a folder with ${names.length} entries: ${names.slice(0, 80).join(", ")}${names.length > 80 ? ", …" : ""}. Read one of them by its full path` };
       }
       return;
     }

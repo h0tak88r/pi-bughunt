@@ -131,6 +131,16 @@ export async function runChatChecks(): Promise<Check[]> {
     return (r.asks.length === 3 && said(r.asks[2]).includes("stopped without your final answer") && r.outcome.verdict === "partial" && r.outcome.state === "done") || JSON.stringify({ n: r.asks.length, o: r.outcome });
   });
 
+  await check("a worker reads the evidence of its run and folders by name, and nothing else", async () => {
+    const reader = insertCells(db, run.id, [{ host: "a.example.test", feature: "reader", cls: "idor" }])[0];
+    const shelf = path.join(tmp, "state", "evidence", `run-${run.id}`, "cell-999");
+    fs.mkdirSync(shelf, { recursive: true });
+    fs.writeFileSync(path.join(shelf, "note.txt"), "FROM-ANOTHER-CHECK");
+    const r = await work(reader, [() => ({ tool: ["read", { path: path.join(shelf, "note.txt") }] }), () => ({ tool: ["read", { path: shelf }] }), () => ({ tool: ["read", { path: cfg }] }), () => ({ text: "VERDICT: BLOCKED\nSUMMARY: x" })]);
+    const answers = r.asks[3].messages.filter((m) => m.role === "tool").map((m) => JSON.stringify(m.content));
+    return (answers.length === 3 && answers[0].includes("FROM-ANOTHER-CHECK") && answers[1].includes("note.txt") && answers[2].includes("is denied")) || JSON.stringify(answers).slice(0, 900);
+  });
+
   await check("the planner reads what you write, and open questions stand at the end of its chat", async () => {
     const one = addBlocker(db, { run_id: run.id, question: "QUESTION-ONE" });
     addBlocker(db, { run_id: run.id, question: "QUESTION-TWO" });

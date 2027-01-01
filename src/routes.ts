@@ -1,4 +1,6 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { accountsForHost, loadAccounts } from "./accounts.ts";
@@ -23,11 +25,11 @@ export function isStaticFile(f: Pick<FeatureRow, "name" | "endpoint">): boolean 
 }
 
 const QUOTED = /["'`]((?:https?:\/\/[\w.-]+(?::\d+)?)?\/[A-Za-z0-9_\-./${}:()]*)["'`?]/g;
-const API = /^\/(?:api|rest|graphql|v\d+|[a-z0-9-]+-(?:service|api))(?:\/|$)/i;
+const API = /^\/(?:api|rest|graphql|v\d+|[a-z0-9-]+-(?:service|api)|[a-z0-9-]+\/api)(?:\/|$)/i;
 /** Routes of payment providers that applications call from their own scripts (Paymob): never the target's. */
 const PROVIDER = /^\/api\/(?:acceptance|ecommerce\/orders)\//i;
-const MONEY = /(?:^|[/_-])(?:orders?|carts?|basket|checkout|payments?|cards?|wallets?|coupons?|promo\w*|vouchers?|gifts?|referr?al\w*|loyalty|points|credits?|subscriptions?|invoices?|refunds?|tips?|bookings?|withdraw\w*|transfers?)(?=$|[/_\s-])/i;
-const PERSON = /(?:^|[/_-])(?:users?|accounts?|profiles?|address(?:es)?|customers?|members?|notifications?|messages?|documents?|files?|tickets?|favou?rites?|history)(?=$|[/_\s-])/i;
+const MONEY = /(?:^|[/_-])(?:orders?|carts?|basket|checkout|payments?|cards?|wallets?|coupons?|promos?|promo[_-]?codes?|vouchers?|gifts?|referr?al\w*|loyalty[\w-]*|points|credits?|subscriptions?|invoices?|refunds?|tips?|bookings?|withdraw\w*|transfers?|balances?)(?=$|[/_\s-])/i;
+const PERSON = /(?:^|[/_-])(?:users?|accounts?|profiles?|address(?:es)?|customers?|members?|notifications?|messages?|documents?|files?|tickets?|favou?rites?|history|chats?|conversations?|receivers?|recipients?|lists?|devices?|uploads?|instructions?|activity)(?=$|[/_\s-])/i;
 const STAFF = /(?:^|[/_-])(?:admins?|managers?|internal|staff|employees?|roles?|permissions?)(?=$|[/_\s-])/i;
 
 export interface RouteGroup {
@@ -46,25 +48,146 @@ export function routesIn(script: string, ours: (host: string) => boolean = () =>
     if (!API.test(raw) || STATIC.test(raw) || PROVIDER.test(raw)) continue;
     routes.add(raw.replace(/\$\{[^}]*\}|:[A-Za-z]\w*/g, "{id}").replace(/(.)\/+$/, "$1"));
   }
-  const groups = new Map<string, string[]>();
-  for (const r of [...routes].sort()) {
-    const parts = r.split("/").filter((s) => s && !/^(?:api|rest|v\d+|\{id\})$/i.test(s) && !/-(?:service|api)$/i.test(s));
-    // cart and cart_items, payment/cards: the same thing for a tester.
-    const word = (parts[0] ?? "").toLowerCase().split(/[_-]/)[0];
-    if (!word) continue;
-    groups.set(word, [...(groups.get(word) ?? []), r]);
-  }
   const hosts = [...new Set([...script.matchAll(/https?:\/\/([a-z0-9.-]+\.[a-z]{2,})/gi)].map((m) => m[1].toLowerCase()))];
-  return { groups: [...groups].map(([name, list]) => ({ name, routes: list })), hosts };
+  return { groups: groupRoutes([...routes]), hosts };
+}
+
+function groupRoutes(routes: string[]): RouteGroup[] {
+  const groups = new Map<string, string[]>();
+  for (const r of [...new Set(routes)].sort()) {
+    // What stands before /api names a service, not a thing.
+    const parts = r.replace(/^\/[a-z0-9-]+(?=\/api\/)/i, "").split("/").filter((s) => s && !/^(?:api|rest|v\d+|\{id\})$/i.test(s) && !/-(?:service|api)$/i.test(s));
+    // cart and cart_items: the same thing for a tester.
+    const word = (parts[0] ?? "").toLowerCase().replace(/[_-]items?$/, "");
+    if (word) groups.set(word, [...(groups.get(word) ?? []), r]);
+  }
+  return [...groups].map(([name, list]) => ({ name, routes: list }));
+}
+
+const APP_FILE = /\.(?:apk|xapk|apks|apkm|ipa)$/i;
+const ROUTE_LIST = /(?:route|endpoint|api)[\w-]*\.(?:md|txt)$/i;
+/** The parts of an app that hold its own code: Flutter, native Android, React Native, iOS. */
+const CODE_PART = /(?:^|\/)(?:libapp\.so|classes\d*\.dex|index\.android\.bundle|main\.jsbundle|App)$|\/(?:www|public)\/.*\.js$/;
+
+/** API routes in an app file (APK, XAPK, IPA), a library, or a list someone wrote down. */
+export function routesInApp(file: string): { groups: RouteGroup[]; hosts: string[] } {
+  const routes = new Set<string>();
+  const hosts = new Set<string>();
+  const take = (buf: Buffer): void => {
+    // Printable runs only: in compiled code a route stands between other bytes.
+    for (const m of buf.toString("latin1").matchAll(/[\x21-\x7e]{5,400}/g)) {
+      for (const h of m[0].matchAll(/https?:\/\/([a-z0-9.-]+\.[a-z]{2,})/gi)) hosts.add(h[1].toLowerCase());
+      const r = /^[`"'|]*(\/[A-Za-z0-9_\-./{}:$]+)[`"'|,;]*$/.exec(m[0])?.[1];
+      if (!r || !API.test(r) || STATIC.test(r) || PROVIDER.test(r)) continue;
+      // An app adds the id to a route that ends with a slash.
+      routes.add(r.replace(/\$?\{[^}]*\}|:[A-Za-z]\w*/g, "{id}").replace(/\/+$/, "/{id}"));
+    }
+  };
+  const zip = (path_: string, depth: number): void => {
+    const list = execFileSync("unzip", ["-Z1", path_], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).split("\n").filter(Boolean);
+    for (const e of list) {
+      const inner = APP_FILE.test(e) && depth < 2;
+      if (!inner && !CODE_PART.test(e)) continue;
+      // A name with these signs would be a pattern for unzip, and no app needs one.
+      if (/[*?[\]\\]/.test(e)) continue;
+      const data = execFileSync("unzip", ["-p", path_, e], { maxBuffer: 512 * 1024 * 1024 });
+      if (!inner) {
+        take(data);
+        continue;
+      }
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bughunt-app-"));
+      try {
+        fs.writeFileSync(path.join(dir, "inner.apk"), data);
+        zip(path.join(dir, "inner.apk"), depth + 1);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  };
+  if (APP_FILE.test(file)) zip(file, 0);
+  else take(fs.readFileSync(file));
+  return { groups: groupRoutes([...routes]), hosts: [...hosts] };
+}
+
+/** App files and route lists near the brief and the accounts of this hunt. */
+export function findAppFiles(run: Pick<RunRow, "brief_path">, scope: ScopeConfig): string[] {
+  const dirs = new Set<string>();
+  const near = (file: string | undefined, up: boolean): void => {
+    if (!file) return;
+    dirs.add(path.dirname(path.resolve(file)));
+    if (up) dirs.add(path.dirname(path.dirname(path.resolve(file))));
+  };
+  near(run.brief_path, false);
+  let accounts = scope.accounts_file;
+  for (let i = 0; i < 3 && accounts; i++) {
+    let base: string | undefined;
+    try {
+      base = (JSON.parse(fs.readFileSync(accounts, "utf8")) as { base?: string }).base;
+    } catch {
+      /* none */
+    }
+    if (!base) near(accounts, true);
+    accounts = base;
+  }
+  const out: string[] = [];
+  let looked = 0;
+  const walk = (dir: string, depth: number): void => {
+    let list: fs.Dirent[] = [];
+    try {
+      list = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of list) {
+      if (++looked > 4000) return;
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (depth < 2 && !/^(?:\.|evidence|runs|node_modules|out|work)/.test(e.name)) walk(p, depth + 1);
+      } else if (e.isFile() && (APP_FILE.test(e.name) || ROUTE_LIST.test(e.name))) out.push(p);
+    }
+  };
+  // Never a whole home or system folder.
+  const home = os.homedir();
+  for (const d of dirs) if (d !== home && !home.startsWith(`${d}${path.sep}`) && d.split(path.sep).length > 3) walk(d, 0);
+  // A bundle holds its parts, so the largest file says it all.
+  const apps = out.filter((f) => APP_FILE.test(f)).sort((a, b) => fs.statSync(b).size - fs.statSync(a).size).slice(0, 1);
+  return [...apps, ...out.filter((f) => !APP_FILE.test(f)).slice(0, 5)];
+}
+
+/** Add what the app can do and the scripts did not show. Returns the new spots. */
+export function addAppRoutes(db: DatabaseSync, run: RunRow, scope: ScopeConfig, file: string, only: string[] = []): string[] {
+  const r = routesInApp(file);
+  const mine = [...new Set(loadAccounts(scope.accounts_file).flatMap((a) => a.hosts))].filter((h) => checkHost(h, scope).allowed);
+  const named = mine.filter((h) => r.hosts.includes(h));
+  const targets = only.length ? mine.filter((h) => only.includes(h)) : named.length ? named : mine.length === 1 ? mine : [];
+  const added: string[] = [];
+  for (const host of targets) {
+    const names = accountsForHost(scope.accounts_file, host).map((a) => a.name);
+    const known = new Set(listFeatures(db, run.id).filter((f) => f.host === host).flatMap((f) => `${f.endpoint ?? ""} ${f.about ?? ""}`.match(/\/[\w\-./{}]+/g) ?? []).map((x) => x.replace(/[.,]+$/, "")));
+    const spots = r.groups
+      .map((g) => ({ name: g.name, routes: g.routes.filter((x) => !known.has(x) && !known.has(x.replace(/\/\{id\}$/, ""))) }))
+      .filter((g) => g.routes.length)
+      .map((g) => ({ ...g, ...classesFor(g) }))
+      .filter((g) => g.classes.length)
+      .sort((a, b) => a.rank - b.rank)
+      .slice(0, 30);
+    for (const g of spots) {
+      const id = upsertFeature(db, run.id, { host, name: `${SIGNED_PREFIX}app ${g.name}`, endpoint: g.routes[0], method: "GET", auth: `our accounts: ${names.join(", ")}`, about: `Routes of the mobile app: ${g.routes.slice(0, 16).join(", ")}. Signed in as ${names.slice(0, 2).join(" and ")}. Methods and fields are not known: read first (GET, OPTIONS); an error names the missing field. Then make or find an object of one account and ask for it as the other.` });
+      rankFeature(db, id, { kind: "signed-in", classes: g.classes, rank: g.rank });
+      added.push(`${host} ${g.name}`);
+    }
+  }
+  return added;
 }
 
 /** The classes worth a check on a group, the best first. Groups of public data get none. */
 export function classesFor(g: RouteGroup): { classes: string[]; rank: number } {
-  const text = g.routes.join(" ");
+  // The name of a service says nothing about one route of it.
+  const text = g.routes.map((r) => r.replace(/^\/[a-z0-9-]+(?=\/api\/)/i, "")).join(" ");
   const id = text.includes("{id}");
   if (STAFF.test(text)) return { classes: ["bfla", "idor"], rank: 4 };
   if (MONEY.test(text)) return { classes: ["idor", "business-logic"], rank: id ? 1 : 3 };
-  if (PERSON.test(text)) return { classes: id ? ["idor", "ato"] : ["idor"], rank: id ? 2 : 6 };
+  if (PERSON.test(text)) return { classes: /^(?:users?|accounts?|profiles?|customers?|me)$/.test(g.name) ? ["idor", "ato"] : ["idor"], rank: id ? 2 : 5 };
   return { classes: [], rank: 20 };
 }
 
@@ -146,7 +269,17 @@ export async function addSignedInRoutes(db: DatabaseSync, run: RunRow, scope: Sc
       }
     }
   }
-  if (pick.length) {
+  // Apps and lists of routes that lie next to the brief or the accounts.
+  const apps = findAppFiles(run, scope).filter((f) => !seen.includes(`${f} ${fs.statSync(f).size}`));
+  for (const f of apps) {
+    try {
+      added.push(...addAppRoutes(db, run, scope, f));
+      seen.push(`${f} ${fs.statSync(f).size}`);
+    } catch {
+      /* not readable: the scripts still are */
+    }
+  }
+  if (pick.length || apps.length) {
     fs.mkdirSync(path.dirname(memory), { recursive: true });
     fs.writeFileSync(memory, JSON.stringify(seen), { mode: 0o600 });
   }
