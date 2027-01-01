@@ -113,11 +113,20 @@ export function provenAt(runId: number, cellId: number | null): string | undefin
   }
 }
 
-/** An earlier finding of this run that the same request proved. */
+/** The same route, or one that lies right above or below it: a list and its entries miss one and the same check. */
+function sameRoute(a: string, b: string): boolean {
+  const bare = (x: string): string => x.replace(/\/\{id\}$/, "");
+  const [x, y] = [bare(a), bare(b)];
+  return a === b || ((x.startsWith(`${y}/`) || y.startsWith(`${x}/`) || x === y) && Math.min(x.split("/").length, y.split("/").length) > 2);
+}
+
+/** An earlier finding of this run that the same request proved, or a read of the same things. */
 export function sameFinding(db: DatabaseSync, run: RunRow, findingId: number): FindingRow | undefined {
   const all = listFindings(db, run.id);
   const at = provenAt(run.id, all.find((f) => f.id === findingId)?.cell_id ?? null);
-  return at ? all.find((f) => f.id < findingId && f.report_state !== "duplicate" && f.validator_state !== "killed" && provenAt(run.id, f.cell_id) === at) : undefined;
+  // Only reads are taken together: a change is a bug of its own, also next to a read.
+  const matches = (x: string | undefined): boolean => Boolean(x) && (x === at || (x!.startsWith("GET ") && at!.startsWith("GET ") && sameRoute(x!, at!)));
+  return at ? all.find((f) => f.id < findingId && f.report_state !== "duplicate" && f.validator_state !== "killed" && matches(provenAt(run.id, f.cell_id))) : undefined;
 }
 
 export async function runValidator(

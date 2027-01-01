@@ -641,8 +641,8 @@ export async function runMustChecks(): Promise<Check[]> {
 
   await check("the same request proves one finding, and workers hear of it", () => {
     const r = newRun("twin");
-    const ids = insertCells(db, r.id, [{ host: "a.example.test", feature: "x", cls: "bfla" }, { host: "a.example.test", feature: "y", cls: "idor" }, { host: "a.example.test", feature: "z", cls: "idor" }]);
-    const found = [["/v1/shops/1", "GET"], ["/v1/shops/77", "GET"], ["/v1/shops/77", "PUT"]].map(([p, method], i) => {
+    const ids = insertCells(db, r.id, [{ host: "a.example.test", feature: "x", cls: "bfla" }, { host: "a.example.test", feature: "y", cls: "idor" }, { host: "a.example.test", feature: "z", cls: "idor" }, { host: "a.example.test", feature: "l", cls: "idor" }, { host: "a.example.test", feature: "m", cls: "idor" }]);
+    const found = [["/v1/shops/1", "GET"], ["/v1/shops/77", "GET"], ["/v1/shops/77", "PUT"], ["/v1/shops/list", "GET"], ["/v1/menus/1", "GET"]].map(([p, method], i) => {
       const dir = path.join(evidenceRootFor(r.id), `cell-${ids[i]}`, "validator");
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, "http-01-X.json"), JSON.stringify({ request: { method, url: `https://a.example.test${p}?a=${i}` }, response: { status: 200 } }));
@@ -652,7 +652,7 @@ export async function runMustChecks(): Promise<Check[]> {
     });
     const twins = found.map((f) => sameFinding(db, r, f)?.id ?? 0).join();
     const told = buildWorkerPrompt(db, r, scope, getCell(db, ids[2])!, "b");
-    return (twins === `0,${found[0]},0` && told.includes("SUMMARY-0") && !told.includes("SUMMARY-2")) || twins;
+    return (twins === `0,${found[0]},0,${found[0]},0` && told.includes("SUMMARY-0") && !told.includes("SUMMARY-2")) || twins;
   });
 
   await check("no real order, payment, message to a person or end of the shared session", () => {
