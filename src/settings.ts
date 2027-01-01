@@ -5,8 +5,8 @@ import path from "node:path";
 export const EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type Effort = (typeof EFFORTS)[number];
 /** script_worker: a worker whose check may run scripts. */
-export type EffortRole = "chat" | "planner" | "dreamer" | "worker" | "script_worker" | "validator";
-const DEFAULT_EFFORT: Record<Exclude<EffortRole, "chat">, Effort> = { planner: "high", dreamer: "high", validator: "medium", script_worker: "medium", worker: "low" };
+export type EffortRole = "chat" | "recon" | "planner" | "dreamer" | "worker" | "script_worker" | "validator";
+const DEFAULT_EFFORT: Record<Exclude<EffortRole, "chat">, Effort> = { recon: "medium", planner: "high", dreamer: "high", validator: "medium", script_worker: "medium", worker: "low" };
 
 /** Everything personal lives here, outside the package: ~/.config/pi-bughunt/config.json. */
 export interface Settings {
@@ -18,6 +18,8 @@ export interface Settings {
   models?: {
     /** "provider/model" from Pi; without it Pi's own default model is used. */
     worker?: string;
+    /** The recon agent; without it the worker's model. */
+    recon?: string;
     /** Tried in order: "provider/model" from Pi, or "claude:<model>" for the Claude Code command. */
     planner?: string[];
     dreamer?: string[];
@@ -44,6 +46,10 @@ export interface Settings {
   browser?: { chrome?: "hidden" | "operator"; operator_context?: string; background_window?: boolean; interceptor?: string };
   /** Permissions: skip answers the planner's permission questions ("may workers do X on our own accounts?") yes at once, so a hunt runs without the operator. Never skips a question about an account, a credential or a fact only the operator knows. */
   permissions?: { skip?: boolean };
+  /** Stop a hunt when it has used this much since it was started: cost in dollars (list price), tokens in millions. */
+  limits?: { cost?: number | string; tokens?: number | string };
+  /** A server of yours that records requests to it, for bugs where the target calls out (see callbacks.ts). */
+  callback?: { url?: string; token_file?: string; token?: string; wildcard?: boolean | string };
   /** Name of the profile in use (models and effort of it win over the top-level ones). PI_BUGHUNT_PROFILE or --profile overrides it. */
   profile?: string;
   /** Named sets of models and effort, for example "deepseek" or "mix". */
@@ -113,14 +119,14 @@ export function profileNames(): string[] {
 }
 
 /**
- * Auto-approve the planner's permission questions (see permissions.ts). On unless the settings
- * turn it off (permissions.skip: false) or PI_BUGHUNT_SKIP_PERMISSIONS=0.
+ * Auto-approve the planner's permission questions (see permissions.ts). Off until the operator turns
+ * it on: a yes given without them can go against a rule that only they know.
  */
 export function skipPermissions(): boolean {
   const env = String(process.env.PI_BUGHUNT_SKIP_PERMISSIONS ?? "").trim().toLowerCase();
-  if (env === "0" || env === "false" || env === "off" || env === "no") return false;
-  const v = settings().permissions?.skip;
-  return v === undefined ? true : Boolean(v);
+  if (env) return !["0", "false", "off", "no"].includes(env);
+  const v: unknown = settings().permissions?.skip;
+  return v === true || v === "true" || v === "on";
 }
 
 const isEffort = (v: unknown): v is Effort => EFFORTS.includes(v as Effort);

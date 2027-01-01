@@ -2,6 +2,32 @@
 
 ## [Unreleased]
 
+- Recon agent: after the plain recon a model (`models.recon`, else the worker's) searches AutoAR, runs recon tools and opens pages to fill gaps, tries a few read-only ideas of its own, then chooses the pages worth a check and marks junk. Scope and "a tool really showed it" are checked in code. `recon --no-agent` leaves it out. Its leads go straight to the workers, so the first rounds need no planner call, and the planner's board shows the sorted picture instead of the raw lists.
+- README: a diagram of the team.
+Fixed:
+
+- The dashboard answered any web page that the operator had open: one could start a hunt or answer questions. It now refuses other origins and host names, and changes only by POST.
+- The planner saw the 60 oldest checks and no summaries. It now gets the newest first, each with what was learned, and the open leads.
+- An account worked on one host only. `also` in the accounts file and `session add --host` name more.
+- Blocked checks came back only when they had asked for an allowance. Now also after a timeout, a paused host, an answer of yours or a new session, twice at most, and they go on from their earlier answer.
+- A worker that runs out of time writes down what it has before it ends. That was lost.
+- Ideas of the dreamer are queued on the host they test, not on the one where the sign was seen, and a spot with four results and no sign gets no more.
+- The list of checks is filled up with new spots when it runs low. It used to offer the same 40 again.
+- **Permission questions are no longer answered yes by default.** `config set permissions.skip true` turns that on. It now knows such questions in any wording, says no to orders, payments, messages to real people and hosts out of scope, and the planner no longer asks for the same thing twice in other words.
+- `rm` and `/hunt-rm` move a hunt to the trash for 30 days; `--now` deletes.
+
+New:
+
+- Sessions: `session add` and `/hunt-session` take a cURL command, headers, cookies, a token or a HAR file.
+- `/hunt-answer 3 14 yes` answers a question of any hunt, and its full text shows up in the chat.
+- Leads (`leads`, `dig`, a tab in the board), report drafts with a script (`report`), tokens, cost and limits (`usage`, `--max-cost`, `--max-tokens`).
+- `watchdog install`: the system keeps hunts going. `status` says why a hunt is not running.
+- `traffic`: routes and a session from recorded traffic of a phone, an app or a browser.
+- `callback`: your own server shows whether a target called out. `race`: a few copies of one request at once, off until you allow it.
+- `trash`, `export` and `import`.
+
+Before that:
+
 - `mcp` tool: the MCP servers already configured in opencode and Claude Code, with their tools called as they are. `captcha` tool: 2captcha (GeeTest v4/v3, Turnstile, reCAPTCHA, hCaptcha) with a detector and token injection, plus a 2captcha stdio MCP server. `browser` takes `chrome: operator` to drive the operator's own Chrome through Interceptor, scope-checked on every page.
 - `pi-bughunt runs` and `pi-bughunt rm`: list runs with their size, and remove a run's rows, run folder and evidence (`--run N`, `--stopped`, `--all`, `--force` for an active one).
 - The operator's Chrome opens its tabs in a background window of its own (the group is moved there once, and the window id is remembered so later runs reuse it); `browser.background_window: false` keeps them in your window.

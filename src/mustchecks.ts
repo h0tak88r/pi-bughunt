@@ -1,0 +1,459 @@
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { accountsForHost, clearJars, fillPlaceholders, loadAccounts, seedJar, cookieHeader, sessionFor } from "./accounts.ts";
+import { callbackServer } from "./callback-server.mjs";
+import { callbackHits, newCallback } from "./callbacks.ts";
+import { createDashboardServer, refuseForeign } from "./dashboard.ts";
+import { allHunts } from "./hunts.ts";
+import { addBlocker, addFinding, addUsage, answerBlocker, createRun, digDeeper, finishCell, getCell, getRun, insertCells, insertDreamCells, KNOWN_CLASSES, leadsOf, listCells, listFeatures, listFindings, openDb, openLeads, reopenCell, setNeed, setNote, setOutcome, setRunScope, SIGNED_IN, upsertHost, usageOf, type RunRow } from "./ledger.ts";
+import { BUG_CLASSES } from "./matrix.ts";
+import { askedBefore, autoAnswer } from "./permissions.ts";
+import { boardText, retryable } from "./planner.ts";
+import { burst, runRace } from "./race.ts";
+import { draftReport, redact } from "./report.ts";
+import { sendRequest } from "./request.ts";
+import { resetCounters, runWithCellContext, type ScopeConfig } from "./scope.ts";
+import { mayLookUp } from "./smartrecon.ts";
+import { expiresAt, readSession, saveSession, shellWords } from "./sessions.ts";
+import { importTraffic, routeOf } from "./traffic.ts";
+import { exportRun, importRun, listTrash, restoreRun, trashRun } from "./trash.ts";
+import { checkHunts, launchAgent, needsStart, ROUNDS_USED, systemdUnits } from "./watchdog.ts";
+import { evidenceRootFor, runDirFor } from "./worker.ts";
+
+interface Check {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+const jwt = (exp: number): string => `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify({ sub: "1", exp })).toString("base64url")}.c2lnbmF0dXJl`;
+const listen = (s: http.Server): Promise<number> => new Promise((r) => s.listen(0, "127.0.0.1", () => r((s.address() as { port: number }).port)));
+const close = (s: http.Server): Promise<void> => new Promise((r) => (s.closeAllConnections?.(), s.close(() => r())));
+
+/** Accounts on several hosts, retries, leads, trash, watchdog, drafts, race, callbacks. Local servers only. */
+export async function runMustChecks(): Promise<Check[]> {
+  const out: Check[] = [];
+  const tmp = fs.mkdtempSync(path.join((await import("node:os")).tmpdir(), "pi-bughunt-must-"));
+  const keep = ["PI_BUGHUNT_CONFIG", "PI_BUGHUNT_STATE_DIR", "PI_BUGHUNT_DB", "PI_BUGHUNT_SCOPE", "PI_BUGHUNT_SKIP_PERMISSIONS"].map((k) => [k, process.env[k]] as const);
+  for (const [k] of keep) delete process.env[k];
+  const cfg = path.join(tmp, "config.json");
+  const put = (v: Record<string, unknown>) => fs.writeFileSync(cfg, JSON.stringify({ state_dir: path.join(tmp, "state"), header: { name: "X-T", value: "t" }, ...v }));
+  put({});
+  process.env.PI_BUGHUNT_CONFIG = cfg;
+  const check = async (name: string, fn: () => Promise<string | true> | string | true) => {
+    try {
+      const r = await fn();
+      out.push({ name, ok: r === true, detail: r === true ? "" : r });
+    } catch (e) {
+      out.push({ name, ok: false, detail: `error=${e instanceof Error ? (e.stack ?? e.message).slice(0, 500) : e}` });
+    }
+  };
+  const db = openDb();
+  const scope: ScopeConfig = { in_scope: ["*.example.test", "127.0.0.1"], out_of_scope: ["no.example.test"], max_requests: 30, min_interval_ms: 2000 };
+  const newRun = (target = "must"): RunRow => getRun(db, createRun(db, { target, program: target, goal: "g", brief_path: "", scope_json: JSON.stringify(scope) }))!;
+  const run = newRun();
+  const cell = (host: string, cls: string, feature = "root") => insertCells(db, run.id, [{ host, feature, cls }])[0];
+  const done = (id: number, verdict: "blocked" | "partial" | "not_confirmed", o: Partial<Parameters<typeof setOutcome>[2]> = {}) => {
+    finishCell(db, id, { state: "done", verdict });
+    setOutcome(db, id, { summary: `summary of ${id}`, severity: "None", leads: [], ...o });
+  };
+
+  await check("the dashboard refuses other pages and other names", async () => {
+    const s = createDashboardServer(db, run);
+    const port = await listen(s);
+    const ask = (method: string, p: string, headers: Record<string, string> = {}) =>
+      new Promise<number>((resolve, reject) => {
+        const q = http.request({ host: "127.0.0.1", port, method, path: p, headers: { host: `127.0.0.1:${port}`, ...headers } }, (r) => (r.resume(), resolve(r.statusCode ?? 0)));
+        q.on("error", reject);
+        q.end();
+      });
+    try {
+      const got = [await ask("GET", "/api/health"), await ask("GET", "/api/health", { host: "evil.test" }), await ask("POST", "/api/answer-auto", { origin: "https://evil.test" }), await ask("POST", "/api/answer-auto"), await ask("GET", "/api/answer-auto"), await ask("GET", "/api/hunt/start"), await ask("GET", "/api/blockers", { "sec-fetch-site": "cross-site", "sec-fetch-mode": "no-cors" }), await ask("POST", "/api/answer-auto", { origin: `http://127.0.0.1:${port}`, "sec-fetch-site": "same-origin" })].join();
+      const link = refuseForeign({ method: "GET", headers: { host: "localhost:1", "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" } });
+      return (got === "200,403,403,200,404,404,403,200" && link === undefined) || `${got} ${link}`;
+    } finally {
+      await close(s);
+    }
+  });
+
+  await check("permission questions wait for the operator until the setting is on", () => {
+    const q = "May workers add a product to our own cart?";
+    const off = autoAnswer(q);
+    put({ permissions: { skip: true } });
+    const on = autoAnswer(q);
+    put({});
+    put({ permissions: { skip: true } });
+    const kind = (t: string) => (autoAnswer(t) ?? "operator").split(/[ ,]/)[0];
+    const got = [
+      "Permission for cells 113/114 to send one request that proves unauthenticated access to an uploaded file.",
+      "Confirm permission for one single request that may return an uploaded document.",
+      "May workers add a product to our own guest cart, without placing an order?",
+      "May workers place a real order on our own account?",
+      "Permission to send a message to support with a payload",
+      "Is it ok to test internal.example.test, which is out of scope?",
+      "Permission to delete one comment of another customer",
+      "Confirm whether the temporary WAF block that stopped a.example.test has expired.",
+      "Two own customer accounts (phone and OTP) for session tests on api.example.test.",
+      "Please provide a session token for the partner portal",
+    ].map(kind).join();
+    put({});
+    return (off === undefined && Boolean(on) && got === "Yes,Yes,Yes,No,No,No,No,Nobody,operator,operator") || `${off} ${on} ${got}`;
+  });
+
+  await check("the same wish in other words is asked once", () => {
+    const at = new Date().toISOString();
+    const q = (question: string, status: string, created_at = at) => ({ question, status, created_at });
+    const token = "A Google ID token (openid/email scope) from a free personal Gmail account that the operator owns, so cell 80 can test the admin sign-in.";
+    const again = "A Google ID token (openid email scope) from a free personal Gmail account the operator owns, so cell 91 can check the audience claim.";
+    const other = "An own test account in the customer realm whose mailbox we can read, to try the password reset once.";
+    const got = [askedBefore(again, [q(token, "answered")]), askedBefore(again, [q(token, "open", "2020-01-01T00:00:00Z")]), askedBefore(again, [q(token, "answered", "2020-01-01T00:00:00Z")]), askedBefore(other, [q(token, "open")])].map(Boolean).join();
+    return got === "true,true,false,false" || got;
+  });
+
+  await check("the planner sees the newest results in words, also after 60 checks", () => {
+    const ids = Array.from({ length: 75 }, (_, i) => cell("a.example.test", "xss", `f${i}`));
+    for (const [i, id] of ids.entries()) {
+      done(id, i === 74 ? "partial" : "not_confirmed", i === 74 ? { severity: "High", leads: ["odd header X-Internal"] } : {});
+      db.prepare("UPDATE cells SET ended_at = ? WHERE id = ?").run(new Date(1e12 + i * 1000).toISOString(), id);
+    }
+    const b = boardText(db, run, scope, "");
+    const last = ids[74];
+    return (b.includes(`#${last} partial`) && b.includes(`summary of ${last}`) && b.includes("odd header X-Internal") && b.includes(`#${ids[0]} `) && !b.includes(`summary of ${ids[0]}\n`)) || b.slice(-1500);
+  });
+
+  await check("blocked checks come back when their reason is gone, twice at most", () => {
+    const [late, paused, asked, answered, lonely, closed] = ["late", "paused", "asked", "answered", "lonely", "closed"].map((f) => cell("b.example.test", "idor", f));
+    done(late, "blocked", { stop: "timeout" });
+    done(paused, "blocked", { stop: "paused" });
+    done(asked, "blocked");
+    setNeed(db, asked, "allowance: script, to sign");
+    done(answered, "blocked");
+    answerBlocker(db, addBlocker(db, { run_id: run.id, cell_id: answered, question: "q" }), "yes");
+    done(lonely, "blocked");
+    setNeed(db, lonely, "a second account on this host");
+    done(closed, "not_confirmed", { stop: "timeout" });
+    const ids = () => retryable(db, run, { ...scope, accounts_file: (JSON.parse(getRun(db, run.id)!.scope_json || "{}") as ScopeConfig).accounts_file }).map((c) => c.id);
+    const first = ids();
+    saveSession(db, run, "B", readSession("Bearer abcdefghijklmnopqrstuvwxyz"), ["b.example.test"]);
+    const second = ids();
+    setNote(db, lonely, SIGNED_IN);
+    db.prepare("UPDATE cells SET ended_at = ? WHERE id = ?").run(new Date(Date.now() + 60_000).toISOString(), lonely);
+    const third = ids();
+    for (const _ of [1, 2]) {
+      reopenCell(db, late);
+      done(late, "blocked", { stop: "timeout" });
+    }
+    const fourth = ids();
+    const want = [late, paused, asked, answered].join();
+    return (first.join() === want && second.join() === [late, paused, asked, answered, lonely].join() && third.join() === want && !fourth.includes(late)) || JSON.stringify({ first, second, third, fourth });
+  });
+
+  await check("an idea is queued on the host it tests, and dried-up spots get no more", () => {
+    upsertHost(db, run.id, { host: "api.example.test", status: "live" });
+    upsertHost(db, run.id, { host: "www.example.test", status: "live" });
+    const ref = cell("www.example.test", "auth-bypass", "url /manifest.json");
+    done(ref, "not_confirmed");
+    const ev = [{ test: `cell-${ref}`, quote: "q" }];
+    const before = listCells(db, run.id).length;
+    insertDreamCells(db, run.id, [
+      { kind: "direction", text: "one", host: "api.example.test", feature: "/v1/menus", class: "idor", evidence: ev },
+      { kind: "direction", text: "the gateway api.example.test answers without a session", evidence: ev },
+      { kind: "direction", text: "three", host: "evil.test", feature: "x", class: "nonsense", evidence: ev },
+    ]);
+    const made = listCells(db, run.id).slice(before).map((c) => `${c.host}|${c.feature}|${c.cls}`).join();
+    for (const i of [1, 2, 3, 4]) finishCell(db, insertCells(db, run.id, [{ host: "api.example.test", feature: `dry${i}`, cls: "sqli" }])[0], { state: "done", verdict: "blocked" });
+    db.prepare("UPDATE cells SET feature = 'dry' WHERE feature LIKE 'dry_'").run();
+    const dry = insertDreamCells(db, run.id, [{ kind: "direction", text: "again", host: "api.example.test", feature: "dry", class: "sqli", evidence: ev }]);
+    const classes = BUG_CLASSES.map((c) => c.id).join() === KNOWN_CLASSES.join();
+    return (made === "api.example.test|/v1/menus|idor,api.example.test|root|auth-bypass,www.example.test|x|auth-bypass" && dry.inserted === 0 && classes) || `${made} dry=${dry.inserted} classes=${classes}`;
+  });
+
+  await check("reads a session from cURL, headers, cookies, JSON and HAR, and when it ends", () => {
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const t = jwt(exp);
+    const curl = readSession(`curl 'https://api.example.test/me?x=1' \\\n  -H 'authorization: Bearer ${t}' -H 'X-Device-Id: d1' -H 'User-Agent: x' -H $'x-q: it\\'s' -b 'sid=abc; t=1' --data-raw '{"a":1}'`);
+    const head = readSession(`GET /me HTTP/1.1\r\nHost: api.example.test\r\nAuthorization: Bearer ${t}\r\nCookie: a=b`);
+    const json = readSession(JSON.stringify({ data: { accessToken: t, refreshToken: "r".repeat(20), name: "x" } }));
+    const cookies = readSession("sid=abc; other=def");
+    const har = JSON.stringify({ log: { entries: [{ request: { method: "GET", url: "https://api.example.test/a", headers: [{ name: "Authorization", value: "Bearer old" }] }, response: { status: 200 } }, { request: { method: "GET", url: "https://api.example.test/b", headers: [{ name: "Authorization", value: `Bearer ${t}` }] }, response: { status: 200 } }, { request: { method: "GET", url: "https://tracker.test/b", headers: [{ name: "Authorization", value: "Bearer secret" }] }, response: { status: 200 } }] } });
+    const fromHar = readSession(har, (h) => h.endsWith("example.test"));
+    const bad = ["hello there", "{}", ""].map((x) => {
+      try {
+        readSession(x);
+        return "read";
+      } catch {
+        return "no";
+      }
+    });
+    const ok =
+      curl.hosts.join() === "api.example.test" && curl.headers.authorization === `Bearer ${t}` && curl.headers["X-Device-Id"] === "d1" && curl.headers["x-q"] === "it's" && !("User-Agent" in curl.headers) && curl.cookies === "sid=abc; t=1" && curl.tokens.access_token === t &&
+      head.hosts.join() === "api.example.test" && head.cookies === "a=b" && json.headers.Authorization === `Bearer ${t}` && json.tokens.refreshToken?.length === 20 && !("name" in json.tokens) &&
+      cookies.cookies === "sid=abc; other=def" && fromHar.headers.Authorization === `Bearer ${t}` && fromHar.hosts.join() === "api.example.test" &&
+      Date.parse(expiresAt(curl)!) === exp * 1000 && bad.join() === "no,no,no" && shellWords(`a 'b c' "d\\"e" f\\ g`).join("|") === `a|b c|d"e|f g`;
+    return ok || JSON.stringify({ curl, head, json, cookies, fromHar, bad });
+  });
+
+  await check("one account works on the hosts the operator names, and nowhere else", () => {
+    const file = path.join(tmp, "acc.json");
+    fs.writeFileSync(file, JSON.stringify({ accounts: { A: { portal: "https://login.example.test/", also: ["https://app.example.test", "api.example.test"], login: "a@x.test", password: "pw-123456" }, C: { portal: "https://c.example.test", login: "c", password: "pw" } } }));
+    const r2 = newRun("acc");
+    setRunScope(db, r2.id, JSON.stringify({ ...scope, accounts_file: file }));
+    const row = getRun(db, r2.id)!;
+    const over = jwt(Math.floor(Date.now() / 1000) - 10);
+    saveSession(db, row, "C", readSession(`Bearer ${over}`), ["c2.example.test"]);
+    saveSession(db, row, "D", readSession(`sid=s1; x=2`), ["d.example.test"]);
+    saveSession(db, row, "A", undefined, ["extra.example.test"]);
+    let refused = "";
+    try {
+      saveSession(db, row, "D", readSession("sid=s1"), ["no.example.test"]);
+    } catch (e) {
+      refused = (e as Error).message;
+    }
+    const f = (JSON.parse(row.scope_json!) as ScopeConfig).accounts_file!;
+    const all = loadAccounts(f);
+    const at = (h: string) => accountsForHost(f, h).map((a) => a.name).join();
+    clearJars();
+    seedJar("k", all.find((a) => a.name === "D"));
+    const pass = fillPlaceholders("{{A.password}}", all, "api.example.test", "plain").text;
+    const wrong = fillPlaceholders("{{A.password}}", all, "b.example.test", "plain").error ?? "";
+    const mode = fs.statSync(f).mode & 0o777;
+    const ok = [at("app.example.test"), at("extra.example.test"), at("c2.example.test"), at("d.example.test"), at("zzz.example.test")].join("|") === "A|A|C|D|" && !sessionFor(all.find((a) => a.name === "C"), "c2.example.test") && pass === "pw-123456" && wrong.includes("never sent") && refused.includes("not in scope") && cookieHeader("k", "https://d.example.test/") === "sid=s1; x=2" && cookieHeader("k", "https://app.example.test/") === "" && mode === 0o600;
+    return ok || JSON.stringify({ hosts: [at("app.example.test"), at("extra.example.test"), at("c2.example.test"), at("d.example.test")], pass, wrong, refused, mode: mode.toString(8) });
+  });
+
+  // A server that forgets to check a balance while it waits.
+  let coupons = 1;
+  let used = 0;
+  const seen: http.IncomingHttpHeaders[] = [];
+  const shop = http.createServer((req, res) => {
+    seen.push(req.headers);
+    let body = "";
+    req.on("data", (d) => (body += d));
+    req.on("end", () => {
+      if (coupons < 1) return void res.writeHead(409).end("used");
+      setTimeout(() => {
+        coupons--;
+        used++;
+        res.end(JSON.stringify({ ok: true, body }));
+      }, 120);
+    });
+  });
+  const port = await listen(shop);
+  const evidence = path.join(tmp, "ev");
+  const scopeFile = path.join(tmp, "scope.json");
+  const r3 = newRun("race");
+  const inCell = <T>(id: number, allow: object, fn: () => Promise<T>): Promise<T> => {
+    const acc = (JSON.parse(getRun(db, r3.id)!.scope_json!) as ScopeConfig).accounts_file;
+    fs.writeFileSync(scopeFile, JSON.stringify({ ...scope, run_id: r3.id, cell_id: id, accounts_file: acc, allow, evidence_dir: evidence, max_requests: 12 }));
+    return runWithCellContext({ scopeFile, evidenceDir: evidence, cellId: id, dbPath: path.join(tmp, "state", "swarm.db"), worker: true }, fn);
+  };
+  saveSession(db, r3, "A", readSession("Authorization: Bearer token-of-account-a\nCookie: sid=aaa"), ["127.0.0.1"]);
+
+  await check("a request as an account carries its pasted session; one without an account does not", async () => {
+    resetCounters();
+    coupons = 9;
+    seen.length = 0;
+    await inCell(501, {}, async () => {
+      await sendRequest({ url: `http://127.0.0.1:${port}/me`, account: "A" }, tmp);
+      await sendRequest({ url: `http://127.0.0.1:${port}/me?t={{A.access_token}}`, account: "A", headers: { Authorization: "Bearer {{A.access_token}}x" } }, tmp);
+      await sendRequest({ url: `http://127.0.0.1:${port}/me` }, tmp);
+    });
+    const got = seen.map((h) => `${h.authorization ?? "-"}/${h.cookie ?? "-"}`).join(" ");
+    return got === "Bearer token-of-account-a/sid=aaa Bearer token-of-account-ax/sid=aaa -/-" || got;
+  });
+
+  await check("a race sends its copies together, only with permission, an account and a change", async () => {
+    resetCounters();
+    fs.rmSync(evidence, { recursive: true, force: true });
+    coupons = 1;
+    used = 0;
+    const url = `http://127.0.0.1:${port}/redeem`;
+    const req = { url, method: "POST", account: "A", body: '{"code":"X"}' };
+    const denied = await inCell(502, {}, () => runRace(req, 5));
+    const guest = await inCell(502, { race: true }, () => runRace({ ...req, account: undefined }, 5));
+    const read = await inCell(502, { race: true }, () => runRace({ ...req, method: "GET" }, 5));
+    const many = await inCell(502, { race: true }, () => runRace(req, 11));
+    const none = used;
+    const won = await inCell(502, { race: true }, () => runRace(req, 5));
+    const left = await inCell(502, { race: true }, () => runRace(req, 10));
+    const ok = ![denied, guest, read, many, left].some((x) => x.ok) && none === 0 && won.ok && used === 5 && /5x HTTP 200/.test(won.text) && /requests are left/.test(left.text);
+    return ok || JSON.stringify({ denied, guest, read, many, none, won, left, used });
+  });
+
+  await check("reads chunked answers of a burst", async () => {
+    const s = http.createServer((_q, r) => (r.write("ab"), setTimeout(() => r.end("cd"), 20)));
+    const p = await listen(s);
+    try {
+      const a = await burst(new URL(`http://127.0.0.1:${p}/x?y=1`), "POST", { A: "b" }, "z", 3);
+      return a.every((x) => x.status === 200 && x.body === "abcd") || JSON.stringify(a);
+    } finally {
+      await close(s);
+    }
+  });
+  await close(shop);
+
+  await check("the callback server records calls, answers as asked, and keeps its list private", async () => {
+    const token = "t".repeat(32);
+    const s = callbackServer(token);
+    const p = await listen(s);
+    try {
+      put({ callback: { url: `http://127.0.0.1:${p}`, token } });
+      const c = await inCell(503, { callback: true }, () => newCallback({ body: '{"keys":[]}', type: "application/json" }));
+      const r = await fetch(`${c.url}jwks?a=1`, { headers: { "user-agent": "target" } });
+      const body = await r.text();
+      await fetch(`http://127.0.0.1:${p}/plain`);
+      const hits = await callbackHits(c.id, { since: c.since });
+      const loose = await callbackHits(c.id, { since: c.since, loose: true });
+      const closed = (await fetch(`http://127.0.0.1:${p}/_api/hits`)).status;
+      const away = await inCell(503, { callback: true }, () => newCallback({ location: "http://169.254.169.254/" }).then(() => "made", (e: Error) => e.message));
+      put({});
+      return (body === '{"keys":[]}' && hits.length === 1 && hits[0].headers["user-agent"] === "target" && loose.length === 2 && closed === 404 && away.includes("refused")) || JSON.stringify({ body, hits, loose: loose.length, closed, away });
+    } finally {
+      put({});
+      await close(s);
+    }
+  });
+
+  await check("recorded traffic becomes routes in scope, without values", () => {
+    const har = JSON.stringify({ log: { entries: [
+      { request: { method: "POST", url: "https://m.example.test/api/users/12345/orders?page=2", headers: [{ name: "Authorization", value: "Bearer s3cr3t" }], postData: { text: '{"item":{"sku":"SECRETVALUE"},"qty":1}' } }, response: { status: 201 } },
+      { request: { method: "POST", url: "https://m.example.test/api/users/99/orders", headers: [] }, response: { status: 401 } },
+      { request: { method: "GET", url: "https://m.example.test/logo.png", headers: [] }, response: { status: 200 } },
+      { request: { method: "GET", url: "https://ads.test/x", headers: [] }, response: { status: 200 } },
+    ] } });
+    const r = importTraffic(db, run.id, scope, har);
+    const f = listFeatures(db, run.id, "m.example.test");
+    const burp = importTraffic(db, run.id, scope, `<items><item><url><![CDATA[https://m2.example.test/v2/me]]></url><method><![CDATA[GET]]></method><request base64="true"><![CDATA[${Buffer.from("GET /v2/me HTTP/1.1\r\nHost: m2.example.test\r\nCookie: a=b\r\n\r\n").toString("base64")}]]></request><status>200</status></item></items>`);
+    const ok = r.routes === 1 && r.outside.join() === "ads.test" && f.length === 1 && f[0].endpoint === "/api/users/{id}/orders" && f[0].auth === "both" && /query: page/.test(f[0].about!) && /item\.sku/.test(f[0].about!) && !/SECRETVALUE|s3cr3t/.test(f[0].about!) && burp.routes === 1 && routeOf("/a/0f8fad5b-d9cb-469f-a165-70867728950e/menu") === "/a/{id}/menu";
+    return ok || JSON.stringify({ r, f, burp });
+  });
+
+  await check("the recon agent looks things up, and never lets others open pages for it", () => {
+    const yes = ["tavily_search", "shodan_search", "search_disclosed_reports", "searchDocumentation", "fetch_program_scopes"].filter(mayLookUp).length;
+    const no = ["tavily_crawl", "tavily_extract", "tavily_map", "tavily_research", "submit_report", "fetch_attachment", "sendFeedback"].filter(mayLookUp);
+    return (yes === 5 && !no.length) || `${yes} ${no}`;
+  });
+
+  await check("leads are listed by weight, and digging queues one once", () => {
+    const r = newRun("leads");
+    const mk = (verdict: "partial" | "not_confirmed", severity: string, leads: string[], f: string) => {
+      const id = insertCells(db, r.id, [{ host: "l.example.test", feature: f, cls: "idor" }])[0];
+      done(id, verdict, { severity, leads });
+      return id;
+    };
+    const low = mk("not_confirmed", "None", ["a sign"], "one");
+    const big = mk("partial", "High", ["next"], "two");
+    const first = openLeads(db, r.id);
+    const a = digDeeper(db, big, first[0].texts[0]);
+    const b = digDeeper(db, big, first[0].texts[0]);
+    const then = openLeads(db, r.id);
+    return (first.map((l) => l.cell.id).join() === `${big},${low}` && a === b && getCell(db, a!)?.state === "queued" && then[0].texts.join() === "next" && leadsOf(getCell(db, low)!).join() === "a sign") || JSON.stringify({ first: first.map((l) => [l.cell.id, l.texts]), a, b, then: then[0]?.texts });
+  });
+
+  await check("counts tokens and cost", () => {
+    const r = newRun("usage");
+    addUsage(db, { run_id: r.id, role: "worker", model: "m", tokens_in: 100, tokens_cached: 900, tokens_out: 50, cost: 0.25 });
+    addUsage(db, { run_id: r.id, role: "planner", model: "m", tokens_in: 1, tokens_cached: 0, tokens_out: 1, cost: 0.5 });
+    const u = usageOf(db, r.id);
+    return (u.cost === 0.75 && u.tokens_in === 101 && usageOf(db, r.id, "2999").cost === 0) || JSON.stringify(u);
+  });
+
+  await check("a removed hunt comes back whole from the trash, and stopped", () => {
+    const r = newRun("trash");
+    const id = insertCells(db, r.id, [{ host: "t.example.test", feature: "f", cls: "idor" }])[0];
+    addFinding(db, { run_id: r.id, cell_id: id, title: "x" });
+    fs.mkdirSync(path.join(runDirFor(r.id), "answers"), { recursive: true });
+    fs.writeFileSync(path.join(runDirFor(r.id), "answers", "a.md"), "A");
+    fs.mkdirSync(evidenceRootFor(r.id), { recursive: true });
+    fs.writeFileSync(path.join(evidenceRootFor(r.id), "e.json"), "E");
+    const t = trashRun(db, getRun(db, r.id)!);
+    const gone = !getRun(db, r.id) && !fs.existsSync(runDirFor(r.id)) && !fs.existsSync(evidenceRootFor(r.id)) && listTrash().length === 1;
+    restoreRun(db, t);
+    const back = getRun(db, r.id)!;
+    return (gone && back.status === "stopped" && listFindings(db, r.id).length === 1 && getCell(db, id)?.host === "t.example.test" && fs.readFileSync(path.join(runDirFor(r.id), "answers", "a.md"), "utf8") === "A" && fs.existsSync(path.join(evidenceRootFor(r.id), "e.json")) && !listTrash().length) || `gone=${gone} ${JSON.stringify(back)}`;
+  });
+
+  await check("an exported hunt opens as a hunt of its own, without our sessions", () => {
+    const r = newRun("export me");
+    const id = insertCells(db, r.id, [{ host: "t.example.test", feature: "f", cls: "idor" }])[0];
+    fs.mkdirSync(path.join(evidenceRootFor(r.id), `cell-${id}`), { recursive: true });
+    fs.writeFileSync(path.join(evidenceRootFor(r.id), `cell-${id}`, "e.json"), "E");
+    finishCell(db, id, { state: "done", verdict: "partial", evidence_path: path.join(evidenceRootFor(r.id), `cell-${id}`) });
+    saveSession(db, r, "A", readSession("sid=topsecretvalue"), ["t.example.test"]);
+    const file = exportRun(db, getRun(db, r.id)!, path.join(tmp, "x.tgz"));
+    const got = importRun(file);
+    const h = allHunts([got.config]);
+    const state = (JSON.parse(fs.readFileSync(got.config, "utf8")) as { state_dir: string }).state_dir;
+    const db2 = openDb(path.join(state, "swarm.db"));
+    const c = getCell(db2, id);
+    db2.close();
+    const secret = fs.readdirSync(state, { recursive: true, encoding: "utf8" }).some((f) => /accounts\.json$/.test(f));
+    const ok = h.length === 1 && h[0].run.target === "export me" && h[0].state === "stopped" && Boolean(c?.evidence_path?.startsWith(state)) && fs.existsSync(path.join(c!.evidence_path!, "e.json")) && !secret;
+    fs.rmSync(got.config, { force: true });
+    fs.rmSync(state, { recursive: true, force: true });
+    return ok || JSON.stringify({ h, c, secret });
+  });
+
+  await check("the watchdog starts only hunts that were lost or used up their rounds", async () => {
+    const mk = (target: string, status: string, why: string | null, lock: boolean) => {
+      const r = newRun(target);
+      db.prepare("UPDATE runs SET status = ?, why = ? WHERE id = ?").run(status, why, r.id);
+      fs.mkdirSync(runDirFor(r.id), { recursive: true });
+      if (lock) fs.writeFileSync(path.join(runDirFor(r.id), "loop.pid"), "999999");
+      return r;
+    };
+    mk("w-never", "active", null, false);
+    mk("w-stopped", "stopped", "stopped by the operator", true);
+    const lost = mk("w-lost", "active", null, true);
+    mk("w-rounds", "active", ROUNDS_USED, false);
+    mk("w-done", "active", "the named checks are done", false);
+    const go: string[] = [];
+    for (let i = 0; i < 4; i++) await checkHunts((h) => (go.push(h.run.target), 1));
+    const counts = ["w-never", "w-stopped", "w-lost", "w-rounds", "w-done"].map((t) => go.filter((x) => x === t).length).join();
+    const after = getRun(db, lost.id)!;
+    const p = launchAgent();
+    const u = systemdUnits();
+    return (counts === "0,0,3,4,0" && after.status === "stopped" && /died 4 times/.test(after.why ?? "") && needsStart({ state: "hunting", run: lost }, "x") === undefined && p.includes("<string>check</string>") && p.includes("AbandonProcessGroup") && u.service.includes("KillMode=process")) || `${counts} ${JSON.stringify(after)}`;
+  });
+
+  await check("a draft report holds the real requests, without our sessions, and is never overwritten", async () => {
+    const r = newRun("report");
+    const id = insertCells(db, r.id, [{ host: "api.example.test", feature: "/orders", cls: "idor" }])[0];
+    saveSession(db, r, "A", readSession("Authorization: Bearer token-of-account-a\nCookie: sid=cookievalue1234"), ["api.example.test"]);
+    const ev = path.join(evidenceRootFor(r.id), `cell-${id}`, "validator");
+    fs.mkdirSync(ev, { recursive: true });
+    const save = (n: string, url: string, status: number, body: string) => fs.writeFileSync(path.join(ev, n), JSON.stringify({ request: { method: "GET", url, account: "A", headers: { Authorization: "Bearer token-of-account-a", "X-T": "t" }, body: null }, response: { status, headers: {}, body } }));
+    save("http-01-GET-x.json", "https://api.example.test/orders/1", 403, "no");
+    save("http-02-GET-x.json", "https://api.example.test/orders/2?q=it's", 200, '{"email":"b@x.test","echo":"token-of-account-a"}');
+    fs.mkdirSync(path.join(runDirFor(r.id), "answers"), { recursive: true });
+    fs.writeFileSync(path.join(runDirFor(r.id), "answers", `validate-cell-${id}.md`), "VERDICT: PASS\nPROOF: victim_data\nATTACK: http-02-GET-x.json\nCONTROL: http-01-GET-x.json\nMARKER: b@x.test");
+    const fid = addFinding(db, { run_id: r.id, cell_id: id, host: "api.example.test", title: "t", severity: "High", validator_state: "passed" });
+    const f = listFindings(db, r.id).find((x) => x.id === fid)!;
+    let asked = "";
+    const ask = (async (o: { text: string }) => ((asked = o.text), { model: "m", answer: { title: "IDOR in /orders/{id} allows a user to read orders", summary: "s", steps: ["Sign in as A.", "Send {{ATTACK}}"], impact: "It could lead to more.", fix: "f", cvss: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N" } })) as never;
+    const d = await draftReport(db, getRun(db, r.id)!, f, ask);
+    const text = fs.readFileSync(d.file, "utf8");
+    fs.writeFileSync(d.file, "MY EDIT");
+    await draftReport(db, getRun(db, r.id)!, f, ask);
+    const kept = fs.readdirSync(d.dir).some((x) => x !== "report.md" && x.endsWith(".md") && fs.readFileSync(path.join(d.dir, x), "utf8") === "MY EDIT");
+    const poc = fs.readFileSync(path.join(d.dir, "poc.sh"), "utf8");
+    const { execFileSync } = await import("node:child_process");
+    execFileSync("sh", ["-n", path.join(d.dir, "poc.sh")]);
+    const args = execFileSync("sh", ["-c", `curl() { printf '%s\\n' "$@"; }; sleep() { :; }; TOKEN_A=tok; ${poc.replace(/^#!.*\n/, "")}`], { encoding: "utf8" });
+    let refused = "";
+    await draftReport(db, r, { ...f, validator_state: "killed" }, ask).catch((e: Error) => (refused = e.message));
+    const ok = !/token-of-account-a|cookievalue1234/.test(text + poc + asked) && text.includes("GET /orders/2?q=it%27s HTTP/1.1") && text.includes("$TOKEN_A") && text.includes("/orders/1") && d.warnings.some((w) => w.includes("could lead to")) && kept && args.includes("Authorization: Bearer tok") && args.includes("orders/2?q=it's") && refused.includes("killed") && redact(`x ${jwt(1)}`, []) === "x $JWT";
+    return ok || JSON.stringify({ text, poc, args, warnings: d.warnings, kept, refused });
+  });
+
+  db.close();
+  for (const [k, v] of keep) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  clearJars();
+  resetCounters();
+  fs.rmSync(tmp, { recursive: true, force: true });
+  return out;
+}

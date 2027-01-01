@@ -6,15 +6,18 @@ import path from "node:path";
 import { parseAsmCorpus, applyAsmPlan, previewAsmApply } from "./asmrecon.ts";
 import { syncRun } from "./autoar.ts";
 import { runBrowserChecks, runSafetyChecks } from "./checks.ts";
+import { runMustChecks } from "./mustchecks.ts";
 import { runNewChecks } from "./newchecks.ts";
 import { runSignupChecks } from "./signupchecks.ts";
 import { dreamDue } from "./cli.ts";
 import { createDashboardServer } from "./dashboard.ts";
 import { addDupRule, listDupRules, matchDupRule, reconcileDuplicates, removeDupRule } from "./dedup.ts";
 import { allHunts, configFiles, findHunt, withConfig } from "./hunts.ts";
-import { addBlocker, addFinding, createRun, finishCell, getBlocker, getCell, getRun, insertCells, insertDreamCells, listCells, listFeatures, listFindings, listHosts, openDb, updateRunStatus } from "./ledger.ts";
+import { addBlocker, addFinding, createRun, finishCell, getBlocker, getCell, getRun, insertCells, insertDreamCells, listCells, listFeatures, listFindings, listHosts, openDb, updateRunStatus, upsertFeature, upsertHost } from "./ledger.ts";
+import { buildMatrix } from "./matrix.ts";
+import { applyRecon, Shown } from "./smartrecon.ts";
 import { notify } from "./notify.ts";
-import { boardText } from "./planner.ts";
+import { boardText, reconLeads } from "./planner.ts";
 import { runPool } from "./pool.ts";
 import { runDir, runState } from "./runs.ts";
 import { reconRootsFromScope } from "./recon.ts";
@@ -290,6 +293,7 @@ export async function runSelftest(opts: { offline?: boolean; verbose?: boolean; 
   if (part("safety")) for (const c of await runSafetyChecks()) add(c.name, c.ok, c.detail);
   if (part("scripts")) for (const c of await runNewChecks()) add(c.name, c.ok, c.detail);
   if (part("signup")) for (const c of await runSignupChecks()) add(c.name, c.ok, c.detail);
+  if (part("more")) for (const c of await runMustChecks()) add(c.name, c.ok, c.detail);
   if (part("browser")) for (const c of await runBrowserChecks()) add(c.name, c.ok, c.detail);
   if (part("run")) {
 
@@ -341,6 +345,27 @@ export async function runSelftest(opts: { offline?: boolean; verbose?: boolean; 
       return { ok, detail: `dup=${dup} queued=${queued} ids=${ids.join(",")} boardDup=${board.includes("Known duplicate classes")}` };
     });
 
+    await attempt("the recon agent only keeps live in-scope pages a tool showed, and the checks follow it", () => {
+      const id = createRun(tdb, { target: "recon", program: "recon", goal: "", brief_path: "" });
+      const sc = { in_scope: ["*.example.test"] };
+      for (const host of ["web.example.test", "api.example.test"]) upsertHost(tdb, id, { host, status: "live" });
+      const junk = upsertFeature(tdb, id, { host: "web.example.test", name: "url /manifest.json", endpoint: "/manifest.json", method: "GET" });
+      const shown = new Shown();
+      shown.addText(`fetch("/v1/orders/{id}")`);
+      shown.add("api.example.test", "/v0/orders/0");
+      const ids = shown.has("api.example.test", "/v0/orders/{id}") && !shown.has("web.example.test", "/v0/orders/{id}") && !shown.has("api.example.test", "/v0/users/{id}");
+      const page = (host: string, endpoint: string) => ({ host, name: "orders API", endpoint, method: "GET", kind: "json-api", classes: ["idor"], why: "takes an id" });
+      const r = applyRecon(tdb, id, sc, { pages: [page("api.example.test", "/v1/orders/{id}"), page("api.example.test", "/made/up"), page("evil.test", "/v1/orders/{id}"), page("dead.example.test", "/v1/orders/{id}")], junk: [junk] }, shown);
+      const cells = buildMatrix(listHosts(tdb, id), listFeatures(tdb, id));
+      const lead = (host: string) => ({ host, title: `v0 orders on ${host}`, class: "auth-bypass", facts: "400 without login", steps: "GET /v0/orders/0", proof: "an order" });
+      const more = applyRecon(tdb, id, sc, { pages: [], leads: [lead("https://api.example.test:443/"), lead("evil.test")], junk: [] }, shown);
+      const ready = reconLeads(tdb, getRun(tdb, id)!, sc, 12);
+      const leadsOk = more.leads === 1 && ready.length === 1 && ready[0].host === "api.example.test";
+      tdb.prepare("DELETE FROM runs WHERE id = ?").run(id);
+      const got = cells.map((c) => `${c.host} ${c.cls}`).join();
+      return { ok: ids && leadsOk && r.kept === 1 && r.junk === 1 && r.dropped.length === 3 && got === "api.example.test idor", detail: `${JSON.stringify(r)} ${got}` };
+    });
+
     await attempt("a stopped run whose process still works is stopping, not hunting", () => {
       const id = createRun(tdb, { target: "state", program: "state", goal: "state", brief_path: "" });
       const lock = path.join(runDir(id), "loop.pid");
@@ -380,7 +405,7 @@ export async function runSelftest(opts: { offline?: boolean; verbose?: boolean; 
         const all = allHunts();
         const headers = all.map((h) => `${h.run.target}:${h.run.id}:${withConfig(h.config, () => settings().header?.name)}`).sort().join();
         const same = process.env.PI_BUGHUNT_CONFIG === path.join(dir, "config.json");
-        const found = ["1", "2", "sec", "3"].map((x) => findHunt(all, x)?.run.target ?? "-").join();
+        const found = [String(all[0]?.n), String(all[1]?.n), "sec", "99999"].map((x) => findHunt(all, x)?.run.target ?? "-").join();
         return { ok: headers === "first:1:X-A,second:1:X-B" && found === "first,second,second,-" && same && configFiles().length === 3, detail: `${headers} ${found}` };
       } finally {
         for (const [k, v] of [["PI_BUGHUNT_CONFIG", env.c], ["PI_BUGHUNT_STATE_DIR", env.s], ["PI_BUGHUNT_DB", env.d]] as const) {

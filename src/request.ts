@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { cookieHeader, fillPlaceholders, loadAccounts, ownValues, storeCookies } from "./accounts.ts";
+import { type Account, cookieHeader, fillPlaceholders, loadAccounts, ownValues, seedJar, sessionFor, storeCookies } from "./accounts.ts";
 import { maskBody, maskString } from "./mask.ts";
-import { checkSafety, learnOwnIds } from "./safety.ts";
+import { checkSafety, learnOwnIds, type SafetyRequest } from "./safety.ts";
 import { checkHost, checkUrl, currentCheckId, evidenceDirFor, loadScope, noteHostResult, reserveRequest } from "./scope.ts";
 import { researchHeader, userAgent } from "./settings.ts";
 
@@ -75,23 +75,40 @@ export interface Exchange {
   cap?: number;
 }
 
-/**
- * The one way a request leaves this machine, for the http tool and for scripts alike: scope, object
- * ids, changes, pacing and the cap are checked here, and the whole exchange is saved.
- */
-export async function sendRequest(params: RequestParams, cwd: string | undefined, signal?: AbortSignal): Promise<Exchange> {
+/** A request that passed every rule and is ready to send. */
+export interface Prepared {
+  scope: ReturnType<typeof loadScope>;
+  url: string;
+  method: string;
+  host: string;
+  accounts: Account[];
+  accountName: string;
+  account: Account | undefined;
+  headers: Record<string, string>;
+  sendBody: string | undefined;
+  checkId: string;
+  ask: SafetyRequest;
+  safety: ReturnType<typeof checkSafety>;
+  jarKey: string;
+}
+
+/** Scope, accounts, object ids and changes of one request. It sends nothing. */
+export function prepareRequest(params: RequestParams): Prepared | { refused: string } {
   const scope = loadScope();
-  const url = String(params.url ?? "");
+  let url = String(params.url ?? "");
   const method = String(params.method ?? "GET").toUpperCase();
-  const refuse = (reason: string): Exchange => ({ ok: false, blocked: true, error: reason, status: 0, headers: {}, body: "", text: `BLOCKED by scope-guard: ${reason}` });
+  const refuse = (refused: string): { refused: string } => ({ refused });
   const inScope = checkUrl(url, scope);
   if (!inScope.allowed) return refuse(inScope.reason);
   const host = new URL(url).hostname.toLowerCase();
   const accounts = loadAccounts(scope?.accounts_file);
   const accountName = String(params.account ?? "").trim();
   const account = accounts.find((a) => a.name === accountName);
-  if (accountName && accountName !== "guest" && !account) return refuse(`unknown account "${accountName}"; ours on this host: ${accounts.filter((a) => a.host === host).map((a) => a.name).join(", ") || "none"}`);
-  if (account && account.host !== host) return refuse(`account ${account.name} belongs to ${account.host}, not ${host}`);
+  if (accountName && accountName !== "guest" && !account) return refuse(`unknown account "${accountName}"; ours on this host: ${accounts.filter((a) => a.hosts.includes(host)).map((a) => a.name).join(", ") || "none"}`);
+  if (account && !account.hosts.includes(host)) return refuse(`account ${account.name} belongs to ${account.hosts.join(", ")}, not ${host}`);
+  const inUrl = fillPlaceholders(url, accounts, host, "form");
+  if (inUrl.error) return refuse(inUrl.error);
+  url = inUrl.text;
 
   const research = researchHeader();
   const headers: Record<string, string> = {};
@@ -99,8 +116,13 @@ export async function sendRequest(params: RequestParams, cwd: string | undefined
   for (const [k, v] of Object.entries(params.headers ?? {})) {
     if (k.toLowerCase() === research.name.toLowerCase()) continue;
     if (k.toLowerCase() === "host") hostHeader = String(v);
-    headers[k] = String(v);
+    const filled = fillPlaceholders(String(v), accounts, host, "plain");
+    if (filled.error) return refuse(filled.error);
+    headers[k] = filled.text;
   }
+  // The pasted session of this account; a header the worker sets itself wins, so it can test without one.
+  const given = new Set(Object.keys(headers).map((k) => k.toLowerCase()));
+  for (const [k, v] of Object.entries(sessionFor(account, host)?.headers ?? {})) if (!given.has(k.toLowerCase())) headers[k] = v;
   if (hostHeader !== undefined && !checkHost(hostHeader, scope).allowed) return refuse(`Host header ${hostHeader} is not in scope`);
   headers[research.name] = research.value;
   headers["User-Agent"] = userAgent();
@@ -124,10 +146,24 @@ export async function sendRequest(params: RequestParams, cwd: string | undefined
 
   const jarKey = account ? `${scope?.run_id ?? 0}:${account.name}` : `${scope?.run_id ?? 0}:${checkId}:guest`;
   if (accountName) {
+    seedJar(jarKey, account);
     const jar = cookieHeader(jarKey, url);
     const mine = Object.keys(headers).find((k) => k.toLowerCase() === "cookie");
     if (jar) headers[mine ?? "Cookie"] = mine ? `${jar}; ${headers[mine]}` : jar;
   }
+
+  return { scope, url, method, host, accounts, accountName, account, headers, sendBody, checkId, ask, safety, jarKey };
+}
+
+/**
+ * The one way a request leaves this machine, for the http tool and for scripts alike: scope, object
+ * ids, changes, pacing and the cap are checked here, and the whole exchange is saved.
+ */
+export async function sendRequest(params: RequestParams, cwd: string | undefined, signal?: AbortSignal): Promise<Exchange> {
+  const refuse = (reason: string): Exchange => ({ ok: false, blocked: true, error: reason, status: 0, headers: {}, body: "", text: `BLOCKED by scope-guard: ${reason}` });
+  const ready = prepareRequest(params);
+  if ("refused" in ready) return refuse(ready.refused);
+  const { scope, url, method, host, accounts, accountName, account, headers, sendBody, checkId, ask, safety, jarKey } = ready;
 
   const reservation = await reserveRequest(url, scope, { hold: true });
   if (!reservation.ok) return refuse(reservation.reason ?? "not allowed");

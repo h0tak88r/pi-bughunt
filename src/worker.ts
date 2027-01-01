@@ -21,18 +21,18 @@ import {
   updateCellResult,
   type CellRow,
   type CellVerdict,
-  type RunRow,
-} from "./ledger.ts";
-import { accountsForHost, loadAccounts, ownValues } from "./accounts.ts";
+  type RunRow, addUsage, setNote, setOutcome, SIGNED_IN, type Usage } from "./ledger.ts";
+import { accountsForHost, loadAccounts, ownValues, sessionFor } from "./accounts.ts";
 import { knownLines } from "./known.ts";
 import { browserMissing, closeBrowsers } from "./browser.ts";
 import { maskString } from "./mask.ts";
 import { skillForClass } from "./matrix.ts";
+import { RACE_MAX } from "./race.ts";
 import { findModel, workerModel } from "./models.ts";
 import { effortFor, researchHeader, type Effort } from "./settings.ts";
 import { skillFiles, skillMain } from "./skills.ts";
 import { earlierNotes, endpointsIn } from "./notes.ts";
-import { checkHost, registerCwdContext, runWithCellContext, stateDir, unregisterCwdContext, type ScopeConfig } from "./scope.ts";
+import { checkHost, registerCwdContext, runWithCellContext, stateDir, unregisterCwdContext, type ScopeConfig, metPause } from "./scope.ts";
 
 /** Requests one check may send: signing in and comparing two accounts takes more than ten. */
 export const REQUESTS_SIGNED_IN = 25;
@@ -74,7 +74,7 @@ export function requestsFor(scope: ScopeConfig, cell: CellRow): number {
 /** Tools that exist only when the planner allowed them for this check. */
 export function allowedTools(cell: CellRow, opts: { blind?: boolean } = {}): string[] {
   const a = allowanceOf(cell);
-  return [...(a.script ? ["script"] : []), ...(a.blind_xss && opts.blind !== false ? ["blind_xss"] : [])];
+  return [...(a.script ? ["script"] : []), ...(a.blind_xss && opts.blind !== false ? ["blind_xss"] : []), ...(a.race ? ["race"] : []), ...(a.callback ? ["callback"] : [])];
 }
 
 /** One line for the live view. */
@@ -88,6 +88,8 @@ export interface PiRunOptions {
   cwd: string;
   prompt: string;
   timeoutMs?: number;
+  /** Asked when the time is up, without tools: what was learned so far must not be lost. */
+  lastWords?: string;
   thinkingLevel?: Effort;
   tools?: string[];
   onEvent?: (e: AgentSessionEvent) => void;
@@ -98,6 +100,8 @@ export interface PiRunResult {
   text: string;
   sessionId: string;
   timedOut: boolean;
+  usage: Usage;
+  model: string;
   toolCalls: Array<{ name: string; blocked?: boolean; reason?: string }>;
 }
 
@@ -169,22 +173,52 @@ export async function runPiSession(opts: PiRunOptions): Promise<PiRunResult> {
     timedOut = true;
     void session.abort().catch(() => {});
   }, timeoutMs);
+  let text = "";
   try {
     await session.prompt(opts.prompt);
+    text = session.getLastAssistantText() ?? "";
+    if (timedOut && opts.lastWords && !/^[\s*_#>`-]*VERDICT/im.test(text)) {
+      session.setActiveToolsByName([]);
+      const end = setTimeout(() => void session.abort().catch(() => {}), 90_000);
+      try {
+        await session.prompt(opts.lastWords);
+        text = session.getLastAssistantText() || text;
+      } catch {
+        /* the earlier text stays */
+      } finally {
+        clearTimeout(end);
+      }
+    }
     const last = [...session.messages].reverse().find((m) => m.role === "assistant") as { stopReason?: string; errorMessage?: string } | undefined;
-    if (last?.stopReason === "error") throw new Error(`the model failed: ${String(last.errorMessage ?? "unknown error").slice(0, 300)}`);
+    if (last?.stopReason === "error" && !timedOut) throw new Error(`the model failed: ${String(last.errorMessage ?? "unknown error").slice(0, 300)}`);
   } finally {
     clearTimeout(timer);
     unsubscribe();
   }
-  const text = session.getLastAssistantText() ?? "";
+  const usage = usageOfMessages(session.messages);
+  const model_ = session.model ? `${session.model.provider}/${session.model.id}` : "";
   try {
     session.dispose();
   } catch {
     /* ignore */
   }
-  return { text, sessionId, timedOut, toolCalls };
+  return { text, sessionId, timedOut, usage, model: model_, toolCalls };
 }
+
+/** Tokens and list price of every answer in a Pi session. */
+export function usageOfMessages(messages: ReadonlyArray<unknown>): Usage {
+  const out: Usage = { tokens_in: 0, tokens_cached: 0, tokens_out: 0, cost: 0 };
+  for (const m of messages as Array<{ role?: string; usage?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cost?: { total?: number } } }>) {
+    if (m.role !== "assistant" || !m.usage) continue;
+    out.tokens_in += (m.usage.input ?? 0) + (m.usage.cacheWrite ?? 0);
+    out.tokens_cached += m.usage.cacheRead ?? 0;
+    out.tokens_out += m.usage.output ?? 0;
+    out.cost += m.usage.cost?.total ?? 0;
+  }
+  return out;
+}
+
+const LAST_WORDS = "Your time is up. You have no tools any more and send no more requests. Write your final answer now from what you already have: what you proved, what you ruled out, and the exact next step for whoever continues. End it with the VERDICT, SEVERITY, SUMMARY, NEED and LEADS lines. Not finished is PARTIAL when you saw a real sign, else BLOCKED.";
 
 export function parseVerdict(answer: string): { verdict: CellVerdict | null; severity: string; summary: string; leads: string[]; need: string } {
   const last = (key: string): string => {
@@ -237,11 +271,15 @@ LEADS: at most 3 other things worth a test, only with a concrete sign you saw, s
 export function accountLines(scope: ScopeConfig, host: string): string[] {
   const list = accountsForHost(scope.accounts_file, host);
   if (!list.length) return [];
+  const open = list.filter((a) => sessionFor(a, host));
+  const elsewhere = [...new Set(list.flatMap((a) => a.hosts))].filter((h) => h !== host.toLowerCase());
   return [
     ``,
     `# Our test accounts on this host`,
-    `Send a request as an account with the http argument account: "${list[0].name}". Its cookies are kept between calls and shared with the validator. Sign in by loading the login page with that account, then posting the form with the placeholders {{${list[0].name}.login}} and {{${list[0].name}.password}}; the tool fills them in. Try each account's password once: if it fails, record BLOCKED.`,
-    ...list.map((a) => `- ${a.name}: ${Object.entries(a.fields).map(([k, v]) => `${k}=${v}`).join(", ")}`),
+    ...(open.length ? [`Signed in already: ${open.map((a) => a.name).join(", ")}. The operator gave their sessions; every request with account: "${open[0].name}" carries it by itself (http, browser and scripts). Do not sign in again.${open.some((a) => Object.keys(a.session!.tokens).length) ? ` Where the application wants the token somewhere else, such as in the address or a body, write ${open.flatMap((a) => Object.keys(a.session!.tokens).map((t) => `{{${a.name}.${t}}}`)).slice(0, 6).join(", ")}.` : ""}`] : []),
+    ...(elsewhere.length ? [`The same accounts also work on ${elsewhere.join(", ")}: sign in or call the API there when this host has none of its own.`] : []),
+    ...(open.length === list.length ? [] : [`Send a request as an account with the http argument account: "${list[0].name}". Its cookies are kept between calls and shared with the validator. Sign in by loading the login page with that account, then posting the form with the placeholders {{${list[0].name}.login}} and {{${list[0].name}.password}}; the tool fills them in. Try each account's password once: if it fails, record BLOCKED.`]),
+    ...list.map((a) => `- ${a.name}: ${Object.entries(a.fields).map(([k, v]) => `${k}=${v}`).join(", ") || "only its session is known; read its profile first"}`),
     `Check first that you are signed in (a page that shows the account's own name or company).`,
     list.length > 1
       ? `Prove cross-account bugs between ${list.map((a) => a.name).join(" and ")}: a value of one of them in an answer to the other.`
@@ -269,6 +307,16 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
   lines.push(`Hypothesis / first step: ${cell.hint ?? "(none given; derive it from the brief and feature)"}`);
   const accounts = accountLines(scope, cell.host);
   lines.push(...accounts);
+  if (cell.tries) {
+    // Another try: start where the last one ended.
+    let before = "";
+    try {
+      before = fs.readFileSync(path.join(runDirFor(run.id), "answers", `cell-${cell.id}.md`), "utf8").trim().slice(-5000);
+    } catch {
+      /* no earlier answer */
+    }
+    if (before) lines.push(``, `# What the last try of this check found (data; go on from here, do not repeat it)`, `<earlier>`, before, `</earlier>`);
+  }
   const known = knownLines(db, run.program, cell.host);
   if (known.length) lines.push(``, `# Already known (do not test or report these again; a different endpoint or a clearly higher impact is welcome)`, ...known);
   const notes = earlierNotes(run.brief_path, cell.host, endpointsIn(cell.hint ?? ""));
@@ -279,6 +327,8 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
   lines.push(
     allow.script ? `- script: yes. Write your own exploit script when a step needs computing or several dependent requests.` : `- script: no.`,
     allow.blind_xss ? `- blind_xss: yes, one payload, only in a field that staff or other users read later.` : `- blind_xss: no.`,
+    allow.race ? `- race: yes, at most twice, ${RACE_MAX} copies, as one of our accounts on its own object. Read the state before and after; the change is the proof.` : `- race: no.`,
+    allow.callback ? `- callback: yes. An address on the operator's own server: use it where the target may fetch or trust an address, then read what reached it. A request that arrives shows only that the target calls out. That alone is no finding: show what it opens.` : `- callback: no.`,
     `- requests: ${cap}, scripts included.`,
     `If the check cannot be finished without something that is a no here, or with more requests, do not work around it: end with BLOCKED or PARTIAL and NEED: allowance: <what>, and why. The planner can give it once.`,
   );
@@ -376,6 +426,7 @@ export async function runCellWorker(ctx: RunCellContext, cell: CellRow): Promise
           cwd,
           prompt,
           timeoutMs: ctx.timeoutMs ?? Number(process.env.PI_BUGHUNT_CELL_TIMEOUT_MS || 10 * 60_000),
+          lastWords: ctx.promptOverride ? undefined : LAST_WORDS,
           thinkingLevel: ctx.promptOverride ? "off" : effortFor(allowanceOf(cell).script ? "script_worker" : "worker"),
           tools: ctx.promptOverride ? undefined : ctx.job ? ctx.job.tools : ["read", "http", "scope_check", "save_evidence", "record_cell", "check_proof", ...POWER_TOOLS, ...allowedTools(cell)],
           onEvent: (e) => {
@@ -437,6 +488,9 @@ export async function runCellWorker(ctx: RunCellContext, cell: CellRow): Promise
     session_id: sessionId || null,
   });
   setNeed(db, cell.id, parsed.need);
+  setOutcome(db, cell.id, { summary: parsed.summary || answer.replace(/\s+/g, " ").trim().slice(0, 400), severity: parsed.severity, leads: parsed.leads, stop: result?.timedOut ? "timeout" : metPause(cell.id) && verdict !== "confirmed" && verdict !== "not_confirmed" ? "paused" : null });
+  if (accountLines(scope, cell.host).length) setNote(db, cell.id, SIGNED_IN);
+  if (result) addUsage(db, { run_id: run.id, cell_id: cell.id, role: ctx.job ? "signup" : "worker", model: result.model, ...result.usage });
   if (verdict && !fresh?.verdict) updateCellResult(db, cell.id, { verdict });
   return {
     cellId: cell.id,

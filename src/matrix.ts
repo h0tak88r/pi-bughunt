@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { insertCells, listFeatures, listHosts, type FeatureRow, type HostRow } from "./ledger.ts";
+import { insertCells, listCells, listFeatures, listHosts, type FeatureRow, type HostRow } from "./ledger.ts";
 
 export interface BugClass {
   id: string;
@@ -183,6 +183,15 @@ function plans(classes: string[], where: (host: string, f: FeatureRow) => string
   return classes.map((cls, i) => ({ cls, weight: top - i * 5, hint: (h, f) => hintFor(cls, where(h, f)) }));
 }
 
+function chosenClasses(f: FeatureRow): string[] {
+  try {
+    const v = JSON.parse(f.classes || "[]") as unknown;
+    return Array.isArray(v) ? v.map(String).filter((c) => CLASS_BY_ID.has(c)) : [];
+  } catch {
+    return [];
+  }
+}
+
 export interface CellCandidate {
   host: string;
   feature: string;
@@ -190,6 +199,7 @@ export interface CellCandidate {
   hint: string;
   score: number;
   kind: Kind;
+  chosen?: boolean;
 }
 
 function hostPriority(h: HostRow): number {
@@ -208,13 +218,13 @@ function hostPriority(h: HostRow): number {
 }
 
 /** Build ranked cells from live hosts and features; never dispatches excluded classes; caps at maxCells (default 40). */
-export function buildMatrix(hosts: HostRow[], features: FeatureRow[], opts: { maxCells?: number; maxPerHost?: number; allowedHost?: (h: string) => boolean } = {}): CellCandidate[] {
+export function buildMatrix(hosts: HostRow[], features: FeatureRow[], opts: { maxCells?: number; maxPerHost?: number; allowedHost?: (h: string) => boolean; have?: Set<string> } = {}): CellCandidate[] {
   const maxCells = Math.max(1, Math.min(40, opts.maxCells ?? 40));
   const maxPerHost = opts.maxPerHost ?? 8;
   const live = new Map(hosts.filter((h) => h.status === "live").map((h) => [h.host, h]));
   const byHost = new Map<string, FeatureRow[]>();
   for (const f of features) {
-    if (!live.has(f.host)) continue;
+    if (!live.has(f.host) || f.skip) continue;
     if (opts.allowedHost && !opts.allowedHost(f.host)) continue;
     const list = byHost.get(f.host) ?? [];
     list.push(f);
@@ -227,13 +237,17 @@ export function buildMatrix(hosts: HostRow[], features: FeatureRow[], opts: { ma
     const seen = new Set<string>();
     for (const f of feats) {
       const kind = featureKind({ ...f, tech: h.tech, notes: h.notes });
-      for (const plan of KIND_PLANS[kind]) {
+      // Pages the recon agent chose come with the classes that fit them.
+      const chosen = chosenClasses(f);
+      const list = chosen.length ? plans(chosen, (hst) => `${f.method ?? "GET"} ${f.endpoint ?? "/"} on ${hst}. ${f.about ?? ""}`.trim()) : KIND_PLANS[kind];
+      for (const plan of list) {
         if (!CLASS_BY_ID.has(plan.cls)) continue;
         const key = `${host}|${f.name}|${plan.cls}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        const score = Math.round(((kind === "signed-in" ? 110 : hp) * plan.weight) / 100);
-        candidates.push({ host, feature: f.name, cls: plan.cls, hint: plan.hint(host, f), score, kind });
+        if (opts.have?.has(key)) continue;
+        const score = chosen.length ? Math.round(108 - Math.min(40, f.rank ?? 40) / 2 - (100 - plan.weight)) : Math.round(((kind === "signed-in" ? 110 : hp) * plan.weight) / 100);
+        candidates.push({ host, feature: f.name, cls: plan.cls, hint: plan.hint(host, f), score, kind, chosen: chosen.length > 0 });
       }
     }
   }
@@ -248,7 +262,8 @@ export function buildMatrix(hosts: HostRow[], features: FeatureRow[], opts: { ma
     for (const c of candidates) {
       if (done.has(c)) continue;
       if ((perHost.get(c.host) ?? 0) >= maxPerHost) continue;
-      if (perHostClass.has(`${c.host}|${c.cls}`)) continue;
+      // Two chosen pages of a host may get the same class; guessed ones may not.
+      if (!c.chosen && perHostClass.has(`${c.host}|${c.cls}`)) continue;
       picked = c;
       break;
     }
@@ -276,7 +291,8 @@ export function applyMatrix(
 ): { inserted: number[]; candidates: CellCandidate[] } {
   const hosts = listHosts(db, runId);
   const features = listFeatures(db, runId);
-  const candidates = buildMatrix(hosts, features, opts);
+  const have = new Set(listCells(db, runId).map((c) => `${c.host}|${c.feature}|${c.cls}`));
+  const candidates = buildMatrix(hosts, features, { ...opts, have });
   if (opts.dryRun) return { inserted: [], candidates };
   const ids = insertCells(
     db,

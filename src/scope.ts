@@ -75,7 +75,7 @@ export interface ScopeConfig {
   host?: string;
   max_requests?: number;
   /** What the operator lets the planner hand out in this run. */
-  may?: { script?: boolean; blind_xss?: boolean; signup?: boolean };
+  may?: { script?: boolean; blind_xss?: boolean; signup?: boolean; race?: boolean; callback?: boolean };
   /** What this check was given. */
   allow?: Allowance;
   min_interval_ms?: number;
@@ -90,6 +90,10 @@ export interface Allowance {
   script?: boolean;
   /** The worker may place a blind XSS payload in fields of our own objects. */
   blind_xss?: boolean;
+  /** The worker may send a few copies of one request of our own account at the same moment. */
+  race?: boolean;
+  /** The worker may use an address of the operator's own server and read which requests reached it. */
+  callback?: boolean;
   /** The worker registers test accounts of ours (signup.ts); never set by the planner. */
   signup?: boolean;
   /** Requests for the check; the hard limit stays 50. */
@@ -234,6 +238,8 @@ interface GuardState {
   /** Timeouts, 429 and 503 in a row, and until when the host is left alone. */
   hostFails: Record<string, number>;
   hostPausedUntil: Record<string, number>;
+  /** Checks that were refused a request because their host was paused. */
+  pausedChecks?: Record<string, boolean>;
 }
 
 const g = globalThis as typeof globalThis & { __PI_BUGHUNT_GUARD__?: GuardState };
@@ -259,6 +265,20 @@ export function noteHostResult(host: string, healthy: boolean): boolean {
   s.hostPausedUntil[host] = Date.now() + HOST_PAUSE_MS;
   s.hostFails[host] = 0;
   return true;
+}
+
+/** Until when a host is left alone, or 0. */
+export function pausedUntil(host: string): number {
+  const until = guardState().hostPausedUntil[host.toLowerCase()] ?? 0;
+  return until > Date.now() ? until : 0;
+}
+
+/** True once per check that met a paused host. */
+export function metPause(checkId: string | number): boolean {
+  const p = guardState().pausedChecks;
+  const hit = Boolean(p?.[String(checkId)]);
+  if (p) delete p[String(checkId)];
+  return hit;
 }
 
 export function requestCap(scope: ScopeConfig | null): number {
@@ -325,6 +345,7 @@ export async function reserveRequest(rawUrl: string, scope: ScopeConfig | null =
   const refuse = (): string | undefined => {
     if ((state.counts[checkId] ?? 0) >= cap) return `per-check request cap reached (${cap} requests for check ${checkId})`;
     const until = state.hostPausedUntil[host] ?? 0;
+    if (until > Date.now()) (state.pausedChecks ??= {})[seqId] = true;
     if (until > Date.now()) return `${host} stopped answering normally; it is left alone until ${new Date(until).toISOString()}. Record BLOCKED`;
     return undefined;
   };

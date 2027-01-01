@@ -5,7 +5,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { cookieHeader, jarCookies, setJar, type Account } from "./accounts.ts";
+import { cookieHeader, jarCookies, seedJar, sessionFor, setJar, type Account } from "./accounts.ts";
 import { checkSafety, learnOwnIds } from "./safety.ts";
 import { checkUrl, noteHostResult, reserveRequest, stateDir, type ScopeConfig, signinHosts } from "./scope.ts";
 import { expandHome, researchHeader, settings } from "./settings.ts";
@@ -336,6 +336,10 @@ export class Browser {
       body = Buffer.concat(parts.map((x) => Buffer.from(x.bytes!, "base64"))).toString("utf8");
     }
     const headers: Record<string, string> = { ...p.request.headers, [researchHeader().name]: researchHeader().value };
+    if (!code && method !== "OPTIONS") {
+      const given = new Set(Object.keys(headers).map((k) => k.toLowerCase()));
+      for (const [k, v] of Object.entries(sessionFor(account, u.hostname)?.headers ?? {})) if (!given.has(k.toLowerCase())) headers[k] = v;
+    }
     const safety = checkSafety({ method, url, headers: p.request.headers, body, account: account?.name }, scope, accounts, checkId);
     if (!safety.ok) return void (await this.fail(p, safety.reason ?? "not allowed"));
     if (code && ++this.scripts > SCRIPT_CAP) return void (await this.fail(p, `more than ${SCRIPT_CAP} script files in one check`));
@@ -429,6 +433,7 @@ export class Browser {
   }
 
   private async syncCookies(): Promise<void> {
+    seedJar(this.owner.jarKey, this.owner.account);
     const list = jarCookies(this.owner.jarKey);
     const now = JSON.stringify(list);
     if (now === this.cookiesSent) return;
