@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -140,6 +141,14 @@ export async function runChatChecks(): Promise<Check[]> {
     const last = lines[lines.length - 1];
     finishCell(db, quiet, { state: "done", verdict: "blocked" });
     return (board.includes("(new) Look at the API first") && lines.some((l) => l.text === "ANSWER-ONE") && last.text === "QUESTION-TWO" && last.open === true) || JSON.stringify(lines);
+  });
+
+  await check("the command line prints a chat and writes to a worker", async () => {
+    const cli = (...a: string[]): string => execFileSync(process.execPath, ["--no-warnings", path.join(import.meta.dirname, "..", "bin", "pi-bughunt.mjs"), ...a], { encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe"] });
+    const printed = cli("chat", String(id), "--run", String(run.id));
+    const planner = cli("chat", "planner", "--run", String(run.id));
+    const wrote = cli("say", String(id), "FROM-THE-SHELL", "--run", String(run.id));
+    return (printed.includes("you: FIRST-WORDS") && printed.includes("worker: Understood") && planner.includes("QUESTION-TWO") && wrote.includes("SAID to check") && messagesFor(db, run.id, chatOf(id), "waiting").some((m) => m.text === "FROM-THE-SHELL")) || JSON.stringify({ printed: printed.slice(0, 500), planner: planner.slice(0, 300), wrote });
   });
 
   db.close();

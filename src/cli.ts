@@ -799,6 +799,9 @@ function cmdDig(db: DatabaseSync, parsed: Parsed): void {
   console.log(`QUEUED check #${made}: a closer look at #${id}`);
 }
 
+/** `chat 59` prints the chat of a check; `chat` alone opens the terminal. */
+const READS_CHAT = /^(?:#?\d+|validate-\d+|planner)$/;
+
 /** The chat of a check, its validator (validate-12) or the planner. */
 function cmdChat(db: DatabaseSync, parsed: Parsed): void {
   const run = resolveRun(db, parsed.flags);
@@ -1474,7 +1477,7 @@ async function main(argv: string[]): Promise<number> {
     if (!hunt) throw new Error(`no hunt "${huntName}"; pi-bughunt runs lists them`);
     if (argv[0] === "init" || argv.includes("--run")) throw new Error("--hunt names an existing hunt; leave out --run, and do not use it with init");
     if (argv[0] !== "questions") process.env.PI_BUGHUNT_CONFIG = hunt.config;
-    if (argv.length && argv[0] !== "chat" && argv[0] !== "questions") argv.push("--run", String(hunt.run.id));
+    if (argv.length && (argv[0] !== "chat" || READS_CHAT.test(argv[1] ?? "")) && argv[0] !== "questions") argv.push("--run", String(hunt.run.id));
   }
   if (background) {
     if (!IN_BACKGROUND.has(argv[0])) throw new Error(`--background works with ${[...IN_BACKGROUND].join(", ")}`);
@@ -1483,7 +1486,7 @@ async function main(argv: string[]): Promise<number> {
   }
   // No command: the terminal chat. Options without a command (-p "...", --model ...) are Pi's own.
   const first = argv[0] ?? "";
-  if (first === "chat" || !argv.length || (first.startsWith("-") && !["--help", "-h"].includes(first))) {
+  if ((first === "chat" && !READS_CHAT.test(argv[1] ?? "")) || !argv.length || (first.startsWith("-") && !["--help", "-h"].includes(first))) {
     return (await import("./chat.ts")).startChat(first === "chat" ? argv.slice(1) : argv);
   }
   const parsed = parseArgs(argv);
