@@ -266,6 +266,8 @@ interface GuardState {
   /** Timeouts, 429 and 503 in a row, and until when the host is left alone. */
   hostFails: Record<string, number>;
   hostPausedUntil: Record<string, number>;
+  /** Pauses in a row: the first one is short. */
+  hostPauses?: Record<string, number>;
   /** Checks that were refused a request because their host was paused. */
   pausedChecks?: Record<string, boolean>;
 }
@@ -280,17 +282,21 @@ function guardState(): GuardState {
 
 export const HOST_FAIL_LIMIT = 2;
 export const HOST_PAUSE_MS = 30 * 60_000;
+export const FIRST_PAUSE_MS = 5 * 60_000;
 
-/** After two timeouts, 429s or 503s in a row the host is left alone for 30 minutes. */
+/** After two timeouts, 429s or 503s in a row the host is left alone: 5 minutes, and 30 when it fails again after that. */
 export function noteHostResult(host: string, healthy: boolean): boolean {
   const s = guardState();
   if (healthy) {
     s.hostFails[host] = 0;
+    if (s.hostPauses) s.hostPauses[host] = 0;
     return false;
   }
   s.hostFails[host] = (s.hostFails[host] ?? 0) + 1;
   if (s.hostFails[host] < HOST_FAIL_LIMIT) return false;
-  s.hostPausedUntil[host] = Date.now() + HOST_PAUSE_MS;
+  const before = ((s.hostPauses ??= {})[host] ??= 0);
+  s.hostPauses[host]++;
+  s.hostPausedUntil[host] = Date.now() + (before ? HOST_PAUSE_MS : FIRST_PAUSE_MS);
   s.hostFails[host] = 0;
   return true;
 }

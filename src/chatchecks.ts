@@ -124,6 +124,12 @@ export async function runChatChecks(): Promise<Check[]> {
     return (r.asks.length === 2 && said(r.asks[0]).includes("HELLO") && said(r.asks[0]).includes("# Your cell") && said(r.asks[1]).includes("has not written again") && r.outcome.verdict === "blocked") || JSON.stringify({ n: r.asks.length, verdict: r.outcome.verdict });
   });
 
+  await check("a model that stops without a word is asked for its answer", async () => {
+    const mute = insertCells(db, run.id, [{ host: "a.example.test", feature: "mute", cls: "idor" }])[0];
+    const r = await work(mute, [() => ({ tool: ["scope_check", look] }), () => ({}), () => ({ text: "VERDICT: PARTIAL\nSEVERITY: Low\nSUMMARY: a sign" })]);
+    return (r.asks.length === 3 && said(r.asks[2]).includes("stopped without your final answer") && r.outcome.verdict === "partial" && r.outcome.state === "done") || JSON.stringify({ n: r.asks.length, o: r.outcome });
+  });
+
   await check("the planner reads what you write, and open questions stand at the end of its chat", async () => {
     const one = addBlocker(db, { run_id: run.id, question: "QUESTION-ONE" });
     addBlocker(db, { run_id: run.id, question: "QUESTION-TWO" });

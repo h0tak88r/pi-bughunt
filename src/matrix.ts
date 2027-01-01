@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { isStaticFile } from "./routes.ts";
 import { insertCells, listCells, listFeatures, listHosts, type FeatureRow, type HostRow } from "./ledger.ts";
 
 export interface BugClass {
@@ -224,7 +225,8 @@ export function buildMatrix(hosts: HostRow[], features: FeatureRow[], opts: { ma
   const live = new Map(hosts.filter((h) => h.status === "live").map((h) => [h.host, h]));
   const byHost = new Map<string, FeatureRow[]>();
   for (const f of features) {
-    if (!live.has(f.host) || f.skip) continue;
+    // A file that is only handed out has nothing to test, unless the recon agent saw a reason.
+    if (!live.has(f.host) || f.skip || (isStaticFile(f) && !chosenClasses(f).length)) continue;
     if (opts.allowedHost && !opts.allowedHost(f.host)) continue;
     const list = byHost.get(f.host) ?? [];
     list.push(f);

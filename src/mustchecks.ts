@@ -10,12 +10,15 @@ import { addBlocker, addFinding, addUsage, answerBlocker, createRun, digDeeper, 
 import { BUG_CLASSES } from "./matrix.ts";
 import { askedBefore, autoAnswer } from "./permissions.ts";
 import { boardText, retryable } from "./planner.ts";
+import { buildMatrix } from "./matrix.ts";
+import { parkHopeless } from "./preflight.ts";
 import { crawlSkips } from "./recon.ts";
+import { addSignedInRoutes, signedInLeft } from "./routes.ts";
 import { readRulings } from "./rulings.ts";
 import { burst, runRace } from "./race.ts";
 import { draftReport, redact } from "./report.ts";
 import { sendRequest } from "./request.ts";
-import { checkHost, resetCounters, runWithCellContext, type ScopeConfig } from "./scope.ts";
+import { checkHost, FIRST_PAUSE_MS, HOST_PAUSE_MS, noteHostResult, pausedUntil, resetCounters, runWithCellContext, type ScopeConfig } from "./scope.ts";
 import { mayLookUp } from "./smartrecon.ts";
 import { checkSafety } from "./safety.ts";
 import { expiresAt, readSession, saveSession, shellWords } from "./sessions.ts";
@@ -547,6 +550,48 @@ export async function runMustChecks(): Promise<Check[]> {
     const moved = listForbidden(up, r.id).map((b) => `${b.host}${b.path}`).join();
     up.close();
     return (seen(text(one)) === "110001" && seen(text(two)) === "011100" && board && moved === "a.example.test/admin/request,*/token/request") || JSON.stringify({ one: seen(text(one)), two: seen(text(two)), board, moved });
+  });
+
+  await check("signed-in routes come from the scripts and go first; static files get no checks", async () => {
+    const r = newRun("routes");
+    upsertHost(db, r.id, { host: "app.example.test", status: "live" });
+    upsertHost(db, r.id, { host: "api.example.test", status: "live" });
+    for (const p of ["/assets/index-1.js", "/assets/vendor-2.js", "/manifest.json"]) db.prepare("INSERT INTO features (run_id, host, name, endpoint, method, about) VALUES (?, 'app.example.test', ?, ?, 'GET', '')").run(r.id, `url ${p}`, p);
+    const [junk, idea] = insertCells(db, r.id, [{ host: "app.example.test", feature: "url /assets/index-1.js", cls: "sqli", hint: "GET /assets/index-1.js" }, { host: "app.example.test", feature: "url /assets/index-1.js", cls: "xss", hint: "[dreamer:direction] a sink in it" }]);
+    saveSession(db, r, "A", readSession("Authorization: Bearer token-of-account-a"), ["api.example.test"]);
+    const now = getRun(db, r.id)!;
+    const sc = scopeFromRun(now);
+    const asked: string[] = [];
+    const js = 'const b="https://api.example.test";get(`/api/orders/v3/${e}`);post("/api/orders/cancel");get("/api/v2/ordered_before");get("/api/cart_items/v2");get("/api/users/me");get("/api/banners");pay("https://pay.other.test/api/acceptance/payments/pay");img("/api/pic.png")';
+    const first = await addSignedInRoutes(db, now, sc, async (u) => (asked.push(u), js));
+    const second = await addSignedInRoutes(db, now, sc, async (u) => (asked.push(u), js));
+    const made = buildMatrix([{ host: "app.example.test", status: "live" }, { host: "api.example.test", status: "live" }] as never, listFeatures(db, r.id));
+    insertCells(db, r.id, made.map((c) => ({ host: c.host, feature: c.feature, cls: c.cls, hint: c.hint })));
+    parkHopeless(db, now, sc);
+    const left = signedInLeft(db, now, sc);
+    const states = [junk, idea].map((id) => getCell(db, id)!.state).join();
+    const ok = first.join() === "api.example.test cart,api.example.test orders,api.example.test users" && second.length === 0 && asked.length === 2 && made.every((c) => c.host === "api.example.test") && made.some((c) => c.feature === "signed-in orders" && c.cls === "business-logic" && c.hint.includes("/api/orders/cancel")) && states === "parked,queued" && left[0].cls === "idor" && /cart|orders/.test(left[0].feature) && left.length === made.length;
+    return ok || JSON.stringify({ first, second, asked, made: made.map((c) => `${c.host} ${c.feature} ${c.cls}`), states, left: left.map((c) => `${c.feature} ${c.cls}`) });
+  });
+
+  await check("a worker that ended without an answer is worth another try, and the first pause is short", () => {
+    const r = newRun("silent");
+    const [mute, said] = insertCells(db, r.id, [{ host: "a.example.test", feature: "x", cls: "idor" }, { host: "a.example.test", feature: "y", cls: "idor" }]);
+    finishCell(db, mute, { state: "failed", verdict: null as never });
+    finishCell(db, said, { state: "done", verdict: "not_confirmed" });
+    const again = retryable(db, r, scope).map((c) => c.id).join();
+    resetCounters();
+    const minutes = (): number => Math.round((pausedUntil("slow.example.test") - Date.now()) / 60_000);
+    const fail = (n: number): void => void Array.from({ length: n }, () => noteHostResult("slow.example.test", false));
+    fail(2);
+    const short = minutes();
+    fail(2);
+    const long = minutes();
+    noteHostResult("slow.example.test", true);
+    fail(2);
+    const fresh = minutes();
+    resetCounters();
+    return (again === String(mute) && short === FIRST_PAUSE_MS / 60_000 && long === HOST_PAUSE_MS / 60_000 && fresh === short) || JSON.stringify({ again, short, long, fresh });
   });
 
   db.close();

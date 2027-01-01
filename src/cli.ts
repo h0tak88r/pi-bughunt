@@ -7,6 +7,7 @@ import {
   openLeads,
   setOutcome,
   NOTHING_LEFT,
+  reopenCell,
   setWhy,
   statusWord,
   usageByRole,
@@ -68,6 +69,7 @@ import { chatOf, PLANNER, plannerLines, readChat, writeTo, writeToCheck, written
 import { applyAsmPlan, fetchAsmCorpus, parseAsmCorpus, previewAsmApply } from "./asmrecon.ts";
 import { applyMatrix, CLASS_BY_ID } from "./matrix.ts";
 import { clampAllowance, permitted, runPlannerRound, reconLeads } from "./planner.ts";
+import { addSignedInRoutes } from "./routes.ts";
 import { runDreamRound, type DreamResult } from "./dreamer.ts";
 import { evidenceRootFor, runCellWorker, runDirFor, scopeFromRun, parseVerdict } from "./worker.ts";
 import { runValidator } from "./validator.ts";
@@ -1072,6 +1074,11 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
   const withAccounts = [...new Set(loadAccounts(scope.accounts_file).flatMap((a) => a.hosts))];
   if (withAccounts.length) console.log(`accounts: ${accountHosts.length} of ${withAccounts.length} hosts with our accounts answer (${accountHosts.join(", ") || "none"})`);
 
+  if (withAccounts.length) {
+    const routes = await addSignedInRoutes(db, run, scope);
+    if (routes.length) console.log(`signed-in spots from the applications' scripts: ${routes.join(", ")}`);
+  }
+
   if (hadExplicitFlag && ["script", "blind-xss", "race", "callback", "requests"].some((k) => parsed.flags[k] !== undefined)) {
     // Checks the operator names himself get what he says, inside the run's own limits.
     const may = await permitted(scope);
@@ -1112,6 +1119,11 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
       console.log(`ROUND ${round}/${totalRounds}: ${told.length} checks you wrote to, no planner needed`);
     } else if (wasExplicit) {
       cellIds = explicitCells.slice();
+      // The operator names a check that ended: it runs again and goes on from its earlier answer.
+      for (const id of cellIds) {
+        const c = getCell(db, id);
+        if (c?.run_id === run.id && (c.state === "done" || c.state === "failed")) reopenCell(db, id);
+      }
       explicitCells = [];
       console.log(`ROUND ${round}/${totalRounds} explicit cells: ${cellIds.map((id) => `#${id}`).join(", ")} workers=${workers}`);
     } else if ((leads = reconLeads(db, run, scope, maxCells)).length) {

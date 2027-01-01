@@ -21,6 +21,11 @@ Fixed:
 - Your answers reached the planner only. Workers and the validator now see the ones about their check, its host or no host at all, and they stand above the check's idea.
 - "Do not call /x" in an answer was a wish. It is now refused in code for every check, also for those that already run, in any spelling of the address and for the crawler. Under a condition ("unless ...") it is only shown to the workers, and you are told so.
 - A hunt that came to its end was shown as "stopped", like one you stopped. It is now "finished".
+- Checks went to scripts, style sheets and manifests. Files that are only handed out get none any more.
+- The routes that a signed-in user has (orders, cart, cards, addresses) were not known, so they were hardly tested. They are now read from the applications' scripts, get checks of their own, come first, and the hunt is not over before they ran.
+- A worker that stopped without an answer was lost. It is now asked for the answer, and the check is worth another try.
+- Requests that a page broke off counted as a failing host, which was then left alone for 30 minutes. They no longer count, and a first pause is 5 minutes.
+- `run --cell N` runs a check again that has ended.
 
 New:
 

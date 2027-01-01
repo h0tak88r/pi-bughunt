@@ -554,6 +554,8 @@ const NEEDS_SESSION = /\b(?:account|session|credential|signed.?in|log.?in|token|
 export function listRetryable(db: DatabaseSync, runId: number, hasAccount: (host: string, since: string | null, wasSignedIn: boolean) => boolean = () => false): Array<CellRow & { again: string }> {
   const answered = listBlockers(db, runId).filter((b) => b.status === "answered" && b.cell_id);
   const out: Array<CellRow & { again: string }> = [];
+  // A worker that ended without an answer has settled nothing.
+  for (const c of listCells(db, runId, "failed")) if (c.cls !== "signup" && !c.verdict && (c.tries ?? 0) < MAX_TRIES) out.push({ ...c, again: "its worker ended without an answer" });
   for (const c of listCells(db, runId, "done")) {
     if (c.cls === "signup" || (c.verdict !== "blocked" && c.verdict !== "partial") || (c.tries ?? 0) >= MAX_TRIES) continue;
     const need = c.need ?? "";

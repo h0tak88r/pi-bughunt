@@ -18,6 +18,7 @@ import {
   listRounds,
   type CellRow,
   type RunRow, addUsage, leadsOf } from "./ledger.ts";
+import { signedInLeft } from "./routes.ts";
 import { banText } from "./rulings.ts";
 import { markRead, messagesFor, PLANNER } from "./workerchat.ts";
 import { knownLines } from "./known.ts";
@@ -51,6 +52,7 @@ How to decide:
    - callback: the worker gets an address on the operator's own server. Give it for SSRF, trusted host headers, key or metadata addresses in tokens, webhooks and imports by address.
    - requests: how many requests the check may send. 10 is normal, 25 with our accounts, up to 50 for a script that needs them.
    The board says what the operator permits in this run; anything else is ignored. Cells listed under "worth another try" may be picked too: prefer them when they were close to something, with the allowance they asked for when the reason is good.
+   Signed in comes first: where we have accounts, checks of features that start with "signed-in" (orders, cart, cards, coupons, addresses, profile) come before anything a stranger can reach. That is where High and Critical bugs are, and the hunt is not done while one of them has not run.
 8. Depth before coverage: push the best entry point further, keep two or three different routes open. A chain goes one step at a time.
 
 9. Test accounts: for hosts where we have none, the board lists cells with class=signup. A worker then registers two accounts of ours through the normal sign-up form of that host. Pick one early, on the host with the main application, because most serious bugs need accounts. Do not pick it when the policy forbids making accounts, hands out its own credentials, or ties an account to an identity, a company, a payment or a phone: then ask for accounts in needs_operator. allow is ignored for these cells.
@@ -165,8 +167,9 @@ export function boardText(db: DatabaseSync, run: RunRow, scope: ScopeConfig, bri
   const show = sorted ? features.filter((f) => f.rank != null || rank(f) > 0).slice(0, 60) : [...features].sort((a, b) => rank(b) - rank(a)).slice(0, 140);
   for (const f of show) lines.push(`- ${f.host} :: ${f.name} (${f.method ?? "GET"} ${f.endpoint ?? "/"}) auth=${f.auth ?? "?"} — ${(f.about ?? "").slice(0, 200)}`);
   const cells = listCells(db, run.id);
-  // Sign-ups first: other cells wait for them.
-  const queued = cells.filter((c) => c.state === "queued").sort((a, b) => Number(b.cls === SIGNUP) - Number(a.cls === SIGNUP));
+  // Sign-ups first: other cells wait for them. Then what our accounts can reach.
+  const first = new Set(signedInLeft(db, run, scope).map((c) => c.id));
+  const queued = cells.filter((c) => c.state === "queued").sort((a, b) => Number(b.cls === SIGNUP) - Number(a.cls === SIGNUP) || Number(first.has(b.id)) - Number(first.has(a.id)));
   lines.push(`# Matrix cells (${cells.length} total, ${queued.length} queued)`);
   lines.push(`## Queued cells (pick cell_id from this list only)`);
   for (const c of queued.slice(0, limit)) {
@@ -306,10 +309,19 @@ export async function runPlannerRound(
     if (selected.some((s) => s.cell_id === cell.id)) continue;
     if (cell.cls === SIGNUP && selected.filter((s) => s.cell.cls === SIGNUP).length >= signupsLeft(db, run.id)) continue;
     const allow = clampAllowance(item.allow, may, String(item.why ?? ""));
-    if (cell.state === "done") reopenCell(db, cell.id);
+    if (cell.state !== "queued") reopenCell(db, cell.id);
     setAllowance(db, cell.id, allow);
     selected.push({ cell_id: cell.id, why: String(item.why ?? ""), allow, cell: { ...cell, state: "queued" } });
   }
+  // The planner may see no more worth doing; signed-in checks that never ran are always worth it.
+  const left = selected.length ? [] : signedInLeft(db, run, scope).slice(0, maxSelect);
+  for (const cell of left) {
+    const why = "signed-in check that has not run yet";
+    const allow = clampAllowance({ requests: 25 }, may, why);
+    setAllowance(db, cell.id, allow);
+    selected.push({ cell_id: cell.id, why, allow, cell });
+  }
+  if (left.length) log(`planner: not done while ${left.length} signed-in checks have not run`);
   const needs = Array.isArray(answer.needs_operator) ? (answer.needs_operator as string[]).map(String) : [];
   const newBlockers: string[] = [];
   for (const q of needs) {
@@ -329,7 +341,7 @@ export async function runPlannerRound(
     roundNumber,
     model,
     assessment: String(answer.assessment ?? ""),
-    done: Boolean(answer.done),
+    done: Boolean(answer.done) && !left.length,
     needs_operator: needs,
     selected,
     newBlockers,

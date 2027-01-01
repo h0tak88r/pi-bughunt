@@ -3,6 +3,7 @@ import tls from "node:tls";
 import type { DatabaseSync } from "node:sqlite";
 import { accountsForHost, loadAccounts, sessionFor } from "./accounts.ts";
 import { listCells, listHosts, parkCell, unparkCell, upsertFeature, upsertHost, type RunRow } from "./ledger.ts";
+import { isStaticFile } from "./routes.ts";
 import { SIGNUP, signupMissing, signupsLeft } from "./signup.ts";
 import { checkHost, pausedUntil, type ScopeConfig } from "./scope.ts";
 
@@ -10,6 +11,7 @@ import { checkHost, pausedUntil, type ScopeConfig } from "./scope.ts";
 export const NEEDS_ACCOUNT = new Set(["idor", "bfla", "ato", "business-logic", "race-condition"]);
 const DEAD = /^(?:HTTP\.sys 404|Load balancer without a backend) on /;
 const NO_ACCOUNT = "needs an account of ours on this host";
+const STATIC_FILE = "a static file: nothing to test behind it";
 const NO_BACKEND = "nothing behind this host (404 page)";
 const SILENT = "host does not answer; last tried ";
 const PAUSED = "host is left alone until ";
@@ -45,6 +47,8 @@ export function parkHopeless(db: DatabaseSync, run: RunRow, scope: ScopeConfig):
     if (c.cls === SIGNUP && (noSignup || accountsForHost(scope.accounts_file, c.host).length)) why = noSignup || "this host has accounts";
     else if (NEEDS_ACCOUNT.has(c.cls) && !accountsForHost(scope.accounts_file, c.host).length) why = NO_ACCOUNT;
     else if (DEAD.test(c.hint ?? "")) why = NO_BACKEND;
+    // Ideas of the dreamer and of the operator name a script because they read it: those stay.
+    else if (isStaticFile({ name: c.feature, endpoint: null }) && !/^\[/.test(c.hint ?? "")) why = STATIC_FILE;
     else if (c.note?.startsWith(SILENT) && Date.now() - Date.parse(c.note.slice(SILENT.length)) < RETRY_MS) why = c.note;
     else if (c.note?.startsWith(PAUSED) && Date.parse(c.note.slice(PAUSED.length)) > Date.now()) why = c.note;
     if (why && c.state === "queued") {
