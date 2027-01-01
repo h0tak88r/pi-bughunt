@@ -533,9 +533,10 @@ export async function runMustChecks(): Promise<Check[]> {
     say("The phone code?", "ANSWER-B", two);
     // The domain of a mail address is not the host the address is on.
     say("A token of a free account that is not @mail.example.test?", "Do not call /token/request.");
+    say("Two own accounts?", "ANSWER-AT: T1@b.example.test, and c.example.test for the rest");
     addBlocker(db, { run_id: r.id, question: "OPEN-QUESTION" });
     const text = (id: number) => buildWorkerPrompt(db, r, scope, getCell(db, id)!, "brief");
-    const seen = (t: string) => ["ANSWER-A.", "ANSWER-ALL", "ANSWER-B", "OPEN-QUESTION", "refused in code: a.example.test/admin/request"].map((w) => (t.includes(w) ? 1 : 0)).join("");
+    const seen = (t: string) => ["ANSWER-A.", "ANSWER-ALL", "ANSWER-B", "ANSWER-AT", "OPEN-QUESTION", "refused in code: a.example.test/admin/request"].map((w) => (t.includes(w) ? 1 : 0)).join("");
     const board = boardText(db, r, scope, "").includes("- a.example.test/admin/request");
     const old = path.join(tmp, "old.db");
     db.exec(`VACUUM INTO '${old}'`);
@@ -545,7 +546,7 @@ export async function runMustChecks(): Promise<Check[]> {
     const up = openDb(old);
     const moved = listForbidden(up, r.id).map((b) => `${b.host}${b.path}`).join();
     up.close();
-    return (seen(text(one)) === "11001" && seen(text(two)) === "01100" && board && moved === "a.example.test/admin/request,*/token/request") || JSON.stringify({ one: seen(text(one)), two: seen(text(two)), board, moved });
+    return (seen(text(one)) === "110001" && seen(text(two)) === "011100" && board && moved === "a.example.test/admin/request,*/token/request") || JSON.stringify({ one: seen(text(one)), two: seen(text(two)), board, moved });
   });
 
   db.close();

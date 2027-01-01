@@ -812,15 +812,15 @@ export function removeForbidden(db: DatabaseSync, runId: number, id: number): bo
   return Number(db.prepare("DELETE FROM forbidden WHERE run_id = ? AND id = ?").run(runId, id).changes) > 0;
 }
 
-/** The hosts of the run's scope that a text names. The domain of a mail address is not one. */
-export function hostsNamed(run: Pick<RunRow, "scope_json"> | undefined, text: string): string[] {
+/** The hosts of the run's scope that a text names. The domain of a mail address is one only with `withMail`. */
+export function hostsNamed(run: Pick<RunRow, "scope_json"> | undefined, text: string, withMail = false): string[] {
   let rules: string[] = [];
   try {
     rules = (JSON.parse(run?.scope_json || "{}") as { in_scope?: string[] }).in_scope ?? [];
   } catch {
     /* no scope, no names */
   }
-  const names = String(text).toLowerCase().match(/(?<![@\w.-])(?:(?:[a-z0-9-]+\.)+[a-z]{2,}|\d{1,3}(?:\.\d{1,3}){3})/g) ?? [];
+  const names = (withMail ? String(text).replaceAll("@", " ") : String(text)).toLowerCase().match(/(?<![@\w.-])(?:(?:[a-z0-9-]+\.)+[a-z]{2,}|\d{1,3}(?:\.\d{1,3}){3})/g) ?? [];
   return [...new Set(names.map(normalizeHost))].filter((h) => rules.some((r) => hostMatches(h, r)));
 }
 

@@ -374,7 +374,8 @@ export function decidedLines(db: DatabaseSync, run: RunRow, cell: Pick<CellRow, 
   const host = cell.host.toLowerCase();
   const answers = listBlockers(db, run.id).filter((b) => {
     if (!b.answer?.trim()) return false;
-    const named = hostsNamed(run, `${b.question ?? ""} ${b.answer}`);
+    // "T1@api.example.com" names an account on that host: better one answer too many here than one too few.
+    const named = hostsNamed(run, `${b.question ?? ""} ${b.answer}`, true);
     return b.cell_id === cell.id || named.includes(host) || (!named.length && (!b.cell_id || getCell(db, b.cell_id)?.host.toLowerCase() === host));
   });
   const banned = listForbidden(db, run.id).filter((b) => b.host === "*" || hostMatches(host, b.host));
