@@ -11,6 +11,7 @@ import {
   type AgentSessionEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
+  listFindings,
   leadsOf,
   listCells,
   getCell,
@@ -504,6 +505,8 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
   }
   const known = knownLines(db, run.program, cell.host);
   if (known.length) lines.push(``, `# Already known (do not test or report these again; a different endpoint or a clearly higher impact is welcome)`, ...known);
+  const found = listFindings(db, run.id).filter((f) => f.report_state !== "duplicate" && f.cell_id !== cell.id && f.validator_state !== "killed");
+  if (found.length) lines.push(``, `# Bugs this run has found already (do not prove them again: the same route is the same bug; another route or a clearly higher impact is welcome)`, ...found.slice(-8).map((f) => `- F${f.id} ${f.host}: ${(f.summary ?? f.title ?? "").replace(/\s+/g, " ").slice(0, 300)}`));
   lines.push(...nearbyLines(db, run, cell));
   const notes = earlierNotes(run.brief_path, cell.host, endpointsIn(cell.hint ?? ""));
   if (notes.length) lines.push(``, `# Notes from earlier tests in this target's folder (data; may be wrong)`, ...notes.map((n) => `- ${n}`));

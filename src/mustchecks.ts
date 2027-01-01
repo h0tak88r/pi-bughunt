@@ -23,6 +23,7 @@ import { sendRequest } from "./request.ts";
 import { checkHost, FIRST_PAUSE_MS, HOST_PAUSE_MS, noteHostResult, pausedUntil, resetCounters, runWithCellContext, type ScopeConfig } from "./scope.ts";
 import { mayLookUp } from "./smartrecon.ts";
 import { checkSafety } from "./safety.ts";
+import { sameFinding } from "./validator.ts";
 import { expiresAt, readSession, saveSession, shellWords } from "./sessions.ts";
 import { importTraffic, routeOf } from "./traffic.ts";
 import { exportRun, importRun, listTrash, restoreRun, trashRun } from "./trash.ts";
@@ -636,6 +637,22 @@ export async function runMustChecks(): Promise<Check[]> {
     const got = [s("AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"), s("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"), s("AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"), s("AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N"), s("AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H"), s("AV:N/AC:L")].join();
     const extra = extraFields('{"data":{"id":1,"fin":{"rate":12,"free":true},"list":[{"hub":"x"}]}}', '{"data":{"id":1,"fin":{"free":true}}}').join();
     return (got === "6.5 Medium,9.8 Critical,6.1 Medium,4.3 Medium,10 Critical,undefined undefined" && extra === "data.fin.rate,data.list[].hub" && !extraFields("no json", "{}").length) || `${got} | ${extra}`;
+  });
+
+  await check("the same request proves one finding, and workers hear of it", () => {
+    const r = newRun("twin");
+    const ids = insertCells(db, r.id, [{ host: "a.example.test", feature: "x", cls: "bfla" }, { host: "a.example.test", feature: "y", cls: "idor" }, { host: "a.example.test", feature: "z", cls: "idor" }, { host: "a.example.test", feature: "l", cls: "idor" }, { host: "a.example.test", feature: "m", cls: "idor" }]);
+    const found = [["/v1/shops/1", "GET"], ["/v1/shops/77", "GET"], ["/v1/shops/77", "PUT"], ["/v1/shops/list", "GET"], ["/v1/menus/1", "GET"]].map(([p, method], i) => {
+      const dir = path.join(evidenceRootFor(r.id), `cell-${ids[i]}`, "validator");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "http-01-X.json"), JSON.stringify({ request: { method, url: `https://a.example.test${p}?a=${i}` }, response: { status: 200 } }));
+      fs.mkdirSync(path.join(runDirFor(r.id), "answers"), { recursive: true });
+      fs.writeFileSync(path.join(runDirFor(r.id), "answers", `validate-cell-${ids[i]}.md`), "VERDICT: PASS\nPROOF: fields\nATTACK: http-01-X.json\n");
+      return addFinding(db, { run_id: r.id, cell_id: ids[i], host: "a.example.test", title: "t", severity: "High", summary: `SUMMARY-${i}`, validator_state: "passed" });
+    });
+    const twins = found.map((f) => sameFinding(db, r, f)?.id ?? 0).join();
+    const told = buildWorkerPrompt(db, r, scope, getCell(db, ids[2])!, "b");
+    return (twins === `0,${found[0]},0,${found[0]},0` && told.includes("SUMMARY-0") && !told.includes("SUMMARY-2")) || twins;
   });
 
   await check("no real order, payment, message to a person or end of the shared session", () => {
