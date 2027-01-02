@@ -198,6 +198,8 @@ export class OperatorBrowser {
   async evaluate(code: string): Promise<string> {
     const blocked = await this.guard("script");
     if (blocked) return `Error: ${blocked.text}`;
+    // Nothing in this browser can stop a request on its way out, so a script here sends none.
+    if (/\bfetch\b|XMLHttpRequest|sendBeacon|WebSocket|EventSource|\bimport\s*\(|\.(?:submit|requestSubmit)\s*\(|\b(?:eval|Function)\s*\(|\$\.(?:ajax|get|post)|axios/.test(code)) return "Error: BLOCKED by scope-guard: no requests from a script in the operator's Chrome. Send it with the http tool: it is checked and saved there.";
     this.scriptUsed = true;
     const r = await this.cli(["eval", code, "--main"]);
     await this.pageUrl();
@@ -210,6 +212,92 @@ export class OperatorBrowser {
     const r = await this.cli(["screenshot", "--out", file]);
     if (r.code !== 0 || !fs.existsSync(file)) throw new Error(r.text.slice(0, 300) || "screenshot failed");
   }
+}
+
+/** Headers that a page cannot set; a request that needs one cannot go through Chrome. */
+const PAGE_CANNOT = /^(?:host|cookie|origin|referer|user-agent|connection|content-length|transfer-encoding|te|trailer|upgrade|via|expect|keep-alive|date|dnt|accept-charset|accept-encoding|access-control-.*|proxy-.*|sec-.*)$/i;
+
+export interface PageAnswer {
+  status: number;
+  statusText: string;
+  headers: Record<string, string>;
+  body: string;
+  /** The server sent the browser elsewhere. A page is not told where. */
+  redirected: boolean;
+}
+
+/** The program a page runs for one request. The body stays in the page and is fetched in a second step. */
+export function pageRequest(id: string, q: { url: string; method: string; headers: Record<string, string>; body?: string; timeoutMs: number }): string {
+  const init = { method: q.method, headers: q.headers, ...(q.body === undefined ? {} : { body: q.body }), redirect: "manual", credentials: "same-origin", cache: "no-store" };
+  return `(async()=>{const w=window.__pib??={};try{const r=await fetch(${JSON.stringify(q.url)},{...${JSON.stringify(init)},signal:AbortSignal.timeout(${q.timeoutMs})});const t=r.type==="opaqueredirect"?"":await r.text();w[${JSON.stringify(id)}]=new Blob([t]);return "PIB"+JSON.stringify({status:r.status,statusText:r.statusText,redirected:r.type==="opaqueredirect",headers:Object.fromEntries(r.headers),size:t.length})+"PIB"}catch(e){return "PIB"+JSON.stringify({error:String(e&&e.message||e)})+"PIB"}})()`;
+}
+
+const pages = new Map<string, Promise<string>>();
+
+/** A tab of ours on this host, for its requests. robots.txt is a light page of the same origin. */
+async function pageOn(context: string, origin: string): Promise<string> {
+  const key = `${context} ${origin}`;
+  const have = await pages.get(key)?.catch(() => undefined);
+  const at = (tab: string) => runCli(["--context", context, "--group", OPERATOR_GROUP, "--tab", tab, "eval", "location.origin", "--main"], 15_000);
+  if (have && (await at(have)).text.includes(origin)) return have;
+  const start = (async () => {
+    const r = await runCli(["--context", context, "--group", OPERATOR_GROUP, "tab", "new", `${origin}/robots.txt`], 30_000);
+    const tab = /"tabId"\s*:\s*(\d+)/.exec(r.text)?.[1];
+    if (!tab) throw new Error(`the operator's Chrome opened no tab: ${r.text.slice(0, 200)}`);
+    for (let i = 0; i < 20; i++) {
+      await sleep(500);
+      if ((await at(tab)).text.includes(origin)) return tab;
+    }
+    throw new Error("the operator's Chrome did not load the host");
+  })();
+  pages.set(key, start);
+  return start;
+}
+
+/**
+ * One request from a page of the host in the operator's own Chrome. The caller has checked it (scope, ids, orders,
+ * pace) and saves it, as for any other request. It is an ordinary request of an ordinary browser: nothing is disguised,
+ * and a host that refuses this one too is left alone.
+ */
+export async function requestInOperatorChrome(q: { url: string; method: string; headers: Record<string, string>; body?: string; timeoutMs: number; dir: string }): Promise<PageAnswer> {
+  const context = await operatorContext();
+  if (!context) throw new Error("the operator's Chrome is not linked");
+  const tab = await pageOn(context, new URL(q.url).origin);
+  const id = `r${Date.now()}${Math.random().toString(36).slice(2, 7)}`;
+  const on = ["--context", context, "--group", OPERATOR_GROUP, "--tab", tab];
+  const headers = Object.fromEntries(Object.entries(q.headers).filter(([k]) => !PAGE_CANNOT.test(k)));
+  const r = await runCli([...on, "eval", pageRequest(id, { ...q, headers }), "--main"], q.timeoutMs + 10_000);
+  const raw = /PIB(\{.*\})PIB/s.exec(r.text)?.[1];
+  if (!raw) throw new Error(`no answer from the operator's Chrome: ${r.text.slice(0, 200)}`);
+  // The command line prints the text as a JSON string or as it is.
+  const meta = (() => {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return JSON.parse(JSON.parse(`"${raw}"`));
+    }
+  })() as { error?: string; status: number; statusText: string; redirected: boolean; headers: Record<string, string>; size: number };
+  if (meta.error) throw new Error(meta.error);
+  let body = "";
+  if (meta.size) {
+    fs.mkdirSync(q.dir, { recursive: true });
+    const file = path.join(path.resolve(q.dir), `.${id}.body`);
+    try {
+      const s = await runCli(["save", "--json", "--out", file, ...on, `(()=>{const b=window.__pib[${JSON.stringify(id)}];delete window.__pib[${JSON.stringify(id)}];return b})()`], 60_000);
+      if (!fs.existsSync(file)) throw new Error(`the answer could not be read from Chrome: ${s.text.slice(0, 200)}`);
+      body = fs.readFileSync(file, "utf8");
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
+  }
+  return { status: meta.status, statusText: meta.statusText, headers: meta.headers, body, redirected: meta.redirected };
+}
+
+/** Why a request cannot be sent from a page, if so. */
+export function pageCannotSend(headers: Record<string, string> | undefined, url: string): string | undefined {
+  const bad = Object.keys(headers ?? {}).filter((k) => PAGE_CANNOT.test(k) && !/^(?:user-agent|accept-encoding)$/i.test(k));
+  if (bad.length) return `this host is reached through the operator's own Chrome, and a page cannot set ${bad.join(", ")}: leave it out, or record the check as BLOCKED`;
+  return url.startsWith("https://") ? undefined : "this host is reached through the operator's own Chrome: use https";
 }
 
 const g = globalThis as typeof globalThis & { __PI_BUGHUNT_OPERATOR__?: Map<string, OperatorBrowser> };

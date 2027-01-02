@@ -271,6 +271,7 @@ With a wildcard DNS record and certificate, `callback.wildcard true` gives every
 | `skills_dirs` | folders with your own hunting skills; they replace the built-in playbook of the same name |
 | `mcp.files`, `mcp.allow`, `mcp.deny` | extra MCP config files (the defaults are `~/.config/opencode/opencode.json` and `~/.claude.json`) and which servers the `mcp` tool may use; `{file:~/path}` values are read at call time |
 | `captcha.api_key`, `captcha.api_key_file` | the 2captcha key; without them it is read from `TWOCAPTCHA_API_KEY` or `~/.config/opencode/secrets/TWOCAPTCHA_API_KEY` |
+| `browser.hosts` | hosts that refuse programs and that you let the hunt reach through your own Chrome, e.g. `www.example.com,shop.example.com`. Every request to them goes out from a page there, one at a time, with the same checks, pace and evidence. Set the program's header in that Chrome too (`interceptor headers add NAME VALUE --domain HOST`). No accounts, no captchas |
 | `browser.interceptor` | another path for the `interceptor` command, for example a wrapper that a program's rules need |
 | `browser.chrome`, `browser.operator_context`, `browser.background_window` | `hidden` (default) or `operator` for your own Chrome through Interceptor; the context id to use (default: the first connected one); `false` keeps the tabs in the operator's window instead of moving them to a background one |
 | `autoar.url`, `autoar.token_file` | an [AutoAR](https://github.com/h0tak88r/AutoAR) server for recon data, known bugs and blind XSS |

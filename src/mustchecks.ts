@@ -680,6 +680,17 @@ export async function runMustChecks(): Promise<Check[]> {
     return (twins === "0,0,0" && alike === `0,${found[0]},0`) || `${twins} | ${alike}`;
   });
 
+  await check("a host reached through the operator's Chrome: forbidden headers refused, the page program is well formed", async () => {
+    const { pageCannotSend, pageRequest } = await import("./operator-browser.ts");
+    const no = [pageCannotSend({ Cookie: "a" }, "https://a.example.test/"), pageCannotSend({ Host: "b" }, "https://a.example.test/"), pageCannotSend({}, "http://a.example.test/")].every(Boolean);
+    const yes = pageCannotSend({ "Content-Type": "application/json", "X-Test": "1" }, "https://a.example.test/") === undefined;
+    const code = pageRequest("r1", { url: 'https://a.example.test/"</script>', method: "POST", headers: { "X-Test": "1" }, body: '{"a":"`${1}"}', timeoutMs: 1000 });
+    const seen: unknown[] = [];
+    const run = new Function("window", "fetch", `return ${code}`) as (w: object, f: unknown) => Promise<string>;
+    const out = await run({}, async (u: string, i: { body: string; redirect: string }) => (seen.push(u, i.body, i.redirect), new Response("hi", { status: 201 })));
+    return (no && yes && /"status":201/.test(out) && seen.join("|") === 'https://a.example.test/"</script>|{"a":"`${1}"}|manual') || `${no} ${yes} ${out} ${seen.join("|")}`;
+  });
+
   await check("no real order, payment, message to a person or end of the shared session", () => {
     const withSession = [{ name: "A", host: "api.example.test", hosts: ["api.example.test"], login: "", password: "", fields: { user_id: "5911286" }, session: { hosts: ["api.example.test"], headers: { Authorization: "Bearer x" }, cookies: "", tokens: {} } }] as never;
     const go = (method: string, p: string, sc: ScopeConfig = scope) => (checkSafety({ method, url: `https://api.example.test${p}`, headers: {}, body: method === "GET" ? null : "{}", account: "A" }, sc, withSession, `real-${method}${p}`).ok ? 1 : 0);

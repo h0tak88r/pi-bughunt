@@ -5,7 +5,8 @@ import { type Account, cookieHeader, fillPlaceholders, loadAccounts, ownValues, 
 import { maskBody, maskString } from "./mask.ts";
 import { checkSafety, learnOwnIds, type SafetyRequest } from "./safety.ts";
 import { checkHost, checkUrl, currentCheckId, evidenceDirFor, loadScope, noteHostResult, reserveRequest } from "./scope.ts";
-import { researchHeader, userAgent } from "./settings.ts";
+import { pageCannotSend, requestInOperatorChrome } from "./operator-browser.ts";
+import { researchHeader, throughOperator, userAgent } from "./settings.ts";
 
 const MAX_BODY = 200_000;
 const MAX_SCRIPT = 8_000_000;
@@ -178,6 +179,11 @@ export async function sendRequest(params: RequestParams, cwd: string | undefined
   if ("refused" in ready) return refuse(ready.refused);
   const { scope, url, method, host, accounts, accountName, account, headers, sendBody, checkId, ask, safety, jarKey, without } = ready;
 
+  // A host that only the operator's own Chrome reaches: the same checks, pace and evidence, another way out.
+  const inChrome = throughOperator(new URL(url).hostname);
+  const cannot = inChrome ? (accountName ? "this host is reached through the operator's own Chrome, which cannot switch between accounts: send it without account" : pageCannotSend(params.headers, url)) : undefined;
+  if (cannot) return refuse(cannot);
+
   const reservation = await reserveRequest(url, scope, { hold: true });
   if (!reservation.ok) return refuse(reservation.reason ?? "not allowed");
   try {
@@ -202,6 +208,18 @@ export async function sendRequest(params: RequestParams, cwd: string | undefined
   const combined = signals.length > 1 && typeof AbortSignal.any === "function" ? AbortSignal.any(signals) : signals[signals.length - 1];
 
   try {
+    if (inChrome) {
+      const r = await requestInOperatorChrome({ url, method, headers, body: sendBody, timeoutMs, dir: evidenceDir });
+      status = r.status;
+      statusText = r.redirected ? "a redirect; a page is not told its status or where it leads" : r.statusText;
+      respHeaders = r.headers;
+      if (/javascript|ecmascript/i.test(r.headers["content-type"] ?? "") || /\.m?js$/i.test(new URL(url).pathname)) maxBody = MAX_SCRIPT;
+      // A shop page carries its settings and the addresses of its apps far down.
+      else if (/html/i.test(r.headers["content-type"] ?? "")) maxBody = 3_000_000;
+      bytes = Buffer.byteLength(r.body);
+      truncated = r.body.length > maxBody;
+      bodyText = r.body.slice(0, maxBody);
+    } else {
     const res = await fetch(url, {
       method,
       headers,
@@ -223,6 +241,7 @@ export async function sendRequest(params: RequestParams, cwd: string | undefined
     bytes = read.bytes;
     if (accountName) cookiesKept = storeCookies(jarKey, url, res.headers.getSetCookie());
     truncated = read.truncated;
+    }
   } catch (e) {
     error = e instanceof Error ? (e.name === "TimeoutError" ? `timeout after ${timeoutMs} ms` : e.message) : String(e);
   }
@@ -242,7 +261,7 @@ export async function sendRequest(params: RequestParams, cwd: string | undefined
   const record = {
     at: new Date().toISOString(),
     check: checkId,
-    request: { method, url: maskString(url, { ...maskBase, level: "evidence" }), account: account?.name ?? null, headers: { ...headers }, body: sendBody === undefined ? null : forDisk(sendBody) },
+    request: { method, url: maskString(url, { ...maskBase, level: "evidence" }), account: account?.name ?? null, ...(inChrome ? { through: "the operator's own Chrome" } : {}), headers: { ...headers, ...(inChrome ? { "User-Agent": "(that of the operator's Chrome)" } : {}) }, body: sendBody === undefined ? null : forDisk(sendBody) },
     reservation: { used: reservation.used, cap: reservation.cap, waited_ms: reservation.waited_ms },
     note: params.note ?? null,
     response: error

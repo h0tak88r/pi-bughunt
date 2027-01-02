@@ -10,7 +10,7 @@ import { DETECT_JS, injectJs, parseDetect, solveTask, taskFor } from "../src/cap
 import { balance as captchaBalance } from "../src/captcha.ts";
 import { mcpCall, mcpServers, mcpTools } from "../src/mcp.ts";
 import { operatorBrowserFor, operatorContext, operatorMissing, type OperatorBrowser } from "../src/operator-browser.ts";
-import { settings } from "../src/settings.ts";
+import { settings, throughOperator } from "../src/settings.ts";
 import { blindMissing, blindPayload, blindReports } from "../src/blind.ts";
 import { codec, type CodecAction } from "../src/codec.ts";
 import { readInbox } from "../src/inbox.ts";
@@ -22,6 +22,16 @@ import { runScript, SCRIPT_MINUTES } from "../src/script.ts";
 import { markVerified, marksOf } from "../src/signup.ts";
 import { readSkill, searchSkills, skillFiles, skillNames } from "../src/skills.ts";
 
+/** By worker folder: its last page was opened in the operator's Chrome. */
+const lastReal = new Map<string, boolean>();
+/** The page is on a host that only the operator's own Chrome reaches. */
+const realOnly = (url: string | undefined): boolean => {
+  try {
+    return Boolean(url) && throughOperator(new URL(url!).hostname);
+  } catch {
+    return false;
+  }
+};
 const ok = (text: string, details: Record<string, unknown> = {}) => ({ content: [{ type: "text" as const, text }], details });
 const no = (text: string) => ({ isError: true, content: [{ type: "text" as const, text }], details: {} });
 const literals = (xs: string[]) => Type.Union(xs.map((x) => Type.Literal(x)));
@@ -70,7 +80,12 @@ export default function powerTools(pi: ExtensionAPI) {
     }),
     async execute(_id, params, _signal, _update, ctx) {
       return withCwdCellContext(ctx?.cwd, async () => {
-        const which = params.chrome ?? settings().browser?.chrome ?? "hidden";
+        // read, act and the rest go on where the last page was opened.
+        const real = params.url ? realOnly(params.url) : lastReal.get(ctx?.cwd ?? "") === true;
+        if (params.url) lastReal.set(ctx?.cwd ?? "", real);
+        if (real && params.account) return no("This host is reached through the operator's own Chrome, which cannot switch between accounts: leave account out.");
+        if (real && params.action === "xss_check") return no("XSS cannot be proven by itself in the operator's Chrome. Show with http that the payload arrives unescaped where it would run, and end with PARTIAL and the exact address: the operator or a later check proves it.");
+        const which = real ? "operator" : (params.chrome ?? settings().browser?.chrome ?? "hidden");
         if (which === "operator") {
           const miss = await operatorMissing();
           if (miss) return no(`The operator's Chrome is not linked: ${miss}. Use chrome: hidden or http.`);
@@ -228,6 +243,7 @@ export default function powerTools(pi: ExtensionAPI) {
         }
         const scope = loadScope();
         if (!scope) return no("BLOCKED by scope-guard: no scope");
+        if (realOnly(params.url) || (!params.url && lastReal.get(ctx?.cwd ?? ""))) return no("No captcha is solved on a host that is reached through the operator's own Chrome. Record the step as BLOCKED and name the page: the operator decides.");
         const which = params.chrome ?? settings().browser?.chrome ?? "hidden";
         if (which === "operator") {
           const miss = await operatorMissing();
