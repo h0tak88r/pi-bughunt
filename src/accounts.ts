@@ -13,6 +13,8 @@ export interface AccountSession {
   tokens: Record<string, string>;
   saved_at?: string;
   expires_at?: string;
+  /** Signed in in this Chrome of the operator (Interceptor context): its requests go out from there, and no cookie is copied. */
+  chrome?: string;
 }
 
 export interface Account {
@@ -59,8 +61,8 @@ export function loadAccounts(file?: string): Account[] {
     const have = out.find((a) => a.name === name);
     if (have) {
       have.hosts = [...new Set([...have.hosts, ...s.hosts])];
-      if (Object.keys(session.headers).length || session.cookies) have.session = session;
-    } else if (Object.keys(session.headers).length || session.cookies) out.push({ name, host: s.hosts[0], hosts: [...s.hosts], login: "", password: "", fields: {}, session });
+      if (Object.keys(session.headers).length || session.cookies || session.chrome) have.session = session;
+    } else if (Object.keys(session.headers).length || session.cookies || session.chrome) out.push({ name, host: s.hosts[0], hosts: [...s.hosts], login: "", password: "", fields: {}, session });
   }
   return out;
 }

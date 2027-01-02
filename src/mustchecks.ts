@@ -27,13 +27,14 @@ import { alikeFinding, sameFinding, titleOf } from "./validator.ts";
 import { clampAllowance } from "./planner.ts";
 import { targetAllowed, siblingHosts, appDir, appFile, appHost, appOverview, appSecrets, appsInScope, appTool as appToolThere, playFile, playSignIn } from "./apps.ts";
 import { roleOf } from "./roles.ts";
+import { authzScan, bare, searchTraffic } from "./shared.ts";
 import { costOf, METERED_CAP, refuseSpend } from "./spend.ts";
 import { scopeFromCsv } from "./program.ts";
 import { expiresAt, readSession, saveSession, shellWords } from "./sessions.ts";
 import { importTraffic, routeOf } from "./traffic.ts";
 import { exportRun, importRun, listTrash, restoreRun, trashRun } from "./trash.ts";
 import { BROKE, checkHunts, launchAgent, needsStart, ROUNDS_USED, systemdUnits } from "./watchdog.ts";
-import { buildWorkerPrompt, cellScope, evidenceRootFor, nearbyLines, parseVerdict, runDirFor, scopeFromRun } from "./worker.ts";
+import { allowedTools, POWER_TOOLS, buildWorkerPrompt, cellScope, evidenceRootFor, nearbyLines, parseVerdict, runDirFor, scopeFromRun } from "./worker.ts";
 
 interface Check {
   name: string;
@@ -765,6 +766,49 @@ export async function runMustChecks(): Promise<Check[]> {
     process.env.PI_BUGHUNT_CONFIG = was;
     const near = siblingHosts(["api.example.test", "dev.example.test", "x.vendor.test", "app.example.test", "cdn.evil.test"], { in_scope: ["app.example.test"], out_of_scope: ["dev.example.test"], third_party: ["*.vendor.test"] }).join();
     return (!held.script && held.requests === 5 && free.script === true && free.race === true && free.blind_xss === false && free.requests === 40 && near === "api.example.test") || `${JSON.stringify([held, free])} ${near}`;
+  });
+
+  await check("the authorization scan finds another account's data, and leaves public pages and own pages alone", async () => {
+    const r = newRun("authz");
+    const file = path.join(tmp, "authz-accounts.json");
+    const session = (chrome?: string) => ({ hosts: ["a.test"], headers: chrome ? {} : { Authorization: "Bearer SECRET-A" }, cookies: "", tokens: {}, ...(chrome ? { chrome } : {}) });
+    fs.writeFileSync(file, JSON.stringify({ accounts: { A: { portal: "https://a.test", login: "anna@box.test", password: "x" }, B: { portal: "https://a.test", login: "bob@box.test", password: "x" } }, sessions: { A: session(), B: session("ctx-12345") } }));
+    const sc = { ...scope, in_scope: ["a.test"], accounts_file: file };
+    if (loadAccounts(file).find((a) => a.name === "B")?.session?.chrome !== "ctx-12345") return "a Chrome session was lost";
+    const dir = path.join(evidenceRootFor(r.id), "cell-7");
+    fs.mkdirSync(dir, { recursive: true });
+    const answer: Record<string, (as: string) => [number, string]> = {
+      "/api/orders/1001": () => [200, '{"order":1001,"mail":"anna@box.test"}'],
+      "/api/bills/1002": (as) => (as === "guest" ? [401, ""] : [200, '{"bill":1002,"total":4711,"lines":[1,2,3]}']),
+      "/api/me": (as) => (as === "guest" ? [401, ""] : [200, `{"mail":"${as === "A" ? "anna" : "bob"}@box.test","points":1}`]),
+      "/api/products/5": () => [200, '{"product":5,"name":"a cup of something"}'],
+      "/api/notes/9": (as) => (as === "A" ? [200, '{"note":9,"text":"private words of ours"}'] : [404, "{}"]),
+    };
+    Object.keys(answer).forEach((p, i) => {
+      const body = answer[p]("A")[1];
+      fs.writeFileSync(path.join(dir, `http-0${i + 1}-GET-x.json`), JSON.stringify({ at: `2027-01-01T00:00:0${i}Z`, request: { method: "GET", url: `https://a.test${p}`, account: "A", headers: { Authorization: "Bearer SECRET-A", "X-Test": "1" }, body: null }, response: { status: 200, bytes: body.length, headers: { "content-type": "application/json" }, sha256: "", body } }));
+    });
+    const sent: string[] = [];
+    const send = (async (s: { url: string; method: string; request: { headers: Record<string, string> } }, as: string, accounts: never) => {
+      const q = bare(s as never, accounts);
+      if (JSON.stringify(q).includes("SECRET")) sent.push("LEAK");
+      sent.push(as);
+      const [status, body] = answer[new URL(s.url).pathname](as);
+      return { ok: true, status, headers: {}, body, text: "" };
+    }) as never;
+    const first = await authzScan(db, r, sc, "", { send });
+    const again = await authzScan(db, r, sc, "", { send });
+    const got = first.found.map((f) => f.what.split(":")[0]).sort().join();
+    const cells = listCells(db, r.id).map((c) => roleOf(c)?.id).join();
+    const hit = searchTraffic(r.id, { path: "bills", text: "4711" });
+    return (got === "/api/bills/1002,/api/orders/1001" && first.looked === 5 && again.looked === 0 && cells === "authorization,authorization" && !sent.includes("LEAK") && hit.length === 1 && hit[0].startsWith("7/02")) || `${got} | ${first.looked} ${again.looked} | ${cells} | ${sent.join()} | ${hit}`;
+  });
+
+  await check("every tool a worker gets is let through by the guard", () => {
+    const guard = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), "..", "extensions", "scope-guard.ts"), "utf8");
+    const line = (name: string) => new RegExp(`const ${name} = new Set\\(\\[([^\\]]*)`).exec(guard)?.[1] ?? "";
+    const missing = [...POWER_TOOLS, "app", "traffic", ...allowedTools({ allow: '{"script":true,"blind_xss":true,"race":true,"callback":true}' } as never)].filter((t) => !line("WORKER_ALLOWED").includes(`"${t}"`));
+    return !missing.length || `refused: ${missing.join()}`;
   });
 
   await check("no real order, payment, message to a person or end of the shared session", () => {

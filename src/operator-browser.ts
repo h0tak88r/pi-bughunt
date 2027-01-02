@@ -42,6 +42,21 @@ export async function operatorContext(): Promise<string | undefined> {
   return wanted && ids.includes(wanted) ? wanted : ids[0];
 }
 
+/** Every Chrome that is linked now: one per profile with the Interceptor extension. */
+export async function operatorContexts(): Promise<string[]> {
+  return (await runCli(["contexts"], 10_000)).text.split(/\s+/).filter((x) => /^[\w-]{8,}$/.test(x));
+}
+
+/** What a linked Chrome shows on a host: to see who is signed in there. */
+export async function pageTextIn(context: string, url: string): Promise<string> {
+  const on = ["--context", context, "--group", OPERATOR_GROUP];
+  const tab = /"tabId"\s*:\s*(\d+)/.exec((await runCli([...on, "tab", "new", url], 30_000)).text)?.[1];
+  if (!tab) return "";
+  await sleep(5000);
+  const r = await runCli([...on, "--tab", tab, "eval", "location.href+' '+document.body.innerText.slice(0,400)", "--main"], 20_000);
+  return r.text;
+}
+
 export async function operatorMissing(): Promise<string | undefined> {
   if (!fs.existsSync(interceptor())) return `Interceptor is not installed (${interceptor()})`;
   const ctx = await operatorContext();
@@ -259,9 +274,9 @@ async function pageOn(context: string, origin: string): Promise<string> {
  * pace) and saves it, as for any other request. It is an ordinary request of an ordinary browser: nothing is disguised,
  * and a host that refuses this one too is left alone.
  */
-export async function requestInOperatorChrome(q: { url: string; method: string; headers: Record<string, string>; body?: string; timeoutMs: number; dir: string; guest?: boolean }): Promise<PageAnswer> {
-  const context = await operatorContext();
-  if (!context) throw new Error("the operator's Chrome is not linked");
+export async function requestInOperatorChrome(q: { url: string; method: string; headers: Record<string, string>; body?: string; timeoutMs: number; dir: string; guest?: boolean; context?: string }): Promise<PageAnswer> {
+  const context = q.context ? ((await operatorContexts()).includes(q.context) ? q.context : undefined) : await operatorContext();
+  if (!context) throw new Error(q.context ? "the Chrome of this account is not open; open it again with its profile" : "the operator's Chrome is not linked");
   const tab = await pageOn(context, new URL(q.url).origin);
   const id = `r${Date.now()}${Math.random().toString(36).slice(2, 7)}`;
   const on = ["--context", context, "--group", OPERATOR_GROUP, "--tab", tab];
