@@ -810,6 +810,15 @@ export default function bughunt(pi: ExtensionAPI) {
     },
   });
 
+  command_("hunt-retest", {
+    description: "Is a proven bug still there? /hunt-retest F5, /hunt-retest all; alone it lists them with the last result",
+    handler: async (line, ctx) => {
+      const ids = [...line.matchAll(/F?#?(\d+)/gi)].map((m) => `F${m[1]}`);
+      const all = /\ball\b/i.test(line);
+      say(ctx, (await command(which(["retest", ...(all ? ["--all"] : ids), ...(all || ids.length ? ["--background"] : [])]))).text);
+    },
+  });
+
   command_("hunt-run", {
     description: "Switch to another hunt: pick it from the list, or name it, e.g. /hunt-run example",
     handler: async (line, ctx) => {

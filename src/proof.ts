@@ -227,7 +227,7 @@ function checkTrueFalse(dir: string, attack: Exchange, control: Exchange, marker
 export function checkProof(dir: string, cls: string, claim: ProofClaim, accounts: Account[]): ProofResult {
   const no = (reason: string): ProofResult => ({ ok: false, reason });
   if (!claim.kind || claim.kind === "none") return no("no proof was named");
-  if (claim.kind === "browser") return cls === "xss" ? checkBrowser(dir, claim) : no(`"browser" proves XSS only, not ${cls}`);
+  if (claim.kind === "browser") return cls === "xss" || cls === "escalation" ? checkBrowser(dir, claim) : no(`"browser" proves XSS only, not ${cls}`);
   if (cls === "xss") return no('XSS needs a run in the browser: use xss_check and the proof kind "browser"');
   const attack = read(dir, claim.attack);
   if (typeof attack === "string") return no(`attack: ${attack}`);
@@ -239,7 +239,7 @@ export function checkProof(dir: string, cls: string, claim: ProofClaim, accounts
   const ok2xx = (x: Exchange) => x.response!.status >= 200 && x.response!.status < 300;
   const who = attack.request.account || "nobody";
 
-  if (claim.kind === "true_false") return cls === "sqli" ? checkTrueFalse(dir, attack, control, marker) : no(`"true_false" proves blind injection only, not ${cls}`);
+  if (claim.kind === "true_false") return cls === "sqli" || cls === "escalation" ? checkTrueFalse(dir, attack, control, marker) : no(`"true_false" proves blind injection only, not ${cls}`);
 
   if (claim.kind === "victim_data") {
     if (!ok2xx(attack)) return no(`the attack answered ${attack.response!.status}`);
@@ -265,7 +265,7 @@ export function checkProof(dir: string, cls: string, claim: ProofClaim, accounts
   }
 
   if (claim.kind === "content") {
-    if (!SERVER_CLASSES.has(cls)) return no(`"content" does not prove ${cls}; use victim_data, fields or state_change`);
+    if (!SERVER_CLASSES.has(cls) && cls !== "escalation") return no(`"content" does not prove ${cls}; use victim_data, fields or state_change`);
     if (marker.length < 8) return no("the marker is shorter than 8 characters");
     if (sent(attack, marker)) return no("the marker was part of the request itself; the server may only be echoing it");
     if (!has(attack, marker)) return no("the marker is not in the attack's saved response");

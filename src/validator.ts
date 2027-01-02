@@ -13,7 +13,7 @@ import { effortFor } from "./settings.ts";
 import { checkProof, parseProof } from "./proof.ts";
 import { extraFields } from "./report.ts";
 import { validatorChatOf } from "./workerchat.ts";
-import { decidedLines, sessionChat, accountLines, cellScope, allowedTools, evidenceRootFor, POWER_TOOLS, requestRules, runDirFor, runPiSession } from "./worker.ts";
+import { decidedLines, sessionChat, accountLines, cellScope, allowedTools, evidenceRootFor, POWER_TOOLS, requestRules, runDirFor, runPiSession, type PiRunResult } from "./worker.ts";
 import { skillMain } from "./skills.ts";
 import { registerCwdContext, runWithCellContext, unregisterCwdContext, type ScopeConfig } from "./scope.ts";
 
@@ -181,6 +181,64 @@ export function alikeFinding(db: DatabaseSync, run: RunRow, findingId: number): 
   return earlier.find((e) => e.at !== at && e.at?.startsWith("GET ") && (sameRoute(e.at, at) || sameRecord(run.id, cell, e.f.cell_id)))?.f;
 }
 
+export interface FreshSession {
+  answer: string;
+  sessionId: string;
+  timedOut: boolean;
+  error?: string;
+  usage?: PiRunResult["usage"];
+  model: string;
+  /** Ends its chat with the outcome. */
+  end: (text: string) => void;
+}
+
+/** A session that knows nothing of the worker's: for the validator and for a retest. */
+export async function freshSession(
+  db: DatabaseSync,
+  run: RunRow,
+  cell: CellRow,
+  o: { checkId: string; chat: string; start: string; evidenceDir: string; scope: ScopeConfig; dbPath: string; prompt: (cap: number) => string },
+): Promise<FreshSession> {
+  const runDir = runDirFor(run.id);
+  const cwd = path.join(runDir, "work", o.checkId.replace(/^validate-/, "validate-cell-"));
+  const scopeFile = path.join(runDir, "scopes", `${o.checkId}.json`);
+  for (const d of [o.evidenceDir, cwd, path.dirname(scopeFile)]) fs.mkdirSync(d, { recursive: true });
+  const checkScope = cellScope(db, run, o.scope, cell, o.checkId, o.evidenceDir, o.dbPath);
+  fs.writeFileSync(scopeFile, JSON.stringify(checkScope, null, 2) + "\n", { mode: 0o600 });
+  const out: FreshSession = { answer: "", sessionId: "", timedOut: false, model: "", end: () => {} };
+  const valCtx = { scopeFile, evidenceDir: o.evidenceDir, cellId: o.checkId, dbPath: o.dbPath, worker: true };
+  registerCwdContext(cwd, valCtx);
+  const chat = sessionChat(db, run.id, o.chat, scopeFile);
+  out.end = (text) => chat.log.end(text);
+  chat.log.add("start", o.start);
+  try {
+    const res = await runWithCellContext(valCtx, () =>
+      runPiSession({
+        cwd,
+        prompt: o.prompt(Number(checkScope.max_requests)),
+        timeoutMs: Number(process.env.PI_BUGHUNT_VALIDATOR_TIMEOUT_MS || 10 * 60_000),
+        thinkingLevel: effortFor("validator"),
+        chat,
+        tools: ["read", "http", "scope_check", "save_evidence", "check_proof", ...POWER_TOOLS, ...(readyApps(run.id).length ? ["app"] : []), ...allowedTools(cell, { blind: false })],
+        onSession: (sid) => {
+          out.sessionId = sid;
+        },
+      }),
+    );
+    Object.assign(out, { answer: res.text, usage: res.usage, model: res.model, timedOut: res.timedOut });
+  } catch (e) {
+    out.error = e instanceof Error ? e.message : String(e);
+  } finally {
+    unregisterCwdContext(cwd);
+  }
+  await closeBrowsers(checkScope, o.checkId);
+  await closeOperatorTabs(run.id, o.checkId);
+  for (const d of ["bodies", "scripts"]) fs.rmSync(path.join(cwd, d), { recursive: true, force: true });
+  const accounts = loadAccounts(o.scope.accounts_file);
+  out.answer = maskString(out.answer, { own: ownValues(accounts), secrets: accounts.map((a) => a.password), level: "evidence" });
+  return out;
+}
+
 export async function runValidator(
   db: DatabaseSync,
   run: RunRow,
@@ -191,56 +249,23 @@ export async function runValidator(
   const finding = db.prepare("SELECT * FROM findings WHERE id = ?").get(ctx.findingId) as FindingRow;
   const runDir = runDirFor(run.id);
   const evidenceDir = path.join(evidenceRootFor(run.id), `cell-${cell.id}`, "validator");
-  const cwd = path.join(runDir, "work", `validate-cell-${cell.id}`);
-  const scopesDir = path.join(runDir, "scopes");
-  fs.mkdirSync(evidenceDir, { recursive: true });
-  fs.mkdirSync(cwd, { recursive: true });
-  fs.mkdirSync(scopesDir, { recursive: true });
-  const checkId = `validate-${cell.id}`;
-  const scopeFile = path.join(scopesDir, `${checkId}.json`);
-  const checkScope = cellScope(db, run, ctx.scope, cell, checkId, evidenceDir, ctx.dbPath);
-  fs.writeFileSync(scopeFile, JSON.stringify(checkScope, null, 2) + "\n", { mode: 0o600 });
   // A second validation starts with an empty folder, so an old file cannot prove a new answer.
-  for (const f of fs.readdirSync(evidenceDir)) if (/^(?:http|browser|script)-\d+/.test(f)) fs.renameSync(path.join(evidenceDir, f), path.join(evidenceDir, `old-${Date.now()}-${f}`));
+  if (fs.existsSync(evidenceDir)) for (const f of fs.readdirSync(evidenceDir)) if (/^(?:http|browser|script)-\d+/.test(f)) fs.renameSync(path.join(evidenceDir, f), path.join(evidenceDir, `old-${Date.now()}-${f}`));
   const endpoints = endpointsOf(path.join(evidenceRootFor(run.id), `cell-${cell.id}`));
   const notes = earlierNotes(run.brief_path, cell.host, endpoints);
   for (const k of matchKnown(db, run.program, cell.host, cell.cls, endpoints).slice(0, 5)) notes.unshift(`AutoAR ${k.row.id} (${k.row.status}): ${k.row.title}`);
-  const prompt = buildValidatorPrompt(run, cell, workerAnswer, cell.evidence_path, finding, { scope: ctx.scope, notes, cap: Number(checkScope.max_requests), decided: decidedLines(db, run, cell) });
-  let answer = "";
-  let sessionId = "";
-  let timedOut = false;
-  let error: string | undefined;
-  const valCtx = { scopeFile, evidenceDir, cellId: checkId, dbPath: ctx.dbPath, worker: true };
-  registerCwdContext(cwd, valCtx);
-  const chat = sessionChat(db, run.id, validatorChatOf(cell.id), scopeFile);
-  chat.log.add("start", `Checks the claim of check #${cell.id} from zero: ${finding.title ?? cell.cls}`);
-  try {
-    const res = await runWithCellContext(valCtx, () =>
-      runPiSession({
-        cwd,
-        prompt,
-        timeoutMs: Number(process.env.PI_BUGHUNT_VALIDATOR_TIMEOUT_MS || 10 * 60_000),
-        thinkingLevel: effortFor("validator"),
-        chat,
-        tools: ["read", "http", "scope_check", "save_evidence", "check_proof", ...POWER_TOOLS, ...(readyApps(run.id).length ? ["app"] : []), ...allowedTools(cell, { blind: false })],
-        onSession: (sid) => {
-          sessionId = sid;
-        },
-      }),
-    );
-    answer = res.text;
-    addUsage(db, { run_id: run.id, cell_id: cell.id, role: "validator", model: res.model, ...res.usage });
-    timedOut = res.timedOut;
-  } catch (e) {
-    error = e instanceof Error ? e.message : String(e);
-  } finally {
-    unregisterCwdContext(cwd);
-  }
-  await closeBrowsers(checkScope, checkId);
-  await closeOperatorTabs(run.id, checkId);
-  for (const d of ["bodies", "scripts"]) fs.rmSync(path.join(cwd, d), { recursive: true, force: true });
+  const s = await freshSession(db, run, cell, {
+    checkId: `validate-${cell.id}`,
+    chat: validatorChatOf(cell.id),
+    start: `Checks the claim of check #${cell.id} from zero: ${finding.title ?? cell.cls}`,
+    evidenceDir,
+    scope: ctx.scope,
+    dbPath: ctx.dbPath,
+    prompt: (cap) => buildValidatorPrompt(run, cell, workerAnswer, cell.evidence_path, finding, { scope: ctx.scope, notes, cap, decided: decidedLines(db, run, cell) }),
+  });
+  if (s.usage) addUsage(db, { run_id: run.id, cell_id: cell.id, role: "validator", model: s.model, ...s.usage });
+  const { answer, sessionId, timedOut, error } = s;
   const accounts = loadAccounts(ctx.scope.accounts_file);
-  answer = maskString(answer, { own: ownValues(accounts), secrets: accounts.map((a) => a.password), level: "evidence" });
   const parsed: Pick<ValidatorOutcome, "verdict" | "reproduced" | "severity" | "summary"> = parseValidatorAnswer(answer);
   const proof = checkProof(evidenceDir, cell.cls, parseProof(answer), accounts);
   if (!/^[\s*_#>`-]*VERDICT/im.test(answer)) {
@@ -253,7 +278,7 @@ export async function runValidator(
     parsed.severity = "None";
     parsed.summary = `Not proven: ${proof.reason}. ${parsed.summary}`.slice(0, 800);
   }
-  chat.log.end(`${parsed.verdict}${parsed.severity !== "None" ? `, ${parsed.severity}` : ""}${parsed.summary ? `: ${parsed.summary}` : ""}`);
+  s.end(`${parsed.verdict}${parsed.severity !== "None" ? `, ${parsed.severity}` : ""}${parsed.summary ? `: ${parsed.summary}` : ""}`);
   const outcome: ValidatorOutcome = {
     ...parsed,
     proof: `${proof.ok ? "ok" : "failed"}: ${proof.reason}`,

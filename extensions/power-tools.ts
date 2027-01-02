@@ -19,8 +19,10 @@ import { appData, deviceLog, deviceOf, installApp, listDevices, openApp, release
 import { mainSkill, ROLE_BY_ID, roleSkills } from "../src/roles.ts";
 import { ranInPage } from "../src/proof.ts";
 import { refuseSpend } from "../src/spend.ts";
+import { maskString } from "../src/mask.ts";
+import { handOver, notesTo, teammates, tell } from "../src/team.ts";
 import { compareAs, replay, searchTraffic, seenById } from "../src/shared.ts";
-import { listBlind, openDb, updateBlind } from "../src/ledger.ts";
+import { getCell, listBlind, openDb, updateBlind } from "../src/ledger.ts";
 import { endpointsInFiles, grepFiles, interestingIn, pageFiles } from "../src/pagefiles.ts";
 import { checkUrl, currentCheckId, currentDbPath, evidenceDirFor, loadScope, withCwdCellContext } from "../src/scope.ts";
 import { sendRequest } from "../src/request.ts";
@@ -520,6 +522,44 @@ export default function powerTools(pi: ExtensionAPI) {
           return ok(await appData(s, scope.run_id, params.path));
         } catch (e) {
           return no(e instanceof Error ? e.message : String(e));
+        }
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: "team",
+    label: "Your team",
+    description:
+      "The other agents of this hunt. Actions: who (who works on what now, and what waits); tell {to, text} sends a fact to a check number, a specialist (authorization, api, escalator, ...) or all, and they read it at their next step; read (what was written to you); hand {to, text, host?, class?} queues a check of its own for another specialist. Costs no request.",
+    promptSnippet: "See who works on what, pass data to another agent while it works, or hand work over to another specialist",
+    promptGuidelines: [
+      "Tell the others at once what they can use, with the traffic id or file where it is saved. One fact per message.",
+      "Hand over what belongs to another specialist instead of doing it badly yourself; say what you saw and the first step.",
+    ],
+    parameters: Type.Object({
+      action: literals(["who", "tell", "read", "hand"]),
+      to: Type.Optional(Type.String({ description: "A check number, a specialist, or all (hand: a specialist)" })),
+      text: Type.Optional(Type.String({ description: "What you found and where it is saved" })),
+      host: Type.Optional(Type.String({ description: "hand: host in scope, if it is another one than yours" })),
+      class: Type.Optional(Type.String({ description: "hand: bug class" })),
+    }),
+    async execute(_id, params, _signal, _update, ctx) {
+      return withCwdCellContext(ctx?.cwd, async () => {
+        const scope = loadScope();
+        const me = Number(scope?.cell_id);
+        if (!scope?.run_id || !scope.db_path || !me) return no("only a worker with a check of its own has a team");
+        const db = openDb(scope.db_path);
+        try {
+          if (params.action === "who") return ok(teammates(db, scope.run_id, me).join("\n"));
+          if (params.action === "read") return ok(notesTo(db, scope.run_id, getCell(db, me)!).map((n) => `#${n.from_cell}: ${n.text}`).join("\n") || "nobody wrote to you");
+          const text = maskString(String(params.text ?? ""), { own: [], secrets: loadAccounts(scope.accounts_file).flatMap((a) => [a.password, ...Object.values(a.session?.tokens ?? {})]).filter(Boolean) as string[], level: "evidence" });
+          if (params.action === "tell") return ok(tell(db, scope.run_id, me, String(params.to ?? "all"), text));
+          return ok(handOver(db, scope.run_id, me, scope, { to: String(params.to ?? ""), host: params.host, cls: params.class, text }));
+        } catch (e) {
+          return no(e instanceof Error ? e.message : String(e));
+        } finally {
+          db.close();
         }
       });
     },

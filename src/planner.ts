@@ -22,6 +22,7 @@ import {
 import { signedInLeft } from "./routes.ts";
 import { banText } from "./rulings.ts";
 import { markRead, messagesFor, PLANNER } from "./workerchat.ts";
+import { teamBoard } from "./team.ts";
 import { knownLines } from "./known.ts";
 import { askedBefore, autoAnswer } from "./permissions.ts";
 import { applySignedIn, applyMatrix } from "./matrix.ts";
@@ -46,7 +47,7 @@ How to decide:
 2. Aim for bugs a program pays as High or Critical: another user's or tenant's data, account takeover, code execution, money, internal access. No tests for missing headers, version banners, self-XSS, cost-only issues, rate limits, username/email enumeration, blind/DNS-only SSRF, DoS, CVSS <= 3.9, open redirect alone, missing cookie flags/CSP, third-party services, or non-critical issues on dev/test instances.
 3. Pick ONLY from queued cells listed on the board (their integer id). Do not invent new cells. Pick at most 3 cells for this round, the best first, with a one-sentence "why" each.
 4. Do not repeat a cell that is running, done or failed. If the best next step waits for a running test, it is fine to pick fewer or none.
-5. After a confirmed bug: its sibling cells on the same host/feature and one escalation cell that builds the chain to higher impact come first.
+5. After a confirmed bug: its sibling cells on the same host/feature come first. The tool itself queues one escalation check for every proven bug, for the escalator, and checks that agents hand over to each other; both run without you.
 6. BLOCKED cells: change the approach or put what only a person can do into needs_operator, once: read the questions on the board first, and never ask for the same thing in other words. Ask only for what a person must supply: a sign-up made by hand, a credential, an order or an account that is the operator's. A question that merely asks permission ("may workers add a product to our own guest carts and change only our own ids?", "is it ok to ...") goes there too, once. @@PERMISSION@@ Never ask the operator to test, open a page, take a screenshot, film or repeat a proof: workers and the validator have a real Chrome and do all of that, and the draft report brings the pictures and the film. Where a policy wants a manual check, that is the operator reading the draft before it is sent, which is no question of yours.
 7. Decide for each cell what its worker may do beyond single requests, and give no more than the check needs:
    - script: the worker may write and run Python exploit scripts in a sandbox. Give it for chains of dependent requests, signatures and token forging, comparing answers, or extracting one value blind.
@@ -154,7 +155,7 @@ function reconSummary(runId: number): string {
 /** Leads of the recon agent that wait for a worker: they come with their steps, so no planner has to choose them. */
 export function reconLeads(db: DatabaseSync, run: RunRow, scope: ScopeConfig, max: number): CellRow[] {
   parkHopeless(db, run, scope);
-  return listCells(db, run.id, "queued").filter((c) => /^\[(?:recon|app)\] /.test(c.hint ?? "") && !c.tries).slice(0, max);
+  return listCells(db, run.id, "queued").filter((c) => /^\[(?:recon|app|escalate|team)\] /.test(c.hint ?? "") && !c.tries).slice(0, max);
 }
 
 export function boardText(db: DatabaseSync, run: RunRow, scope: ScopeConfig, briefText: string, limit = 40, may: string[] = []): string {
@@ -219,6 +220,7 @@ export function boardText(db: DatabaseSync, run: RunRow, scope: ScopeConfig, bri
   for (const r of rounds.slice(-3)) lines.push(`- round #${r.id}: ${String(r.answer_json).slice(0, 500)}`);
   const blockers = listBlockers(db, run.id).filter((b) => b.status !== "closed");
   lines.push(`# Questions to the operator (${blockers.length})\n${blockers.map((b) => `- ${b.question}${b.answer ? ` | the operator answered: ${b.answer}` : " | no answer yet"}`).join("\n") || "none"}`);
+  lines.push(teamBoard(db, run.id));
   const told = messagesFor(db, run.id, PLANNER).slice(-12);
   if (told.length) lines.push(`# What the operator wrote to you in the chat (binding, a later line stands above an earlier one)\nFollow it, and say in the assessment what you did with the ones marked new.\n${told.map((m) => `- ${m.state === "waiting" ? "(new) " : ""}${m.text.replace(/\s+/g, " ").slice(0, 1500)}`).join("\n")}`);
   const banned = listForbidden(db, run.id);

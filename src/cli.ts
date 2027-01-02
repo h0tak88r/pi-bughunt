@@ -65,6 +65,8 @@ import { isRunStopped, liveLoop } from "./runs.ts";
 import { activeProfileName, effortFor, profileNames, rawSettings, removeProfile, researchHeader, saveProfile, saveSetting, settings, settingsFile, type ProfileSpec } from "./settings.ts";
 import { autoAnswer } from "./permissions.ts";
 import { banText, rulingsText } from "./rulings.ts";
+import { queueEscalation } from "./team.ts";
+import { runRetest, retestable, retestsOf } from "./retest.ts";
 import { chatOf, PLANNER, plannerLines, readChat, writeTo, writeToCheck, writtenTo } from "./workerchat.ts";
 import { applyAsmPlan, fetchAsmCorpus, parseAsmCorpus, previewAsmApply } from "./asmrecon.ts";
 import { applyMatrix, CLASS_BY_ID } from "./matrix.ts";
@@ -694,11 +696,18 @@ async function processCell(
       console.log(`  FINDING #${findingId}: the same request proved F${twin.id}; no report of its own`);
       return { findingId, val };
     }
-    if (DRAFTABLE.has(String(listFindings(db, run.id).find((f) => f.id === findingId)?.validator_state))) await writeDraft(db, run, findingId);
+    const proved = listFindings(db, run.id).find((f) => f.id === findingId);
+    if (DRAFTABLE.has(String(proved?.validator_state))) {
+      const more = queueEscalation(db, run, fresh, { finding: findingId, severity: val.severity, summary: val.summary });
+      if (more) console.log(`  check #${more} queued for the Escalator: how far F${findingId} goes`);
+      await writeDraft(db, run, findingId);
+    }
     await notify(`[pi-bughunt] validator verdict=${val.verdict} reproduced=${val.reproduced} severity=${val.severity} for finding #${findingId} (run #${run.id} cell #${fresh.id})`);
     return { findingId, val };
   }
   if (outcome.verdict === "partial" && /^(?:critical|high|medium)$/i.test(outcome.parsed.severity)) {
+    const more = queueEscalation(db, run, fresh, { severity: outcome.parsed.severity, summary: outcome.parsed.summary });
+    if (more) console.log(`  check #${more} queued for the Escalator: the sign of #${fresh.id} is strong and not finished`);
     await notify(`[pi-bughunt] lead (run #${run.id} cell #${fresh.id}, ${outcome.parsed.severity}): ${outcome.parsed.summary.slice(0, 300)}`);
   }
   return {};
@@ -986,6 +995,40 @@ async function cmdReport(db: DatabaseSync, parsed: Parsed): Promise<void> {
   console.log("Read it against the evidence before you send it. Nothing was submitted.");
 }
 
+/** Are proven bugs still there? */
+async function cmdRetest(db: DatabaseSync, parsed: Parsed): Promise<void> {
+  const run = resolveRun(db, parsed.flags);
+  const scope = scopeFromRun(run);
+  useRunAccounts(db, run, scope);
+  const can = retestable(db, run.id);
+  const ids = parsed.positional.map((x) => Number(x.replace(/^F#?/i, "")));
+  const list = boolFlag(parsed.flags, "all") ? can : can.filter((f) => ids.includes(f.id));
+  if (!list.length || list.length < ids.length) {
+    const last = new Map(retestsOf(db, run.id).map((r) => [r.finding_id, r]));
+    console.log(`RETEST run #${run.id}: name the findings (retest F5 F7), or --all. With a proof to send again:`);
+    for (const f of can) console.log(`  F${f.id} ${f.severity}: ${f.title}${last.has(f.id) ? `\n       last retest ${last.get(f.id)!.created_at.slice(0, 16).replace("T", " ")}: ${last.get(f.id)!.verdict}. ${last.get(f.id)!.summary}` : ""}`);
+    if (ids.length) process.exitCode = 1;
+    return;
+  }
+  console.log(`RETEST of ${list.map((f) => `F${f.id}`).join(", ")} in run #${run.id}`);
+  const done = await runPool(
+    list,
+    async (f: FindingRow) => {
+      try {
+        const r = await runRetest(db, run, f, { dbPath: dbPath(), scope, note: strFlag(parsed.flags, "note", "") });
+        console.log(`  F${f.id} ${r.verdict}: ${r.summary}\n       proof check: ${r.proof}\n       answer: ${r.answer_path}`);
+        await notify(`[pi-bughunt] retest of F${f.id} (run #${run.id}): ${r.verdict}. ${r.summary.slice(0, 300)}`);
+        return { verdict: r.verdict };
+      } catch (e) {
+        console.log(`  F${f.id}: ${e instanceof Error ? e.message : String(e)}`);
+        return { verdict: "UNCLEAR" };
+      }
+    },
+    { workers: clampWorkers(numFlag(parsed.flags, "workers", 3)), maxPerHost: 1, hostOf: (f: FindingRow) => String(f.host), shouldStop: () => false },
+  );
+  console.log(`RETEST done: ${done.length} of ${list.length}`);
+}
+
 function cmdTraffic(db: DatabaseSync, parsed: Parsed): void {
   const run = resolveRun(db, parsed.flags);
   const scope = JSON.parse(run.scope_json || "{}") as ScopeConfig;
@@ -1049,7 +1092,7 @@ async function cmdWatchdog(parsed: Parsed): Promise<number> {
   return 0;
 }
 
-const IN_BACKGROUND = new Set(["hunt", "run", "recon", "plan", "practice", "dream", "serve"]);
+const IN_BACKGROUND = new Set(["hunt", "run", "recon", "plan", "practice", "dream", "serve", "retest"]);
 
 /** Start the command as a process of its own: it goes on when the app or terminal that started it closes. */
 function startInBackground(argv: string[]): void {
@@ -1271,7 +1314,7 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
       console.log(`ROUND ${round}/${totalRounds} explicit cells: ${cellIds.map((id) => `#${id}`).join(", ")} workers=${workers}`);
     } else if ((leads = reconLeads(db, run, scope, maxCells)).length) {
       cellIds = leads.map((c) => c.id);
-      console.log(`ROUND ${round}/${totalRounds}: ${cellIds.length} leads of recon and first looks at apps, no planner needed`);
+      console.log(`ROUND ${round}/${totalRounds}: ${cellIds.length} leads, hand-overs and escalations, no planner needed`);
     } else {
       let plan: Awaited<ReturnType<typeof runPlannerRound>>;
       try {
@@ -1615,6 +1658,8 @@ Your decisions
        partial results and signs nobody followed; dig queues a closer look
   report FINDING [--host H]        write a draft report with its proof files; nothing is submitted. With --host a report
                                    of its own for one of several hosts that have the same bug
+  retest [F5 F7 | --all] [--note "what was fixed"]
+       send the saved proof of a bug again: still there, fixed, or fixed and bypassed. The finding and its evidence stay
   usage                            tokens and cost; hunt --max-cost 5 or --max-tokens 20 (million) stops a hunt
 
 More
@@ -1801,6 +1846,9 @@ async function main(argv: string[]): Promise<number> {
       case "usage":
         cmdUsage(db, parsed);
         return 0;
+      case "retest":
+        await cmdRetest(db, parsed);
+        return Number(process.exitCode ?? 0);
       case "report":
         await cmdReport(db, parsed);
         return 0;
