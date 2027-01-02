@@ -28,7 +28,7 @@ import { askedBefore, autoAnswer } from "./permissions.ts";
 import { applySignedIn, applyMatrix } from "./matrix.ts";
 import { parkHopeless, newAccountSince } from "./preflight.ts";
 import { fullAutonomy, ownMailboxes, skipPermissions } from "./settings.ts";
-import { loadAccounts } from "./accounts.ts";
+import { accountsForHost, loadAccounts } from "./accounts.ts";
 import { callbackMissing } from "./callbacks.ts";
 import { formatDupRule, listDupRules } from "./dedup.ts";
 import { askModel } from "./models.ts";
@@ -47,7 +47,7 @@ How to decide:
 2. Aim for bugs a program pays as High or Critical: another user's or tenant's data, account takeover, code execution, money, internal access. No tests for missing headers, version banners, self-XSS, cost-only issues, rate limits, username/email enumeration, blind/DNS-only SSRF, DoS, CVSS <= 3.9, open redirect alone, missing cookie flags/CSP, third-party services, or non-critical issues on dev/test instances.
 3. Pick ONLY from queued cells listed on the board (their integer id). Do not invent new cells. Pick at most 3 cells for this round, the best first, with a one-sentence "why" each.
 4. Do not repeat a cell that is running, done or failed. If the best next step waits for a running test, it is fine to pick fewer or none.
-5. After a confirmed bug: its sibling cells on the same host/feature come first. The tool itself queues one escalation check for every proven bug, for the escalator, and checks that agents hand over to each other; both run without you.
+5. After a confirmed bug, hunt its variants before anything new: the developer who made this mistake here almost always made it again elsewhere. From the queued cells, pick first every cell that tests the SAME bug class on a sibling route of that host (the routes that lie next to the proven one, and the other methods of it), then the same feature and class on every OTHER in-scope host that has it. Name the proven bug in the "why" so it is clear which variant you are chasing. The tool itself also queues one escalation check for every proven bug, for the escalator, and the checks that agents hand over to each other; both run without you. Keep one or two other routes open too, but variants of a proven bug are the best spend of a worker.
 6. BLOCKED cells: change the approach or put what only a person can do into needs_operator, once: read the questions on the board first, and never ask for the same thing in other words. Ask only for what a person must supply: a sign-up made by hand, a credential, an order or an account that is the operator's. A question that merely asks permission ("may workers add a product to our own guest carts and change only our own ids?", "is it ok to ...") goes there too, once. @@PERMISSION@@ Never ask the operator to test, open a page, take a screenshot, film or repeat a proof: workers and the validator have a real Chrome and do all of that, and the draft report brings the pictures and the film. Where a policy wants a manual check, that is the operator reading the draft before it is sent, which is no question of yours.
 7. Decide for each cell what its worker may do beyond single requests, and give no more than the check needs:
    - script: the worker may write and run Python exploit scripts in a sandbox. Give it for chains of dependent requests, signatures and token forging, comparing answers, or extracting one value blind.
@@ -183,6 +183,8 @@ export function boardText(db: DatabaseSync, run: RunRow, scope: ScopeConfig, bri
   const rank = (f: (typeof features)[number]): number => Number(/signed|our accounts|both/.test(f.auth ?? "")) * 2 + Number(/^From /.test(f.about ?? ""));
   const show = sorted ? features.filter((f) => f.rank != null || rank(f) > 0).slice(0, 60) : [...features].sort((a, b) => rank(b) - rank(a)).slice(0, 140);
   for (const f of show) lines.push(`- ${f.host} :: ${f.name} (${f.method ?? "GET"} ${f.endpoint ?? "/"}) auth=${f.auth ?? "?"} — ${(f.about ?? "").slice(0, 200)}`);
+  const withAccounts = [...new Set(loadAccounts(scope.accounts_file).flatMap((a) => a.hosts))].filter((h) => accountsForHost(scope.accounts_file, h).length);
+  if (withAccounts.length) lines.push(`# Our accounts (already signed in, do not ask for them)\nWorkers send requests as these on ${withAccounts.join(", ")} by themselves; the http tool adds the session. Never put credentials for these in needs_operator.`);
   const cells = listCells(db, run.id);
   // Sign-ups first: other cells wait for them. Then what our accounts can reach.
   const first = new Set(signedInLeft(db, run, scope).map((c) => c.id));
