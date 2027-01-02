@@ -86,7 +86,7 @@ import { emptyTrash, exportRun, findTrash, importRun, KEEP_DAYS, listTrash, rest
 import { BROKE, checkHunts, installWatchdog, logLines, removeWatchdog, ROUNDS_USED, watchdogStatus } from "./watchdog.ts";
 import { listKnown, matchKnown, saveKnown } from "./known.ts";
 import { endpointsOf } from "./notes.ts";
-import { appHost, appsInScope, appInfo, playFile, playSignIn, prepareApps } from "./apps.ts";
+import { appHost, appsInScope, appInfo, playFile, playSignIn, prepareApps, targetAllowed } from "./apps.ts";
 import { ROLES, roleOf, roleSkills } from "./roles.ts";
 import { allowSpend, costOf, forbidSpend, listSpends, METERED_CAP } from "./spend.ts";
 import { addAccountHosts, dropSilentHosts, parkHopeless } from "./preflight.ts";
@@ -307,19 +307,23 @@ async function appsLogin(): Promise<void> {
    It works once, for a few minutes.
 `);
   const { createInterface } = await import("node:readline/promises");
-  const { spawnSync } = await import("node:child_process");
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
-  const echo = (on: boolean) => spawnSync("stty", [on ? "echo" : "-echo"], { stdio: "inherit" });
+  const { Writable } = await import("node:stream");
+  // readline draws what is typed by itself, so turning off the terminal's echo hides nothing: its output is muted.
+  let hide = false;
+  const screen = Object.assign(new Writable({ write: (c, _e, done) => (hide || process.stdout.write(c), done()) }), { columns: process.stdout.columns });
+  const rl = createInterface({ input: process.stdin, output: screen, terminal: true });
   try {
-    const email = (await rl.question("E-mail of that account: ")).trim();
-    echo(false);
-    const token = (await rl.question("Paste the cookie (it stays invisible), then enter: ")).trim();
-    echo(true);
+    let email = (await rl.question("E-mail of that account: ")).trim();
+    while (/^oauth2_4\//.test(email)) email = (await rl.question("That was the cookie; it comes next. First the e-mail address: ")).trim();
+    process.stdout.write("Paste the cookie (it stays invisible), then enter: ");
+    hide = true;
+    const token = (await rl.question("")).trim();
+    hide = false;
     console.log("");
     const why = await playSignIn(email, token);
     if (why) throw new Error(why);
   } finally {
-    echo(true);
+    hide = false;
     rl.close();
   }
   console.log(`Signed in. Kept in ${playFile()}, readable only by you. Next: pi-bughunt apps fetch --again`);
@@ -520,7 +524,7 @@ function printMatrixPreview(db: DatabaseSync, runId: number, candidateCount: num
 async function cmdPlan(db: DatabaseSync, parsed: Parsed): Promise<void> {
   const run = resolveRun(db, parsed.flags);
   const scope = scopeFromRun(run);
-  const allowedHost = (h: string) => checkHost(h, scope).allowed;
+  const allowedHost = (h: string) => targetAllowed(run.id, h, scope).allowed;
   const maxCells = Math.min(MAX_MATRIX_CELLS, numFlag(parsed.flags, "max-cells", MAX_MATRIX_CELLS));
   if (boolFlag(parsed.flags, "dry-run")) {
     const { inserted, candidates } = applyMatrix(db, run.id, { maxCells, allowedHost });
@@ -627,7 +631,7 @@ async function processCell(
     console.log(`WORKER cell #${fresh.id}: already ${fresh.state}; skipped`);
     return { skipped: true };
   }
-  const decision = checkHost(fresh.host, scope);
+  const decision = targetAllowed(run.id, fresh.host, scope);
   if (!decision.allowed) {
     finishCell(db, fresh.id, { state: "failed", verdict: "blocked" });
     console.log(`WORKER cell #${fresh.id}: BLOCKED host ${fresh.host} (${decision.reason}); not started`);

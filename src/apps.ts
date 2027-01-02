@@ -416,6 +416,13 @@ export function readyApps(runId: number): AppInfo[] {
   });
 }
 
+/** May a check of this run start on this target? A host by the scope; an app when it was in scope and lies unpacked here. */
+export function targetAllowed(runId: number, host: string, scope: ScopeConfig): { allowed: boolean; reason?: string } {
+  const app = appOf(host);
+  if (!app) return checkHost(host, scope);
+  return readyApps(runId).some((i) => i.platform === app.platform && i.id === app.id) ? { allowed: true } : { allowed: false, reason: "this app is not in scope or not unpacked" };
+}
+
 // ---- what the specialists read
 
 const TEXT_FILE = /\.(?:java|kt|xml|json|js|jsbundle|ts|html?|css|txt|plist|properties|strings|ya?ml|conf|cfg|ini|env|pem|graphql|smali|swift|m|h|md|map)$|(?:^|\/)index\.android\.bundle$/i;

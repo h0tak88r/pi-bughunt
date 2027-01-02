@@ -25,7 +25,7 @@ import { mayLookUp } from "./smartrecon.ts";
 import { checkSafety } from "./safety.ts";
 import { alikeFinding, sameFinding, titleOf } from "./validator.ts";
 import { clampAllowance } from "./planner.ts";
-import { siblingHosts, appDir, appFile, appHost, appOverview, appSecrets, appsInScope, appTool as appToolThere, playFile, playSignIn } from "./apps.ts";
+import { targetAllowed, siblingHosts, appDir, appFile, appHost, appOverview, appSecrets, appsInScope, appTool as appToolThere, playFile, playSignIn } from "./apps.ts";
 import { roleOf } from "./roles.ts";
 import { costOf, METERED_CAP, refuseSpend } from "./spend.ts";
 import { scopeFromCsv } from "./program.ts";
@@ -733,6 +733,8 @@ export async function runMustChecks(): Promise<Check[]> {
     const seen = appOverview(r.id, a);
     const cell = getCell(db, insertCells(db, r.id, [{ host: appHost(a), feature: "deep links", cls: "mobile-app" }])[0])!;
     const told = buildWorkerPrompt(db, r, { ...scope, in_scope: ["a.test"] }, cell, "b");
+    const start = ["android:com.example.shop", "android:com.other", "a.test", "b.test"].map((h) => Number(targetAllowed(r.id, h, { in_scope: ["a.test"] }).allowed)).join("");
+    if (start !== "1010") return `may start: ${start}`;
     const good = /\.Open exported=true BROWSABLE \| scheme=https host=\(EMPTY\)/.test(seen) && !seen.includes(".In ") && appSecrets(r.id, a).length === 1 && told.includes("You are the Android Hunter");
     return (old === "android:com.example.shop" && who === "android,authorization,business-logic,client-injection,authentication" && !all.length && no === "no,no,no" && good) || `${old} | ${who} | ${all} | ${no} | ${good} | ${seen.slice(0, 300)}`;
   });
