@@ -23,7 +23,7 @@ import { sendRequest } from "./request.ts";
 import { checkHost, FIRST_PAUSE_MS, HOST_PAUSE_MS, noteHostResult, pausedUntil, resetCounters, runWithCellContext, type ScopeConfig } from "./scope.ts";
 import { mayLookUp } from "./smartrecon.ts";
 import { checkSafety } from "./safety.ts";
-import { sameFinding, titleOf } from "./validator.ts";
+import { alikeFinding, sameFinding, titleOf } from "./validator.ts";
 import { expiresAt, readSession, saveSession, shellWords } from "./sessions.ts";
 import { importTraffic, routeOf } from "./traffic.ts";
 import { exportRun, importRun, listTrash, restoreRun, trashRun } from "./trash.ts";
@@ -652,10 +652,11 @@ export async function runMustChecks(): Promise<Check[]> {
     });
     const twins = found.map((f) => sameFinding(db, r, f)?.id ?? 0).join();
     const told = buildWorkerPrompt(db, r, scope, getCell(db, ids[2])!, "b");
-    return (twins === `0,${found[0]},0,${found[0]},0` && told.includes("SUMMARY-0") && !told.includes("SUMMARY-2")) || twins;
+    const alike = found.map((f) => alikeFinding(db, r, f)?.id ?? 0).join();
+    return (twins === `0,${found[0]},0,0,0` && alike === `0,0,0,${found[0]},0` && told.includes("SUMMARY-0") && !told.includes("SUMMARY-2")) || `${twins} | ${alike}`;
   });
 
-  await check("the same record leaked through another address is the same finding", () => {
+  await check("the same record leaked through another address is only a possible duplicate", () => {
     const r = newRun("record");
     const shop = { id: 1, name: "n", fin: { rate: 1, floor: 2, ceiling: 3, vat: 4, take: 5 } };
     const bodies: Array<[string, unknown]> = [["/v1/shops/1", { data: shop }], ["/v1/wall", { data: [{ shops: [shop] }] }], ["/v1/riders/1", { data: { id: 1, name: "n", phone: "1", plate: "2", bank: "3", iban: "4", zone: "5" } }]];
@@ -674,7 +675,9 @@ export async function runMustChecks(): Promise<Check[]> {
     if (title !== "IDOR in PUT /v1/lists/{id} on a.example.test" || titleOf("IDOR in x", undefined) !== "IDOR in x") return String(title);
     updateFinding(db, found[1], { report_state: "duplicate" });
     if (!renderStatus(db, r).includes("FINDINGS (2, and 1 that are the same bug again)")) return "the status counts a duplicate";
-    return twins === `0,${found[0]},0` || twins;
+    updateFinding(db, found[1], { report_state: "none" });
+    const alike = found.map((f) => alikeFinding(db, r, f)?.id ?? 0).join();
+    return (twins === "0,0,0" && alike === `0,${found[0]},0`) || `${twins} | ${alike}`;
   });
 
   await check("no real order, payment, message to a person or end of the shared session", () => {

@@ -80,6 +80,7 @@ A program with rules of its own (another header or user agent) can have its own 
 | `/hunt-questions` | every open question of every hunt, in full |
 | `/hunt-answer 8 yes`, `/hunt-answer 3 14 yes` | answers question 8 of the hunt on screen, or question 14 of hunt 3 without switching |
 | `/hunt-session A` | signs an account of yours in with a session you paste |
+| `/hunt-dup F5`, `/hunt-dup F5 no` | says that finding F5 is the same bug as an earlier one, or a bug of its own |
 | `/hunt-rm 2`, `/hunt-undo` | moves hunt 2 to the trash for 30 days, after asking you and never while it hunts; and brings it back |
 | `/hunt-run 2` | only switches the chat to hunt 2 |
 
@@ -179,7 +180,7 @@ The sandbox is `sandbox-exec` on macOS and `bwrap` (bubblewrap) on Linux. Withou
 - **Dashboard:** `serve` answers only on your own machine, and refuses requests that another web page sends.
 - **Evidence:** answers of the target are saved as they are, so a password or token that the target sends back is in the evidence. Keep that folder private.
 - **Proof:** a finding counts only when the saved requests show it next to a control request. XSS must run in the target's own page.
-- **Known bugs:** the same endpoint with the same kind of bug is marked as a duplicate.
+- **Known bugs:** the same endpoint with the same kind of bug is marked as a duplicate. A find that only looks like an earlier one, at another address, is announced as a possible duplicate, and you decide: `pi-bughunt dup F5` marks it as the same bug, `dup F5 --not` as a bug of its own.
 
 These rules lower the risk; they do not replace the program's policy. A test can still have side effects, and a model can still be wrong.
 

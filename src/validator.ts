@@ -116,7 +116,7 @@ export function provenAt(runId: number, cellId: number | null): string | undefin
   }
 }
 
-/** The same route, or one that lies right above or below it: a list and its entries miss one and the same check. */
+/** The same route, or one that lies right above or below it: a list and its entries often miss one and the same check. */
 function sameRoute(a: string, b: string): boolean {
   const bare = (x: string): string => x.replace(/\/\{id\}$/, "");
   const [x, y] = [bare(a), bare(b)];
@@ -143,7 +143,7 @@ function shownBy(runId: number, cellId: number | null): { host: string; names: S
   }
 }
 
-/** The same record of the same server, leaked through another address: one missing check, one reward. */
+/** The same record of the same server, leaked through another address: perhaps one missing check. */
 function sameRecord(runId: number, a: number | null, b: number | null): boolean {
   const [x, y] = [shownBy(runId, a), shownBy(runId, b)];
   if (!x || !y || x.host !== y.host) return false;
@@ -157,13 +157,26 @@ export function titleOf(title: string | null, at: string | undefined): string | 
   return m ? `${(title ?? "Bug").replace(/ in .*$/s, "")} in ${m[1]} ${m[3]} on ${m[2]}` : (title ?? undefined);
 }
 
-/** An earlier finding of this run that the same request proved, or a read of the same things. */
-export function sameFinding(db: DatabaseSync, run: RunRow, findingId: number): FindingRow | undefined {
+/** The findings before this one that still count, each with the request that proved it. */
+function before(db: DatabaseSync, run: RunRow, findingId: number): { at?: string; cell: number | null; earlier: Array<{ f: FindingRow; at?: string }> } {
   const all = listFindings(db, run.id);
-  const at = provenAt(run.id, all.find((f) => f.id === findingId)?.cell_id ?? null);
-  // Only reads are taken together: a change is a bug of its own, also next to a read.
-  const matches = (x: string | undefined): boolean => Boolean(x) && (x === at || (x!.startsWith("GET ") && at!.startsWith("GET ") && sameRoute(x!, at!)));
-  return at ? all.find((f) => f.id < findingId && f.report_state !== "duplicate" && f.validator_state !== "killed" && (matches(provenAt(run.id, f.cell_id)) || (at.startsWith("GET ") && provenAt(run.id, f.cell_id)?.startsWith("GET ") && sameRecord(run.id, all.find((x) => x.id === findingId)!.cell_id, f.cell_id)))) : undefined;
+  const cell = all.find((f) => f.id === findingId)?.cell_id ?? null;
+  const earlier = all.filter((f) => f.id < findingId && f.report_state !== "duplicate" && f.validator_state !== "killed").map((f) => ({ f, at: provenAt(run.id, f.cell_id) }));
+  return { at: provenAt(run.id, cell), cell, earlier };
+}
+
+/** An earlier finding of this run that the same request proved: the same method, host and address. */
+export function sameFinding(db: DatabaseSync, run: RunRow, findingId: number): FindingRow | undefined {
+  const { at, earlier } = before(db, run, findingId);
+  return at ? earlier.find((e) => e.at === at)?.f : undefined;
+}
+
+/** An earlier finding that looks alike at another address. Whether it is one bug is for the operator and the program to say. */
+export function alikeFinding(db: DatabaseSync, run: RunRow, findingId: number): FindingRow | undefined {
+  const { at, cell, earlier } = before(db, run, findingId);
+  // Only reads: a change is a bug of its own, also next to a read.
+  if (!at?.startsWith("GET ")) return undefined;
+  return earlier.find((e) => e.at !== at && e.at?.startsWith("GET ") && (sameRoute(e.at, at) || sameRecord(run.id, cell, e.f.cell_id)))?.f;
 }
 
 export async function runValidator(
@@ -267,6 +280,8 @@ export async function runValidator(
   const validatorState = outcome.verdict === "PASS" ? "passed" : outcome.verdict === "DOWNGRADE" ? "downgraded" : outcome.verdict === "UNPROVEN" ? "unproven" : "killed";
   // In one write: the terminal announces a finding as soon as it is passed, and a second sight of a known bug is not news.
   const twin = validatorState === "passed" || validatorState === "downgraded" ? sameFinding(db, run, finding.id) : undefined;
+  const alike = twin || (validatorState !== "passed" && validatorState !== "downgraded") ? undefined : alikeFinding(db, run, finding.id);
+  if (alike) outcome.summary = `Possible duplicate of F${alike.id}, at another address: you decide. ${outcome.summary || finding.summary || ""}`.trim();
   updateFinding(db, finding.id, {
     ...(validatorState === "passed" || validatorState === "downgraded" ? { title: titleOf(finding.title, provenAt(run.id, finding.cell_id)) } : {}),
     validator_state: validatorState,

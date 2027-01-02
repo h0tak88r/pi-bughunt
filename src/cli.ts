@@ -1326,6 +1326,16 @@ async function cmdDup(db: DatabaseSync, parsed: Parsed): Promise<void> {
     for (const k of listKnown(db, run.program)) console.log(`  AutoAR ${k.id} (${k.status}, ${k.severity}) ${k.host}: ${k.title.slice(0, 110)} ${k.endpoints}`);
     return;
   }
+  if (/^F#?\d+$/i.test(sub ?? "")) {
+    const run = resolveRun(db, parsed.flags);
+    const f = listFindings(db, run.id).find((x) => x.id === Number(sub!.replace(/\D/g, "")));
+    if (!f) throw new Error(`run #${run.id} has no finding ${sub}`);
+    const other = parsed.flags.not === true;
+    if (!/^(?:none|duplicate)?$/.test(f.report_state ?? "")) throw new Error(`F${f.id} is ${f.report_state} already`);
+    updateFinding(db, f.id, { report_state: other ? "none" : "duplicate", summary: (f.summary ?? "").replace(/^(?:Possible duplicate of F\d+, at another address: you decide|The same request as finding F\d+)\. ?/, "") });
+    console.log(`F${f.id}: ${other ? "a bug of its own" : "duplicate, no report of its own"}`);
+    return;
+  }
   if (sub === "add") {
     const host = strFlag(parsed.flags, "host", "");
     const cls = strFlag(parsed.flags, "cls", "");
@@ -1456,7 +1466,7 @@ Your decisions
        your yes for up to 3 real records; without it workers use 0, -1 and our own ids
   forbid [METHOD] [HOST]/path | forbid HOST | forbid | forbid rm N
        addresses no check may call, for checks that run now too; /path$ means this path only, not what is below it. An answer such as "do not call /x" adds one by itself
-  dup list | dup pull | dup add --host GLOB --cls CLASS|'*' [--feature GLOB] --ref ID --reason "..." | dup rm N
+  dup list | dup pull | dup add --host GLOB --cls CLASS|'*' [--feature GLOB] --ref ID --reason "..." | dup rm N | dup F5 [--not]   (F5 is the same bug as an earlier one, or not)
        bugs that are known already
 
   session [list] | session add NAME [--host a,b] [--file F | - | TEXT] | session rm NAME

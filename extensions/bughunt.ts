@@ -111,6 +111,11 @@ const tail = (file: string, n: number): string => {
 
 const words = (line: string): string[] => [...line.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3]);
 const count = (v: View, state: string): number => v.cells.filter((c) => c.state === state).length;
+/** A finding that looks like an earlier one at another address: said, never decided. */
+const maybeTwin = (f: { id: number; summary: string | null }): string => {
+  const m = /^Possible duplicate of (F\d+), at another address/.exec(f.summary ?? "");
+  return m ? `It may be ${m[1]} again: you decide (same bug: /hunt-dup F${f.id}). ` : "";
+};
 const proven = (v: View) => v.findings.filter((f) => f.report_state !== "duplicate" && (f.validator_state === "passed" || f.validator_state === "downgraded" || f.validator_state === "look"));
 const minutes = (from: string | null | undefined): string => (from ? `${Math.max(0, Math.round((Date.now() - Date.parse(from)) / 60_000))} min` : "");
 /** Text from the ledger can hold bytes of a target; none of them may steer the terminal. */
@@ -427,7 +432,7 @@ export default function bughunt(pi: ExtensionAPI) {
     if (!v && !others.length) return ctx.ui.setWidget("pi-bughunt", undefined);
     const now = !v ? new Set<string>() : new Set([...proven(v).map((f) => `F${v!.run.id}/${f.id}`), ...v.questions.map((q) => `Q${v!.run.id}/${q.id}`)]);
     if (known && v) {
-      for (const f of proven(v)) if (!known.has(`F${v.run.id}/${f.id}`)) ctx.ui.notify(`Finding F${f.id} (${clean(f.severity)}): ${clean(f.title)}. Open it with /hunt-board`, "warning");
+      for (const f of proven(v)) if (!known.has(`F${v.run.id}/${f.id}`)) ctx.ui.notify(`Finding F${f.id} (${clean(f.severity)}): ${clean(f.title)}. ${maybeTwin(f)}Open it with /hunt-board`, "warning");
       if (!IN_CHAT) for (const q of v.questions) if (!known.has(`Q${v.run.id}/${q.id}`)) ctx.ui.notify(`The planner asks (#${q.id}): ${clean(q.question)}  —  answer: /hunt-answer ${q.id} yes|no|<your answer>`, "info");
     }
     known = new Set([...(known ?? []), ...now]);
@@ -787,6 +792,15 @@ export default function bughunt(pi: ExtensionAPI) {
     },
   });
 
+  command_("hunt-dup", {
+    description: "Say that a finding is the same bug as an earlier one, e.g. /hunt-dup F5; /hunt-dup F5 no makes it a bug of its own",
+    handler: async (line, ctx) => {
+      const m = /^\s*F?#?(\d+)(\s+(?:no|not|--not))?\s*$/i.exec(line);
+      say(ctx, m ? (await command(which(["dup", `F${m[1]}`, ...(m[2] ? ["--not"] : [])]))).text : "Name the finding: /hunt-dup F5, or /hunt-dup F5 no");
+      refresh(ctx);
+    },
+  });
+
   command_("hunt-run", {
     description: "Switch to another hunt: pick it from the list, or name it, e.g. /hunt-run example",
     handler: async (line, ctx) => {
@@ -884,7 +898,7 @@ export default function bughunt(pi: ExtensionAPI) {
       if (name === "init" && path.resolve(settingsFile()) !== HOME_CONFIG) return text("The hunt on screen has a config of its own, so a new run would get its header. The operator makes a new run with /hunt-new.", true);
       if (!args.length) args.push("status");
       if (!READS.has(name) && !ASKS.has(name)) return text(`"${name}" is not available here. Available: ${[...READS, ...ASKS].join(", ")}`, true);
-      const quiet = READS.has(name) && !(name === "dup" && ["add", "rm"].includes(args[1])) || (name === "plan" && args.includes("--dry-run"));
+      const quiet = READS.has(name) && !(name === "dup" && /^(?:add|rm|remove|delete|f#?\d+)$/i.test(args[1] ?? "")) || (name === "plan" && args.includes("--dry-run"));
       const full = which(args);
       if (!quiet) {
         if (!ctx.hasUI) return text(`Only the operator can start this: pi-bughunt ${args.join(" ")}`, true);
