@@ -1272,6 +1272,14 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
     console.log(`allowed for these checks: ${allowText(allow)}`);
   }
 
+  // Bugs that were proven before this start get their variants too; each finding gives them once.
+  if (!hadExplicitFlag)
+    for (const f of listFindings(db, run.id)) {
+      const from = f.cell_id ? getCell(db, f.cell_id) : undefined;
+      const variants = from ? queueVariants(db, run, scope, from, f) : [];
+      if (variants.length) console.log(`${variants.length} checks queued for the same mistake as F${f.id} elsewhere: ${variants.map((c) => `#${c.id} ${c.host} ${c.feature.replace(/^same mistake as F\d+: /, "")}`).join("; ")}`);
+    }
+
   // The apps come in while the first checks run.
   let appsIn = hadExplicitFlag || !appsInScope(scope, briefText).length;
   const fetching = appsIn ? undefined : getApps(db, run, scope, briefText).catch((e: Error) => (console.log(`  apps: ${e.message.slice(0, 200)}`), 0)).finally(() => (appsIn = true));
