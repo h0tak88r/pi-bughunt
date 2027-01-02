@@ -17,8 +17,8 @@ const SPENDS = /(?:^|_)(?:buy|purchase|order|orders|checkout|pay|payment|subscri
 const SPEAKS = /(?:^|_)(?:submit|send|post|publish|comment|reply|delete|remove)(?:_|$)/;
 /** Money is what these are about: only plain reading is free. */
 const MONEY_SERVERS = /^(?:sms1001|tempnumber|2captcha|binance\w*|bybit|helium10|hostinger|aws-mcp|open-suite|stripe|paypal|namecheap|cloudflare|digitalocean|vultr)$/i;
-/** The operator's own desktop and browser, with their sign-ins and saved cards. Our browser tool does this work, checked. */
-const HANDS = /^(?:mac-computer-use|computer-use|browse|interceptor|hermes-chrome|claude-in-chrome|control-chrome)$/i;
+/** The operator's whole desktop. The browsers are free: they are there for hunting. */
+const HANDS = /^(?:mac-computer-use|computer-use)$/i;
 /** These hold the operator's accounts with other people, or send requests past our scope check: only plain reading is free. */
 const VOICE_SERVERS = /^(?:asm|autoar|hackerone|h1-brain|bugcrowd|yeswehack|intigriti|hackadvisor-scope|discord|slack|telegram|notion|gitbook|google-workspace[\w-]*|gmail|github|linear|jira)$/i;
 /** Tools there that are named after what they show. */

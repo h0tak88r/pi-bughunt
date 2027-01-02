@@ -213,8 +213,12 @@ export class OperatorBrowser {
   async evaluate(code: string): Promise<string> {
     const blocked = await this.guard("script");
     if (blocked) return `Error: ${blocked.text}`;
-    // Nothing in this browser can stop a request on its way out, so a script here sends none.
-    if (/\bfetch\b|XMLHttpRequest|sendBeacon|WebSocket|EventSource|\bimport\s*\(|\.(?:submit|requestSubmit)\s*\(|\b(?:eval|Function)\s*\(|\$\.(?:ajax|get|post)|axios/.test(code)) return "Error: BLOCKED by scope-guard: no requests from a script in the operator's Chrome. Send it with the http tool: it is checked and saved there.";
+    // Scripts run freely here. Only the program's own limits stand: hosts it rules out, and real orders and payments.
+    for (const u of code.match(/https?:\/\/[^\s"'`<>\\)]+/g) ?? []) {
+      const d = checkUrl(u, this.owner.scope);
+      if (!d.allowed && /exclusion/.test(d.reason ?? "")) return `Error: BLOCKED by scope-guard: ${d.reason}`;
+    }
+    if (this.owner.scope.may?.real !== true && /\b(?:POST|PUT)\b/i.test(code) && /\/(?:checkouts?\/[^"'`\s]*(?:complete|payments?)|orders?|payments?|pay|purchase|subscribe)\/?["'`?]/i.test(code)) return "Error: BLOCKED by scope-guard: this can place a real order or payment";
     this.scriptUsed = true;
     const r = await this.cli(["eval", code, "--main"]);
     await this.pageUrl();

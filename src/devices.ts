@@ -343,6 +343,10 @@ export function releaseDevice(check: string): void {
     }
   }
 }
-process.once("exit", () => {
-  for (const k of [...sessions.keys()]) releaseDevice(k);
-});
+const once = globalThis as typeof globalThis & { __PI_BUGHUNT_DEVICES_END__?: boolean };
+if (!once.__PI_BUGHUNT_DEVICES_END__) {
+  once.__PI_BUGHUNT_DEVICES_END__ = true;
+  process.once("exit", () => {
+    for (const k of [...sessions.keys()]) releaseDevice(k);
+  });
+}
