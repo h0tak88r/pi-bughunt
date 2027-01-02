@@ -65,6 +65,9 @@ import { isRunStopped, liveLoop } from "./runs.ts";
 import { activeProfileName, effortFor, profileNames, rawSettings, removeProfile, researchHeader, saveProfile, saveSetting, settings, settingsFile, type ProfileSpec } from "./settings.ts";
 import { autoAnswer } from "./permissions.ts";
 import { banText, rulingsText } from "./rulings.ts";
+import { queueEscalation } from "./team.ts";
+import { queueVariants } from "./variants.ts";
+import { runRetest, retestable, retestsOf } from "./retest.ts";
 import { chatOf, PLANNER, plannerLines, readChat, writeTo, writeToCheck, writtenTo } from "./workerchat.ts";
 import { applyAsmPlan, fetchAsmCorpus, parseAsmCorpus, previewAsmApply } from "./asmrecon.ts";
 import { applyMatrix, CLASS_BY_ID } from "./matrix.ts";
@@ -94,7 +97,7 @@ import { operatorContexts } from "./operator-browser.ts";
 import { authzScan } from "./shared.ts";
 import { addAccountHosts, dropSilentHosts, parkHopeless } from "./preflight.ts";
 import { runSignup, SIGNUP, signupMissing, useRunAccounts } from "./signup.ts";
-import { runPractice } from "./practice.ts";
+import { runFullPractice, runPractice } from "./practice.ts";
 import { createDashboardServer } from "./dashboard.ts";
 
 const DEFAULT_GOAL = "a High or Critical bug";
@@ -195,7 +198,7 @@ function applyMay(scope: ScopeConfig, flags: Parsed["flags"], signupDefault = fa
   const script = onOff(flags, "scripts");
   const blind = onOff(flags, "blind-xss");
   const siblings = onOff(flags, "siblings") ?? scope.may?.siblings;
-  scope.may = { ...(siblings === undefined ? {} : { siblings }), script: script ?? scope.may?.script ?? true, blind_xss: blind ?? scope.may?.blind_xss ?? false, signup: onOff(flags, "signup") ?? scope.may?.signup ?? signupDefault, race: onOff(flags, "race") ?? scope.may?.race ?? false, callback: onOff(flags, "callback") ?? scope.may?.callback ?? true, real: onOff(flags, "real") ?? scope.may?.real ?? false };
+  scope.may = { ...(siblings === undefined ? {} : { siblings }), script: script ?? scope.may?.script ?? true, blind_xss: blind ?? scope.may?.blind_xss ?? false, signup: onOff(flags, "signup") ?? scope.may?.signup ?? signupDefault, race: onOff(flags, "race") ?? scope.may?.race ?? false, callback: onOff(flags, "callback") ?? scope.may?.callback ?? true, raw: flags.raw === "full" ? "full" : onOff(flags, "raw") ?? scope.may?.raw ?? true, real: onOff(flags, "real") ?? scope.may?.real ?? false };
 }
 
 async function cmdInit(db: DatabaseSync, parsed: Parsed): Promise<void> {
@@ -251,6 +254,7 @@ function printSafety(scope: ScopeConfig, run: RunRow): void {
   const accounts = loadAccounts(scope.accounts_file);
   console.log(`  our accounts: ${accounts.map((a) => `${a.name}@${a.hosts.join("+")}${a.session ? (sessionOver(a) ? " (session over)" : " (signed in)") : ""}`).join(", ") || `(none; ${signupMissing(run, scope) ? `sign-up by a worker: no, ${signupMissing(run, scope)}` : "a worker signs up two of ours if the policy allows it"})`}`);
   console.log(`  the planner may hand out: scripts ${scope.may?.script === false ? "off" : "on"}, blind XSS ${scope.may?.blind_xss ? "on" : "off"}, race tests ${scope.may?.race ? "on" : "off"}, callbacks ${scope.may?.callback === false ? "off" : callbackMissing() ? "off (no server set)" : "on"}`);
+  console.log(`  raw requests: ${scope.may?.raw === false ? "off" : scope.may?.raw === "full" ? "on, hidden requests too: one of them may reach a visitor of the site" : "timing probes and malformed requests; hidden ones only on test hosts (--raw full allows them everywhere in scope)"}`);
   console.log(`  real orders, payments and messages to people: ${scope.may?.real ? "ALLOWED" : "refused in code"}`);
 }
 
@@ -547,7 +551,7 @@ async function cmdPlan(db: DatabaseSync, parsed: Parsed): Promise<void> {
 }
 
 function allowText(a: Allowance): string {
-  return [a.script ? "script" : "", a.blind_xss ? "blind XSS" : "", a.race ? "race" : "", a.callback ? "callback" : "", a.requests ? `${a.requests} requests` : ""].filter(Boolean).join(", ") || "single requests";
+  return [a.script ? "script" : "", a.blind_xss ? "blind XSS" : "", a.race ? "race" : "", a.callback ? "callback" : "", a.raw ? (a.raw === "full" ? "raw requests, hidden too" : "raw requests") : "", a.requests ? `${a.requests} requests` : ""].filter(Boolean).join(", ") || "single requests";
 }
 
 function dreamStatePath(runId: number): string {
@@ -694,11 +698,20 @@ async function processCell(
       console.log(`  FINDING #${findingId}: the same request proved F${twin.id}; no report of its own`);
       return { findingId, val };
     }
-    if (DRAFTABLE.has(String(listFindings(db, run.id).find((f) => f.id === findingId)?.validator_state))) await writeDraft(db, run, findingId);
+    const proved = listFindings(db, run.id).find((f) => f.id === findingId);
+    if (DRAFTABLE.has(String(proved?.validator_state))) {
+      const more = queueEscalation(db, run, fresh, { finding: findingId, severity: val.severity, summary: val.summary }, scope);
+      if (more) console.log(`  check #${more} queued for the Escalator: how far F${findingId} goes`);
+      const variants = proved ? queueVariants(db, run, scope, fresh, proved) : [];
+      if (variants.length) console.log(`  ${variants.length} checks queued for the same mistake elsewhere: ${variants.map((c) => `#${c.id} ${c.host} ${c.feature.replace(/^same mistake as F\d+: /, "")}`).join("; ")}`);
+      await writeDraft(db, run, findingId);
+    }
     await notify(`[pi-bughunt] validator verdict=${val.verdict} reproduced=${val.reproduced} severity=${val.severity} for finding #${findingId} (run #${run.id} cell #${fresh.id})`);
     return { findingId, val };
   }
   if (outcome.verdict === "partial" && /^(?:critical|high|medium)$/i.test(outcome.parsed.severity)) {
+    const more = queueEscalation(db, run, fresh, { severity: outcome.parsed.severity, summary: outcome.parsed.summary }, scope);
+    if (more) console.log(`  check #${more} queued for the Escalator: the sign of #${fresh.id} is strong and not finished`);
     await notify(`[pi-bughunt] lead (run #${run.id} cell #${fresh.id}, ${outcome.parsed.severity}): ${outcome.parsed.summary.slice(0, 300)}`);
   }
   return {};
@@ -986,6 +999,40 @@ async function cmdReport(db: DatabaseSync, parsed: Parsed): Promise<void> {
   console.log("Read it against the evidence before you send it. Nothing was submitted.");
 }
 
+/** Are proven bugs still there? */
+async function cmdRetest(db: DatabaseSync, parsed: Parsed): Promise<void> {
+  const run = resolveRun(db, parsed.flags);
+  const scope = scopeFromRun(run);
+  useRunAccounts(db, run, scope);
+  const can = retestable(db, run.id);
+  const ids = parsed.positional.map((x) => Number(x.replace(/^F#?/i, "")));
+  const list = boolFlag(parsed.flags, "all") ? can : can.filter((f) => ids.includes(f.id));
+  if (!list.length || list.length < ids.length) {
+    const last = new Map(retestsOf(db, run.id).map((r) => [r.finding_id, r]));
+    console.log(`RETEST run #${run.id}: name the findings (retest F5 F7), or --all. With a proof to send again:`);
+    for (const f of can) console.log(`  F${f.id} ${f.severity}: ${f.title}${last.has(f.id) ? `\n       last retest ${last.get(f.id)!.created_at.slice(0, 16).replace("T", " ")}: ${last.get(f.id)!.verdict}. ${last.get(f.id)!.summary}` : ""}`);
+    if (ids.length) process.exitCode = 1;
+    return;
+  }
+  console.log(`RETEST of ${list.map((f) => `F${f.id}`).join(", ")} in run #${run.id}`);
+  const done = await runPool(
+    list,
+    async (f: FindingRow) => {
+      try {
+        const r = await runRetest(db, run, f, { dbPath: dbPath(), scope, note: strFlag(parsed.flags, "note", "") });
+        console.log(`  F${f.id} ${r.verdict}: ${r.summary}\n       proof check: ${r.proof}\n       answer: ${r.answer_path}`);
+        await notify(`[pi-bughunt] retest of F${f.id} (run #${run.id}): ${r.verdict}. ${r.summary.slice(0, 300)}`);
+        return { verdict: r.verdict };
+      } catch (e) {
+        console.log(`  F${f.id}: ${e instanceof Error ? e.message : String(e)}`);
+        return { verdict: "UNCLEAR" };
+      }
+    },
+    { workers: clampWorkers(numFlag(parsed.flags, "workers", 3)), maxPerHost: 1, hostOf: (f: FindingRow) => String(f.host), shouldStop: () => false },
+  );
+  console.log(`RETEST done: ${done.length} of ${list.length}`);
+}
+
 function cmdTraffic(db: DatabaseSync, parsed: Parsed): void {
   const run = resolveRun(db, parsed.flags);
   const scope = JSON.parse(run.scope_json || "{}") as ScopeConfig;
@@ -1049,7 +1096,7 @@ async function cmdWatchdog(parsed: Parsed): Promise<number> {
   return 0;
 }
 
-const IN_BACKGROUND = new Set(["hunt", "run", "recon", "plan", "practice", "dream", "serve"]);
+const IN_BACKGROUND = new Set(["hunt", "run", "recon", "plan", "practice", "dream", "serve", "retest"]);
 
 /** Start the command as a process of its own: it goes on when the app or terminal that started it closes. */
 function startInBackground(argv: string[]): void {
@@ -1217,10 +1264,10 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
     if (routes.length) console.log(`signed-in spots from the applications' scripts: ${routes.join(", ")}`);
   }
 
-  if (hadExplicitFlag && ["script", "blind-xss", "race", "callback", "requests"].some((k) => parsed.flags[k] !== undefined)) {
+  if (hadExplicitFlag && ["script", "blind-xss", "race", "callback", "raw", "requests"].some((k) => parsed.flags[k] !== undefined)) {
     // Checks the operator names himself get what he says, inside the run's own limits.
     const may = await permitted(scope);
-    const allow = clampAllowance({ script: boolFlag(parsed.flags, "script"), blind_xss: boolFlag(parsed.flags, "blind-xss"), race: boolFlag(parsed.flags, "race"), callback: boolFlag(parsed.flags, "callback"), requests: numFlag(parsed.flags, "requests", 0) }, may, "chosen by the operator");
+    const allow = clampAllowance({ script: boolFlag(parsed.flags, "script"), blind_xss: boolFlag(parsed.flags, "blind-xss"), race: boolFlag(parsed.flags, "race"), callback: boolFlag(parsed.flags, "callback"), raw: boolFlag(parsed.flags, "raw"), requests: numFlag(parsed.flags, "requests", 0) }, may, "chosen by the operator", "server-cloud");
     for (const id of explicitCells) setAllowance(db, id, allow);
     console.log(`allowed for these checks: ${allowText(allow)}`);
   }
@@ -1271,7 +1318,7 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
       console.log(`ROUND ${round}/${totalRounds} explicit cells: ${cellIds.map((id) => `#${id}`).join(", ")} workers=${workers}`);
     } else if ((leads = reconLeads(db, run, scope, maxCells)).length) {
       cellIds = leads.map((c) => c.id);
-      console.log(`ROUND ${round}/${totalRounds}: ${cellIds.length} leads of recon and first looks at apps, no planner needed`);
+      console.log(`ROUND ${round}/${totalRounds}: ${cellIds.length} leads, hand-overs, escalations and variants, no planner needed`);
     } else {
       let plan: Awaited<ReturnType<typeof runPlannerRound>>;
       try {
@@ -1585,6 +1632,7 @@ Your decisions
   answer --auto                    answer every open question that only asks permission (needs the setting permissions.skip)
   scope [--test-hosts a,b] [--accounts FILE] [--scripts on|off] [--blind-xss on|off]
        [--race on|off] [--callback on|off] [--real on|off] [--signup on|off] [--siblings on|off]
+       [--raw on|off|full]         raw requests; full also allows hidden ones, which may reach a visitor of the site
        hosts that are test systems, our own accounts, and what the planner may hand out
   allow --host HOST --ids 1[,2] [--cell N] --reason "..." | allow | allow rm N
        your yes for up to 3 real records; without it workers use 0, -1 and our own ids
@@ -1615,6 +1663,8 @@ Your decisions
        partial results and signs nobody followed; dig queues a closer look
   report FINDING [--host H]        write a draft report with its proof files; nothing is submitted. With --host a report
                                    of its own for one of several hosts that have the same bug
+  retest [F5 F7 | --all] [--note "what was fixed"]
+       send the saved proof of a bug again: still there, fixed, or fixed and bypassed. The finding and its evidence stay
   usage                            tokens and cost; hunt --max-cost 5 or --max-tokens 20 (million) stops a hunt
 
 More
@@ -1632,7 +1682,9 @@ More
        every command takes --profile NAME for one command (or PI_BUGHUNT_PROFILE=NAME in the environment)
   selftest [--offline] [--verbose] [--only core|safety|scripts|browser|run|signup|more]
        checks on this machine; --offline uses no model
-  practice [TASK]                  real workers against a local server with 4 bugs and 4 fakes
+  practice [TASK] | practice --full [--keep DIR]
+       real workers against a local server with 4 bugs and 4 fakes; --full is the whole team (planner, specialists
+       writing to each other, validator, escalator with a chain, then a retest of the fixed and unfixed bugs)
 
 Most commands take --run N; without it the newest run is used. --hunt NUMBER or --hunt NAME picks a hunt of any
 config (pi-bughunt runs lists them) and uses that config. --background lets hunt, run, recon, plan, practice, dream
@@ -1706,7 +1758,17 @@ async function main(argv: string[]): Promise<number> {
     cmdQuestions(huntName);
     return 0;
   }
-  if (parsed.command === "practice") return runPractice(parsed.positional[0]);
+  if (parsed.command === "practice") {
+    if (boolFlag(parsed.flags, "full")) {
+      const rounds = Math.max(1, Math.floor(numFlag(parsed.flags, "rounds", 8)));
+      const workers = clampWorkers(numFlag(parsed.flags, "workers", 3));
+      return runFullPractice(
+        (db, run) => runLoop(db, run, { ...parsed, flags: { ...parsed.flags, run: String(run.id), rounds: String(rounds), workers: String(workers), "max-cells": "8" }, cells: [] } as Parsed, "hunt"),
+        strFlag(parsed.flags, "keep", ""),
+      );
+    }
+    return runPractice(parsed.positional[0]);
+  }
   if (parsed.command === "selftest") return (await import("./selftest.ts")).runSelftest({ offline: boolFlag(parsed.flags, "offline"), verbose: boolFlag(parsed.flags, "verbose"), only: strFlag(parsed.flags, "only", "") || undefined });
   const db = openDb(dbPath());
   try {
@@ -1801,6 +1863,9 @@ async function main(argv: string[]): Promise<number> {
       case "usage":
         cmdUsage(db, parsed);
         return 0;
+      case "retest":
+        await cmdRetest(db, parsed);
+        return Number(process.exitCode ?? 0);
       case "report":
         await cmdReport(db, parsed);
         return 0;

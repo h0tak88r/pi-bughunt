@@ -140,7 +140,7 @@ const HINTS: Record<string, string> = {
   graphql: "List operations from the schema or the scripts, then test each one that takes an id as another account of ours, and mutations as a lower role.",
   ssrf: "Look for parameters that make the server fetch an address (import, webhook, preview, picture, PDF). Proof is an answer from an internal service; a DNS lookup alone does not count.",
   "web-cache": "Ask for a signed-in page with a static-looking ending and read it back without a session; look for unkeyed headers that change a cached answer. Use a cache buster of our own.",
-  "http-smuggling": "Only where a front proxy exists: look for a difference in how lengths are read, with a harmless delay probe on our own connection.",
+  "http-smuggling": "Only where a front proxy exists: look for a difference in how lengths are read, with the timing probe of rawhttp (HTTP/1.1, then HTTP/2). Proof is a request on another connection of ours that gets the hidden page, or a page the front refuses.",
   ssti: "Send arithmetic in template syntax where text comes back in a page, mail or document. Proof is the computed result, then one harmless property of the engine.",
   "cloud-misconfig": "Look for storage, dashboards, health and configuration pages that answer without login. Proof is content a stranger must not see, one record at most.",
   "llm-ai": "Put an instruction in content another user of ours makes the assistant read. Proof is data or an action of that user reached without their doing.",

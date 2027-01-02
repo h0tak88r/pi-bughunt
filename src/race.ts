@@ -3,7 +3,7 @@ import net from "node:net";
 import path from "node:path";
 import tls from "node:tls";
 import { prepareRequest, type RequestParams } from "./request.ts";
-import { evidenceDirFor, noteHostResult, reserveRequest } from "./scope.ts";
+import { countMore, evidenceDirFor, noteHostResult, reserveRequest } from "./scope.ts";
 
 /**
  * A few copies of one request that arrive at the same moment, to see whether a limit holds: a coupon
@@ -120,7 +120,7 @@ export async function runRace(params: RequestParams, count: number): Promise<{ o
   if (!first.ok) return no(`BLOCKED by scope-guard: ${first.reason}`);
   try {
     if ((first.cap ?? 0) - (first.used ?? 0) < n - 1) return no(`Only ${(first.cap ?? 0) - (first.used ?? 0) + 1} requests are left for this check, and the race needs ${n}.`);
-    countMore(r.checkId, n - 1);
+    countMore(n - 1, r.checkId);
     const at = new Date().toISOString();
     const answers = await burst(new URL(r.url), r.method, r.headers, r.sendBody, n);
     noteHostResult(r.host, answers.some((a) => a.status && a.status !== 429 && a.status !== 503));
@@ -136,9 +136,4 @@ export async function runRace(params: RequestParams, count: number): Promise<{ o
   } finally {
     first.release?.();
   }
-}
-
-function countMore(checkId: string, n: number): void {
-  const g = (globalThis as { __PI_BUGHUNT_GUARD__?: { counts: Record<string, number> } }).__PI_BUGHUNT_GUARD__;
-  if (g) g.counts[checkId] = (g.counts[checkId] ?? 0) + n;
 }

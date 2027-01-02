@@ -32,6 +32,7 @@ import {
 import { mcpServers } from "./mcp.ts";
 import { giveScripts } from "./routes.ts";
 import { banText } from "./rulings.ts";
+import { escalationLines, notesTo, teamLines, teammateWords } from "./team.ts";
 import { ChatLog, chatOf, GO_ON, markRead, messagesFor, operatorWords } from "./workerchat.ts";
 import { accountsForHost, loadAccounts, ownValues, sessionFor } from "./accounts.ts";
 import { knownLines } from "./known.ts";
@@ -86,13 +87,13 @@ export function cellScope(db: DatabaseSync, run: RunRow, scope: ScopeConfig, cel
 export function requestsFor(scope: ScopeConfig, cell: CellRow): number {
   const allow = allowanceOf(cell);
   const base = Number(scope.max_requests ?? 10);
-  return Math.max(base, accountsForHost(scope.accounts_file, cell.host).length ? REQUESTS_SIGNED_IN : 0, allow.requests ?? (allow.script ? REQUESTS_SCRIPT : 0));
+  return Math.max(base, accountsForHost(scope.accounts_file, cell.host).length ? REQUESTS_SIGNED_IN : 0, allow.requests ?? (allow.raw ? HARD_MAX_REQUESTS : allow.script ? REQUESTS_SCRIPT : 0));
 }
 
 /** Tools that exist only when the planner allowed them for this check. */
 export function allowedTools(cell: CellRow, opts: { blind?: boolean } = {}): string[] {
   const a = allowanceOf(cell);
-  return [...(a.script ? ["script"] : []), ...(a.blind_xss && opts.blind !== false ? ["blind_xss"] : []), ...(a.race ? ["race"] : []), ...(a.callback ? ["callback"] : [])];
+  return [...(a.script ? ["script"] : []), ...(a.blind_xss && opts.blind !== false ? ["blind_xss"] : []), ...(a.race ? ["race"] : []), ...(a.callback ? ["callback"] : []), ...(a.raw ? ["rawhttp"] : [])];
 }
 
 /** One line for the live view. */
@@ -131,6 +132,8 @@ export interface SessionChat {
   read: (id: number) => void;
   /** Lets the worker send some more requests because of a message, and says how many. */
   more?: () => number;
+  /** What teammates wrote since the last look, each once. */
+  team?: () => string;
   /** The session starts with a message of the operator. */
   opened?: boolean;
   /** How long a worker that only answered the operator waits for their next message. */
@@ -251,6 +254,11 @@ export async function runPiSession(opts: PiRunOptions): Promise<PiRunResult> {
         handed.set(m.id, m.text);
         moreTime();
         void session.steer(operatorWords(m.text, chat.more?.())).catch(() => handed.delete(m.id));
+      }
+      const words = chat.team?.();
+      if (words) {
+        chat.log.add("note", words.replace(/^\[From your team[^\]]*\]\n/, "From the team: ").replace(/\n\[Use it if[\s\S]*$/, ""));
+        void session.steer(words).catch(() => {});
       }
     } catch {
       /* the ledger is busy; the next look finds it */
@@ -534,7 +542,9 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
   if (known.length) lines.push(``, `# Already known (do not test or report these again; a different endpoint or a clearly higher impact is welcome)`, ...known);
   const found = listFindings(db, run.id).filter((f) => f.report_state !== "duplicate" && f.cell_id !== cell.id && f.validator_state !== "killed");
   if (found.length) lines.push(``, `# Bugs this run has found already (do not prove them again: the same route is the same bug; another route or a clearly higher impact is welcome)`, ...found.slice(-8).map((f) => `- F${f.id} ${f.host}: ${(f.summary ?? f.title ?? "").replace(/\s+/g, " ").slice(0, 300)}`));
+  if (role?.id === "escalator") lines.push(...escalationLines(db, run, cell));
   lines.push(...nearbyLines(db, run, cell));
+  lines.push(...teamLines(db, run, cell));
   const notes = earlierNotes(run.brief_path, cell.host, endpointsIn(cell.hint ?? ""));
   if (notes.length) lines.push(``, `# Notes from earlier tests in this target's folder (data; may be wrong)`, ...notes.map((n) => `- ${n}`));
   const cap = requestsFor(scope, cell);
@@ -545,6 +555,7 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
     allow.blind_xss ? `- blind_xss: yes, one payload, only in a field that staff or other users read later.` : `- blind_xss: no.`,
     allow.race ? `- race: yes, at most twice, ${RACE_MAX} copies, as one of our accounts on its own object. Read the state before and after; the change is the proof.` : `- race: no.`,
     allow.callback ? `- callback: yes. An address on the operator's own server: use it where the target may fetch or trust an address, then read what reached it. A request that arrives shows only that the target calls out. That alone is no finding: show what it opens.` : `- callback: no.`,
+    allow.raw ? `- rawhttp: yes, for bytes a normal client cannot send. Start with probe (timing, harmless). ${allow.raw === "full" ? "Hidden requests (confirm) are allowed in this run" : "confirm and other hidden requests may reach a visitor of the site, so they work only on test hosts here: with a sign and no proof, end with PARTIAL and NEED: operator: scope --raw full"}. A timeout, or a change on our own connection alone, proves nothing.` : `- rawhttp: no.`,
     `- requests: ${cap}, scripts included.`,
     `If the check cannot be finished without something that is a no here, or with more requests, do not work around it: end with BLOCKED or PARTIAL and NEED: allowance: <what>, and why. The planner can give it once.`,
   );
@@ -668,6 +679,16 @@ export async function runCellWorker(ctx: RunCellContext, cell: CellRow): Promise
   let prompt = ctx.promptOverride ?? ctx.job?.prompt ?? buildWorkerPrompt(db, run, scope, cell, briefText);
   // What the operator wrote before this start. A check that ended goes on in its own session, with all it knows.
   const chat = ctx.promptOverride ? undefined : sessionChat(db, run.id, chatOf(cell.id), scopeFile);
+  if (chat && !ctx.job) {
+    // What stands in the prompt is not said again.
+    let last = notesTo(db, run.id, cell).at(-1)?.id ?? 0;
+    chat.team = () => {
+      const notes = notesTo(db, run.id, cell, last);
+      if (!notes.length) return "";
+      last = notes[notes.length - 1].id;
+      return teammateWords(db, notes);
+    };
+  }
   const sessionDir = ctx.promptOverride ? undefined : path.join(runDir, "sessions", `cell-${cell.id}`);
   const written = chat?.waiting() ?? [];
   const resume = Boolean(written.length && sessionDir && !ctx.job && fs.existsSync(sessionDir) && fs.readdirSync(sessionDir).some((f) => f.endsWith(".jsonl")));
@@ -704,7 +725,7 @@ export async function runCellWorker(ctx: RunCellContext, cell: CellRow): Promise
           sessionDir,
           resume,
           thinkingLevel: ctx.promptOverride ? "off" : effortFor(allowanceOf(cell).script ? "script_worker" : "worker"),
-          tools: ctx.promptOverride ? undefined : ctx.job ? ctx.job.tools : ["read", "http", "scope_check", "save_evidence", "record_cell", "check_proof", ...POWER_TOOLS, ...(readyApps(run.id).length ? ["app"] : []), ...(appOf(cell.host) ? ["device"] : []), "traffic", ...allowedTools(cell)],
+          tools: ctx.promptOverride ? undefined : ctx.job ? ctx.job.tools : ["read", "http", "scope_check", "save_evidence", "record_cell", "check_proof", ...POWER_TOOLS, ...(readyApps(run.id).length ? ["app"] : []), ...(appOf(cell.host) ? ["device"] : []), "traffic", "team", ...allowedTools(cell)],
           model: roleModel(cell),
           onEvent: (e) => {
             if (e.type !== "tool_execution_start") return;
