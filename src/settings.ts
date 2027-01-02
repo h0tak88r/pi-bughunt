@@ -48,6 +48,8 @@ export interface Settings {
   agents?: Record<string, { skills?: string[] | string; model?: string }>;
   /** "full": agents get scripts, callbacks, races on our own accounts and many requests by themselves and follow what they find. The red lines in code stay. */
   autonomy?: "full" | "guided";
+  /** Test devices of the app agents: the Android emulator to copy, and the virtual iPhone they may use (devices.ts). */
+  devices?: { avd?: string; vphone?: string };
   /** Permissions: skip answers the planner's permission questions ("may workers do X on our own accounts?") yes at once, so a hunt runs without the operator. Never skips a question about an account, a credential or a fact only the operator knows. */
   permissions?: { skip?: boolean };
   /** Stop a hunt when it has used this much since it was started: cost in dollars (list price), tokens in millions. */

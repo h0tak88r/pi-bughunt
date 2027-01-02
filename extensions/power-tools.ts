@@ -15,6 +15,7 @@ import { blindMissing, blindPayload, blindReports } from "../src/blind.ts";
 import { codec, type CodecAction } from "../src/codec.ts";
 import { readInbox } from "../src/inbox.ts";
 import { appOf, appOverview, appSecrets, grepApp, listApp, readApp, readyApps } from "../src/apps.ts";
+import { appData, deviceLog, deviceOf, installApp, listDevices, openApp, releaseDevice, screenOf, startDevice, touch } from "../src/devices.ts";
 import { mainSkill, ROLE_BY_ID, roleSkills } from "../src/roles.ts";
 import { refuseSpend } from "../src/spend.ts";
 import { compareAs, replay, searchTraffic, seenById } from "../src/shared.ts";
@@ -450,6 +451,53 @@ export default function powerTools(pi: ExtensionAPI) {
           if (params.action === "list") return ok(listApp(scope.run_id, a, params.path).join("\n"));
           if (params.action === "read") return params.path ? ok(readApp(scope.run_id, a, params.path, Number(params.offset ?? 0))) : no("path is missing");
           return params.pattern ? ok(grepApp(scope.run_id, a, params.pattern, params.path).join("\n") || "no hit") : no("pattern is missing");
+        } catch (e) {
+          return no(e instanceof Error ? e.message : String(e));
+        }
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: "device",
+    label: "Test device",
+    description:
+      "Run the app of this check on a test device. Actions: list; start (Android: a throwaway emulator copy with root whose traffic to hosts in scope is checked and saved, or where: phone when the app is on the operator's phone; iPhone: a virtual one) takes 1 to 3 minutes; install; open {url?, component?} the app, a link in it, or one of its activities; screen (picture as evidence, and the texts with their places); tap {x, y} or {text} or {key: back|home|enter}; log {text?}; data {path?} the app's own files on the copy; stop.",
+    promptSnippet: "Run the app in scope on a test device: start, install, open a link, screen, tap, log, data",
+    promptGuidelines: ["Read the code first and start a device only for an entry worth trying: it takes minutes and only one check has it at a time.", "After open or tap, look at screen, and with traffic {action: search} at what the app sent."],
+    parameters: Type.Object({
+      action: literals(["list", "start", "install", "open", "screen", "tap", "log", "data", "stop"]),
+      where: Type.Optional(literals(["auto", "emulator", "phone"])),
+      url: Type.Optional(Type.String()),
+      component: Type.Optional(Type.String()),
+      x: Type.Optional(Type.Number()),
+      y: Type.Optional(Type.Number()),
+      text: Type.Optional(Type.String()),
+      key: Type.Optional(literals(["back", "home", "enter"])),
+      path: Type.Optional(Type.String()),
+    }),
+    async execute(_id, params, _signal, _update, ctx) {
+      return withCwdCellContext(ctx?.cwd, async () => {
+        try {
+          if (params.action === "list") return ok((await listDevices()).join("\n"));
+          const scope = loadScope();
+          const app = appOf(scope?.host ?? "");
+          if (!scope?.run_id || !app) return no("this check is not about an app");
+          const check = currentCheckId(scope);
+          const dir = evidenceDirFor(scope);
+          if (params.action === "start") return ok(await startDevice(app, scope, check, dir, params.where ?? "auto"));
+          if (params.action === "stop") return releaseDevice(check), ok("stopped; the copy is gone");
+          const s = deviceOf(check);
+          if (!s) return no("no device is running for this check: start one first");
+          if (params.action === "install") return ok(await installApp(s, scope.run_id));
+          if (params.action === "open") return ok(await openApp(s, scope.run_id, params.url, params.component));
+          if (params.action === "screen") {
+            const file = path.join(dir, `device-${Date.now()}.png`);
+            return ok(`${await screenOf(s, file)}\nSaved evidence: ${file}`);
+          }
+          if (params.action === "tap") return ok(await touch(s, params));
+          if (params.action === "log") return ok((await deviceLog(s, scope.run_id, params.text)) || "the log has nothing of the app");
+          return ok(await appData(s, scope.run_id, params.path));
         } catch (e) {
           return no(e instanceof Error ? e.message : String(e));
         }
