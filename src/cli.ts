@@ -980,7 +980,7 @@ async function cmdReport(db: DatabaseSync, parsed: Parsed): Promise<void> {
   const id = Number(String(parsed.positional[0] ?? "").replace(/^F#?/i, ""));
   const f = listFindings(db, run.id).find((x) => x.id === id);
   if (!f) throw new Error(`usage: pi-bughunt report FINDING. There are: ${listFindings(db, run.id).map((x) => `F${x.id} (${x.validator_state})`).join(", ") || "none"}`);
-  const d = await draftReport(db, run, f, undefined, (l) => console.log(`  ${l}`));
+  const d = await draftReport(db, run, f, undefined, (l) => console.log(`  ${l}`), strFlag(parsed.flags, "host", "").toLowerCase());
   console.log(`DRAFT of F${id}: ${d.file}`);
   for (const w of d.warnings) console.log(`  check: ${w}`);
   console.log("Read it against the evidence before you send it. Nothing was submitted.");
@@ -1613,7 +1613,8 @@ Your decisions
        tools that cost money are refused until you allow them here or answer the question with yes
   leads | dig CHECK [NUMBER | "what to look at"]
        partial results and signs nobody followed; dig queues a closer look
-  report FINDING                   write a draft report and a script with the requests; nothing is submitted
+  report FINDING [--host H]        write a draft report with its proof files; nothing is submitted. With --host a report
+                                   of its own for one of several hosts that have the same bug
   usage                            tokens and cost; hunt --max-cost 5 or --max-tokens 20 (million) stops a hunt
 
 More
