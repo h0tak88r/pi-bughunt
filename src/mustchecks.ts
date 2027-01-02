@@ -26,7 +26,6 @@ import { checkSafety } from "./safety.ts";
 import { alikeFinding, sameFinding, titleOf } from "./validator.ts";
 import { clampAllowance } from "./planner.ts";
 import { targetAllowed, siblingHosts, appDir, appFile, appHost, appOverview, appSecrets, appsInScope, appTool as appToolThere, playFile, playSignIn } from "./apps.ts";
-import { execFileSync } from "node:child_process";
 import { appData, listAvds, pickAvd, quote, startDevice } from "./devices.ts";
 import { roleOf } from "./roles.ts";
 import { authzScan, bare, searchTraffic } from "./shared.ts";
