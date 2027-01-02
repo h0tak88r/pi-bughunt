@@ -49,6 +49,10 @@ export function buildValidatorPrompt(run: RunRow, cell: CellRow, workerAnswer: s
   lines.push(`<claim>\n${workerAnswer.slice(0, 18_000)}\n</claim>`);
   lines.push(``, `# Your job`);
   lines.push(`You are a fresh validator session. Re-run the PoC yourself from zero using the http tool (XSS: xss_check in the browser tool), with a control request that must fail.${allowedTools(cell, { blind: false }).length ? " The worker's scripts are a claim too: write your own." : ""} Do not assume the worker's result is true. At most ${extra.cap} requests.`);
+  if (cell.cls === "http-smuggling")
+    lines.push(
+      `Request smuggling: repeat it with rawhttp confirm, with the technique, variant and hidden page of the claim; its file is ATTACK and CONTROL, the hidden page is MARKER. A timeout, or a change on our own connection only, is not a finding: KILL it, and if the sign is real (it came twice, and the controls were answered at once) say so in SUMMARY. "cross" is High at most unless more was shown; "bypass" is worth what the refused page gives away.`,
+    );
   lines.push(``, requestRules());
   lines.push(...(extra.decided ?? []));
   lines.push(...accountLines(extra.scope, cell.host));
@@ -61,7 +65,7 @@ export function buildValidatorPrompt(run: RunRow, cell: CellRow, workerAnswer: s
   lines.push(`REPRODUCED: yes or no`);
   lines.push(`SEVERITY: Critical, High, Medium, Low or None (only what you reproduced)`);
   lines.push(`SUMMARY: one or two sentences: what you reproduced and why the verdict`);
-  lines.push(`PROOF: victim_data, fields, content, state_change, true_false (blind SQL injection), browser (XSS) or none`);
+  lines.push(`PROOF: victim_data, fields, content, state_change, true_false (blind SQL injection), browser (XSS), desync (request smuggling) or none`);
   lines.push(`ATTACK: file name of the saved request that shows the bug`);
   lines.push(`CONTROL: file name of the control request (state_change: the read before the change)`);
   lines.push(`ACTION: state_change only, file name of the changing request`);
@@ -156,7 +160,8 @@ function sameRecord(runId: number, a: number | null, b: number | null): boolean 
 /** The title names the request that proved the bug, not the feature the check began with. */
 export function titleOf(title: string | null, at: string | undefined): string | undefined {
   const m = /^(\S+) ([^/\s]+)(\/\S*)$/.exec(at ?? "");
-  return m ? `${(title ?? "Bug").replace(/ in .*$/s, "")} in ${m[1]} ${m[3]} on ${m[2]}` : (title ?? undefined);
+  // Two servers that read a request differently are a bug of the host, not of one address.
+  return m ? `${(title ?? "Bug").replace(/ in .*$/s, "")}${m[1] === "RAW" ? "" : ` in ${m[1]} ${m[3]}`} on ${m[2]}` : (title ?? undefined);
 }
 
 /** The findings before this one that still count, each with the request that proved it. */

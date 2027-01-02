@@ -6,7 +6,7 @@ import type { Account } from "./accounts.ts";
  * Checks a claimed proof against the saved requests, in code. A model that calls a 14-byte reply
  * "a stored record" does not get past this.
  */
-export type ProofKind = "victim_data" | "fields" | "content" | "state_change" | "true_false" | "browser" | "none";
+export type ProofKind = "victim_data" | "fields" | "content" | "state_change" | "true_false" | "browser" | "desync" | "none";
 
 export interface ProofClaim {
   kind: ProofKind;
@@ -27,6 +27,25 @@ export interface ProofResult {
 interface Exchange {
   request: { method: string; url: string; body: string | null; account?: string | null };
   response: { status: number; body?: string } | null;
+  raw?: RawRun;
+}
+
+/** What rawhttp.ts saves about a run with raw bytes, as far as the proof, the report and a retest read it. */
+export interface RawRun {
+  action: string;
+  technique?: string | null;
+  variant?: string | null;
+  verdict: string;
+  hidden?: string | null;
+  call: { url: string } & Record<string, unknown>;
+  /** The bytes, one character for each. */
+  sent: string;
+  steps: Array<{ what: string; status: number; took?: string }>;
+  over?: string;
+  next?: string;
+  control?: string;
+  normal?: { status: number } | null;
+  direct?: { status: number } | null;
 }
 
 /** Classes where text from the server itself (a file, a query result, command output) is the proof. */
@@ -39,8 +58,9 @@ function read(dir: string, name: string): Exchange | string {
   if (!/^http-\d+-.*\.json$/.test(file)) return `"${name}" is not a saved request file (http-NN-….json)`;
   try {
     const x = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")) as Exchange;
-    if (!x.response) return `${file} has no answer from the server`;
-    if (typeof x.response.body !== "string") return `${file} has no saved response body`;
+    // A raw run tells its story in its steps, also when our next request got nothing.
+    if (!x.response && !x.raw) return `${file} has no answer from the server`;
+    if (x.response && typeof x.response.body !== "string") return `${file} has no saved response body`;
     return x;
   } catch {
     return `${file} does not exist in this check's evidence`;
@@ -180,11 +200,34 @@ function checkBrowser(dir: string, claim: ProofClaim): ProofResult {
         return "";
       }
     })();
-    if (typeof x === "string" || at > a.at || !sent(x, m)) continue;
+    // Raw bytes name no account, so they do not say who sent the payload.
+    if (typeof x === "string" || x.raw || at > a.at || !sent(x, m)) continue;
     const from = x.request.account ?? null;
     if (from !== a.visit.account) return { ok: true, reason: `a payload sent by ${from ?? "a visitor without an account"} runs for ${a.visit.account ?? "a visitor without an account"}` };
   }
   return no("the payload was sent by the same account that saw it, or its origin was not saved: that is self-XSS");
+}
+
+/** Does a saved run of rawhttp show that two servers read one request differently? The steps decide, not the word of the run. */
+function checkDesync(raw: RawRun | undefined): ProofResult {
+  const no = (reason: string): ProofResult => ({ ok: false, reason });
+  if (!raw) return no("attack is not a file of rawhttp confirm (http-NN-RAW-….json)");
+  if (raw.action === "send") return no("bytes of your own (send) have no controls and no repeats: show it with rawhttp confirm");
+  if (raw.action !== "confirm" || raw.verdict === "timing") return no("a probe asks only for timing, which is a sign and no proof. Missing: what our next request gets. Run rawhttp confirm with the same technique and variant");
+  if (raw.verdict === "own") return no("only our own connection is changed, and one server that reads leftovers as the next request looks the same. Missing: another connection of ours that gets the hidden answer, or a hidden page that is refused when asked for directly");
+  if (raw.verdict === "none") return no("our next request got its own page: nothing was shown");
+  if (raw.verdict !== "cross" && raw.verdict !== "bypass") return no("the run has no clear result: the page changes by itself, or the site no longer answers us as it did at first. Missing: a run with a steady page as follow");
+  const tries = (raw.steps ?? []).filter((s) => s.took && s.what.includes(raw.verdict === "cross" ? "another connection" : "same connection"));
+  const hits = tries.filter((s) => s.took === "bypass" || (raw.verdict === "cross" && s.took === "hidden")).length;
+  if (hits < 2) return no(`the run says ${raw.verdict}, but its steps show it ${hits} of ${tries.length} times; it takes two`);
+  // A server that ignores bodies reads the control's body as the start of our next request. Then every intact answer looks like a hit.
+  const normal = raw.normal?.status ?? 400;
+  if ([400, 405, 501].includes(normal)) return no(`the control breaks our next request too (${normal} without the attack), so an answer that differs from it says nothing. Missing: a run where our next request gets its own page after the control`);
+  if (raw.verdict === "cross") return { ok: true, reason: `another connection of ours got the answer of our hidden ${raw.hidden}, ${hits} of ${tries.length} times. Not shown: that data or a session of a visitor can be taken` };
+  // A busy or broken server refuses for a moment, and that is no rule of the front.
+  const direct = raw.direct?.status ?? 0;
+  if (direct < 400 || direct === 408 || direct === 429 || direct >= 500) return no(`${raw.hidden} answered ${direct || "nothing"} when asked for directly: that is no refusal, so nothing was bypassed`);
+  return { ok: true, reason: `${raw.hidden} is refused (${direct}) when asked for directly and answers when hidden, ${hits} of ${tries.length} times. Not shown: whether requests of other visitors are reached` };
 }
 
 /** The request with its first comparison of two constants (7=7, '7'='8) taken out, and what that comparison says. */
@@ -228,12 +271,25 @@ export function checkProof(dir: string, cls: string, claim: ProofClaim, accounts
   const no = (reason: string): ProofResult => ({ ok: false, reason });
   if (!claim.kind || claim.kind === "none") return no("no proof was named");
   if (claim.kind === "browser") return cls === "xss" || cls === "escalation" ? checkBrowser(dir, claim) : no(`"browser" proves XSS only, not ${cls}`);
+  if (claim.kind === "desync") {
+    if (cls !== "http-smuggling" && cls !== "escalation") return no(`"desync" proves request smuggling only, not ${cls}`);
+    const run = read(dir, claim.attack);
+    return typeof run === "string" ? no(`attack: ${run}`) : checkDesync(run.raw);
+  }
   if (cls === "xss") return no('XSS needs a run in the browser: use xss_check and the proof kind "browser"');
   const attack = read(dir, claim.attack);
   if (typeof attack === "string") return no(`attack: ${attack}`);
   const control = read(dir, claim.control);
   if (typeof control === "string") return no(`control: ${control}`);
   if (path.basename(claim.attack) === path.basename(claim.control)) return no("attack and control are the same request");
+  const action = claim.kind === "state_change" ? read(dir, claim.action ?? "") : undefined;
+  // Raw bytes name no account and may hold several requests, so what one of them shows says little by itself.
+  if (control.raw || (typeof action === "object" && action.raw) || (attack.raw && claim.kind !== "fields")) return no(`a file of rawhttp does not prove ${claim.kind}: use the kind "desync" with a confirm run as attack${claim.kind === "fields" ? ", or as control the hidden page asked for directly with http" : ""}`);
+  if (attack.raw) {
+    const shown = checkDesync(attack.raw);
+    if (!shown.ok || !attack.response) return no(`attack: ${shown.ok ? "it has no saved answer" : shown.reason}`);
+    if (control.request.method !== "GET" || new URL(control.request.url).href !== new URL(new URL(attack.raw.call.url).origin + attack.raw.hidden).href) return no(`the control must ask for the same hidden page directly: http GET ${attack.raw.hidden}`);
+  }
   const marker = String(claim.marker ?? "").trim();
   if (!marker) return no("no marker was named");
   const ok2xx = (x: Exchange) => x.response!.status >= 200 && x.response!.status < 300;
@@ -274,8 +330,7 @@ export function checkProof(dir: string, cls: string, claim: ProofClaim, accounts
   }
 
   if (claim.kind === "state_change") {
-    const action = read(dir, claim.action ?? "");
-    if (typeof action === "string") return no(`action: ${action}`);
+    if (typeof action !== "object") return no(`action: ${action}`);
     const victim = attack.request.account;
     if (!victim || victim !== control.request.account) return no("read the object before and after with the account that owns it");
     if (attack.request.url !== control.request.url) return no("before and after must be the same request");
@@ -295,6 +350,6 @@ export function parseProof(answer: string): ProofClaim {
     const found = [...String(answer ?? "").matchAll(re)].map((m) => m[1].trim());
     return found.length ? found[found.length - 1] : "";
   };
-  const kind = last("PROOF").toLowerCase().match(/victim_data|fields|content|state_change|true_false|browser/)?.[0] as ProofKind | undefined;
+  const kind = last("PROOF").toLowerCase().match(/victim_data|fields|content|state_change|true_false|browser|desync/)?.[0] as ProofKind | undefined;
   return { kind: kind ?? "none", attack: last("ATTACK"), control: last("CONTROL"), action: last("ACTION") || undefined, marker: last("MARKER").replace(/^["'`]|["'`]$/g, "") };
 }

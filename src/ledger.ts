@@ -589,7 +589,7 @@ export function listRetryable(db: DatabaseSync, runId: number, hasAccount: (host
     const why =
       c.stop === "timeout" ? "ran out of time"
       : c.stop === "paused" ? "its host was paused"
-      : /\ballowance\b[\s\S]*\b(?:scripts?|requests?|blind|race|callback)\b/i.test(need) ? (c.tries ? "" : `asked for ${need}`)
+      : /\ballowance\b[\s\S]*\b(?:scripts?|requests?|blind|race|callback|raw(?:http)?)\b/i.test(need) ? (c.tries ? "" : `asked for ${need}`)
       : answered.some((b) => b.cell_id === c.id) && !c.tries ? "the operator answered its question"
       : NEEDS_SESSION.test(need) && hasAccount(c.host, c.ended_at, c.note === SIGNED_IN || Boolean(c.tries)) ? "there is an account for this host now"
       : "";

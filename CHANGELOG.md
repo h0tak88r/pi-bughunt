@@ -4,6 +4,14 @@
 
 - Recon agent: after the plain recon a model (`models.recon`, else the worker's) searches AutoAR, runs recon tools and opens pages to fill gaps, tries a few read-only ideas of its own, then chooses the pages worth a check and marks junk. Scope and "a tool really showed it" are checked in code. `recon --no-agent` leaves it out. Its leads go straight to the workers, so the first rounds need no planner call, and the planner's board shows the sorted picture instead of the raw lists.
 - README: a diagram of the team.
+- **Raw requests.** The tool `rawhttp` sends bytes that a normal client cannot send, to find request smuggling over HTTP/1.1 (CL.TE, TE.CL, CL.0) and HTTP/2 (H2.CL, H2.TE). Only the Server and Cloud Hunter gets it, and only from the planner. Timing probes and malformed requests are on by default. A request hidden in another one can reach a visitor, so it needs `scope --raw full` or a test host, and it may only read. Proven means that another connection of ours gets the hidden answer, or a page that the front refuses comes back; a timeout is only a sign. `scope --raw off` turns all of it off.
+- **The team talks.** Agents see who works on what, write to each other while they work and hand work over to another specialist (tool `team`). Each worked alone before and learned of the others only when it started.
+- **Escalator.** A proven bug below Critical, or an unfinished sign of High, goes once to an agent with every skill that looks for the highest real impact.
+- **Retest.** `retest F5`, `retest --all` and `/hunt-retest` send the saved proof again and try ways around the fix. Code decides: still there and bypassed need a new proof, fixed needs an answer of the old address.
+- **Variants.** After a proven bug, code queues the same mistake on sibling routes and other hosts, at most 6 checks per bug and 30 per run.
+- `practice --full`: the whole team on a local application, then retests after some bugs were fixed, with a score.
+- The playbook for request smuggling said that the workers cannot test it. It now says where to look, in which order, and how to read the results.
+- README: the limits still said that there is no request smuggling and no device for apps, and that the first pause of a host lasts 30 minutes. It lasts 5.
 Fixed:
 
 - The dashboard answered any web page that the operator had open: one could start a hunt or answer questions. It now refuses other origins and host names, and changes only by POST.

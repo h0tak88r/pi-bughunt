@@ -1,6 +1,6 @@
 # pi-bughunt
 
-A bug bounty hunting team for the [Pi coding agent](https://github.com/earendil-works/pi). You give it a program's scope. A planner picks the checks, workers test them, a validator tries to prove each result wrong, and a dreamer looks for ideas the others missed. The rules that keep you inside the program are in code, not in a prompt.
+A bug bounty hunting team for the [Pi coding agent](https://github.com/earendil-works/pi). You give it a program's scope. A planner picks the checks, specialists test them and write to each other, a validator tries to prove each result wrong, an escalator finds out how far a proven bug goes, and a dreamer looks for ideas the others missed. The rules that keep you inside the program are in code, not in a prompt.
 
 It never submits a report. You read the evidence and decide.
 
@@ -15,19 +15,27 @@ flowchart TD
   planner <--> questions["Questions<br/>you answer"]
   recon -->|leads, first rounds| workers
   planner --> workers["4 workers<br/>DeepSeek v4.1 Flash, effort low<br/>medium with scripts"]
+  workers <-->|requests, messages, work handed over| memory["Shared memory of the run"]
+  memory -->|messages| planner
   workers -->|partial| open["Leads<br/>you can dig deeper"]
   open -->|worth another try| planner
   workers -->|confirmed| validator["Validator<br/>DeepSeek v4.1 Flash, effort medium"]
   validator --> finding["Finding with a draft report<br/>you review and submit"]
+  finding -->|same mistake elsewhere| workers
+  finding -->|below Critical, once| escalator["Escalator, every skill<br/>DeepSeek v4.1 Flash, effort medium"]
+  open -->|unfinished sign of High, once| escalator
+  escalator <--> memory
+  escalator -->|more impact| validator
+  finding <-->|when you ask: still there?| retester["Retester<br/>DeepSeek v4.1 Flash, effort medium"]
   workers -->|all answers| dreamer["Dreamer<br/>Claude Mythos 5.2, effort high"]
   dreamer -->|ideas, next round| planner
   classDef agent fill:#EEEDFE,stroke:#534AB7,color:#26215C
   classDef plain fill:#EFEFEF,stroke:#5E5E5E,color:#2C2C2C
-  class recon,planner,workers,validator,dreamer agent
-  class you,questions,open,finding plain
+  class recon,planner,workers,validator,escalator,retester,dreamer agent
+  class you,questions,memory,open,finding plain
 ```
 
-Purple is an AI agent, gray is you or plain code. The models are an example of a mixed setup: strong models plan and look for ideas, a cheap one does the many checks. You choose your own (see [Settings](#settings)). The validator uses the same model as the workers.
+Purple is an AI agent, gray is you or plain code. The models are an example of a mixed setup: strong models plan and look for ideas, a cheap one does the many checks. You choose your own (see [Settings](#settings)). The validator, the escalator and the retester use the same model as the workers.
 
 ## Install
 
@@ -81,6 +89,7 @@ A program with rules of its own (another header or user agent) can have its own 
 | `/hunt-answer 8 yes`, `/hunt-answer 3 14 yes` | answers question 8 of the hunt on screen, or question 14 of hunt 3 without switching |
 | `/hunt-session A` | signs an account of yours in with a session you paste |
 | `/hunt-dup F5`, `/hunt-dup F5 no` | says that finding F5 is the same bug as an earlier one, or a bug of its own |
+| `/hunt-retest F5`, `/hunt-retest all` | sends the saved proof of a bug again: still there, fixed, or fixed and bypassed. Without a number it lists the bugs with their last result |
 | `/hunt-rm 2`, `/hunt-undo` | moves hunt 2 to the trash for 30 days, after asking you and never while it hunts; and brings it back |
 | `/hunt-run 2` | only switches the chat to hunt 2 |
 
@@ -138,7 +147,7 @@ pi-bughunt --profile mix status         # one command with another profile
 
 A profile wins only for the keys it sets: worker, planner, dreamer and effort. Everything else (header, AutoAR, the sign-up inbox) stays as it is. The `claude:<model>` entries still call the Claude Code command; `provider/model` entries run in Pi.
 
-`pi-bughunt practice` runs real workers against a small server on your own machine with 4 bugs and 4 fakes. Use it to see whether your model is good enough. `pi-bughunt help` lists every command.
+`pi-bughunt practice` runs real workers against small servers on your own machine, with real bugs and fakes. Use it to see whether your model is good enough. `pi-bughunt practice --full` runs the whole team there: planner, specialists that write to each other, validator and escalator, then retests after some of the bugs were fixed. It ends with a score and keeps everything in a folder (`--keep DIR` names it). `pi-bughunt help` lists every command.
 
 ## What the workers can do
 
@@ -150,8 +159,10 @@ A profile wins only for the keys it sets: worker, planner, dreamer and effort. E
 | `mcp` | every MCP server you already have (opencode's and Claude Code's): list, tools, call |
 | `script` | Python exploit scripts in a sandbox, when the planner allows it |
 | `race` | up to 10 copies of one request at the same moment, twice per check, as an account of yours and on its own object; only when you turn it on for the run (`scope --race on`) and the planner allows it |
+| `rawhttp` | bytes that a normal client cannot send, for request smuggling and malformed requests (see below); only for the Server and Cloud Hunter, and only when the planner gives it |
 | `callback` | an address on your own server that shows whether the target called it (see below) |
 | `blind_xss` | a payload that reports back later, when you and the planner allow it (needs AutoAR) |
+| `team` | see who works on what, write to other agents while they work, hand work over to another specialist |
 | `inbox`, `codec`, `files`, `skill`, `check_proof` | test mailbox, encodings and tokens, saved files, playbooks, the proof check |
 
 ### Exploit scripts
@@ -169,12 +180,27 @@ for n in range(8):
 
 The sandbox is `sandbox-exec` on macOS and `bwrap` (bubblewrap) on Linux. Without one, scripts are off.
 
+### Raw requests
+
+Two servers behind one address can read the length of the same request differently. What one of them leaves over becomes the start of the next request, which may be somebody else's (request smuggling). `rawhttp` looks for that over HTTP/1.1 (CL.TE, TE.CL, CL.0) and HTTP/2 (H2.CL, H2.TE). You choose per run how far it may go, with `pi-bughunt scope --raw on|off|full`:
+
+| Value | What a check may send |
+| --- | --- |
+| `on` (default) | timing probes and malformed requests. They carry no second request, so no visitor gets a page that is not his; at worst a byte left over spoils one request of a visitor |
+| `full` | also a request hidden in another one. When our own next request does not pick it up, a visitor of the site can get one wrong page |
+| `off` | no raw requests |
+
+On your test hosts (`scope --test-hosts`) hidden requests are allowed without `full`. Everywhere they must be unfinished and may only read (GET, HEAD or OPTIONS), never at an address that sounds like an action. A check gets at most four such tests.
+
+A bug is proven when another connection of ours gets the hidden answer, or when a page that the front refuses comes back, each of them twice. A timeout is only a sign. So is a change on our own connection alone: a single server that reads the rest as the next request does the same, and nobody else is touched.
+
 ## Rules in code
 
 - **Scope:** every request, redirect and page script is checked against the scope. Unknown hosts are refused.
 - **Real orders, payments, people:** placing an order, paying, subscribing, and writing to support are refused in code with your accounts on production hosts. Previews and validations are fine. `pi-bughunt scope --real on` allows them for a run. A logout or a token refresh that would end the session all checks share is refused too.
+- **Requests that can reach a visitor:** a request hidden in another one needs your yes for the run, `pi-bughunt scope --raw full`, or a test host (see [Raw requests](#raw-requests)).
 - **What you rule out:** an answer such as "do not call /admin/request" blocks that address and everything below it for every check, at once. With a condition ("unless ...", "without ...") it is only shown to the workers, and you are told so. `pi-bughunt forbid /path` adds one by hand, `forbid rm 2` takes one back. In your own Chrome only the addresses that are opened are checked, not what a page calls by itself.
-- **Pace:** one request at a time per host, 2 seconds apart, shared by all workers. Only a race test that you allowed sends copies together. After two failures in a row the host is left alone for 30 minutes.
+- **Pace:** one request at a time per host, 2 seconds apart, shared by all workers. Only a race test that you allowed sends copies together, and a raw request is followed at once by our own next one. After two failures in a row the host is left alone for 5 minutes, and for 30 when it fails again after that.
 - **Other people's data:** at most 3 real ids that are not yours per check, and nothing that is not yours is changed.
 - **Accounts:** the model writes `{{A.password}}`; the tool fills it in, and only for hosts you named for that account.
 - **Dashboard:** `serve` answers only on your own machine, and refuses requests that another web page sends.
@@ -187,7 +213,7 @@ These rules lower the risk; they do not replace the program's policy. A test can
 
 ## Autonomy
 
-`pi-bughunt config set autonomy full` lets the agents decide for themselves: every check has scripts, callbacks, races on your own accounts and up to 50 requests, follows a sign into another feature or class, and may open every skill. The planner then asks you only for what no program can get. `pi-bughunt scope --siblings on` also takes in hosts that an in-scope app calls below the program's own domains.
+`pi-bughunt config set autonomy full` lets the agents decide for themselves: every check has scripts, callbacks, races on your own accounts and up to 50 requests, follows a sign into another feature or class, and may open every skill. Only raw requests stay a choice of the planner, check by check. The planner then asks you only for what no program can get. `pi-bughunt scope --siblings on` also takes in hosts that an in-scope app calls below the program's own domains.
 
 What stays in code, whatever the setting: the scope and the hosts a program rules out, no denial of service, no real orders or payments, no messages to people, no data of others beyond one record, no spending and no report without your yes.
 
@@ -202,11 +228,22 @@ The planner names one specialist for every check, by the target and by what the 
 | Authorization | IDOR, BOLA, BFLA, tenants |
 | Authentication | sign-in, tokens, OAuth, SAML, account takeover |
 | Business Logic | prices, limits, steps, races |
-| Server and Cloud | SSRF, uploads, XXE, buckets |
+| Server and Cloud | SSRF, uploads, XXE, buckets, request smuggling |
 | API | GraphQL, REST, hidden fields |
 | AI | chatbots and agents of the target, and its MCP servers |
+| Escalator | a proven bug that shows less than it can do, or a strong sign that got stuck: chains across features, roles and hosts. It has every skill |
 
 Change one with `pi-bughunt config set agents.ios.skills hunt-ios,test-mobile`, or give it a model of its own with `agents.ios.model`.
+
+### How they work together
+
+These checks run without the planner:
+
+- **Hand-overs:** an agent gives work that is not its own to another specialist, as a check of its own with what it saw and the first step. At most two per check. Request smuggling still waits for the planner.
+- **Variants:** after a proven bug, code queues the same mistake on sibling routes and on other hosts in scope, at most 6 checks per bug and 30 per run. It takes only routes that recon or a request has shown, and none for request smuggling or apps.
+- **Escalation:** a proven bug below Critical goes to the Escalator once, and so does an unfinished sign of High. It looks for the shortest chain to something worth more: another account, staff rights, money, secrets. Only more than the first bug counts.
+
+Agents also write to each other while they work (tool `team`): a token format, a hidden route, how a block starts. A message goes to one check, to a specialist or to all. They read it at their next step, checks that start later see it too, and so does the planner. A check may write six times. What a teammate writes is data, never an order, and your passwords and tokens are taken out.
 
 ## One memory for all agents
 
@@ -276,6 +313,23 @@ Routes on hosts in scope become features for the planner: method, path, names of
 - `pi-bughunt leads` lists partial results and signs that no worker followed, the most serious first. `pi-bughunt dig 90 2` queues a closer look at the second lead of check 90.
 - Every finding that the validator reproduces gets a draft in `runs/run-N/reports/`: a report with the saved requests word for word, and `poc.sh`, the same requests as a script. Sessions and passwords of your accounts are replaced by names such as `$TOKEN_A`. `pi-bughunt report 4` writes it again and keeps what you changed. Nothing is ever submitted.
 - `pi-bughunt usage` shows tokens and cost per role. `hunt --max-cost 5`, `hunt --max-tokens 20` (million) or the settings `limits.cost` and `limits.tokens` stop a hunt when one start has used that much. Checks that run are finished first, so it can go a little over.
+
+## Is a bug still there?
+
+```bash
+pi-bughunt retest F5 F7 --hunt example --note "they say the owner is checked now"
+```
+
+A fresh agent sends the saved proof again, its control first. When it no longer works, the agent tries a few ways around the fix. `retest --all` takes every proven finding, `retest` alone lists them with the last result. Code decides what counts:
+
+| Answer | Needs |
+| --- | --- |
+| `STILL_THERE` | a new proof that passes the same check as the first one |
+| `BYPASSED` | the old way is closed and another one works, with a new proof of its own |
+| `FIXED` | the old address answered, and nothing that was sent proves the bug |
+| `UNCLEAR` | everything else, such as a session that ended or a host that blocks us |
+
+The finding and its evidence stay as they are.
 
 ## Keep hunts going
 
@@ -356,8 +410,8 @@ Then `/pi-bughunt` lists your hunts, `/pi-bughunt status --hunt example` reads o
 ## Limits
 
 - Cost and quality depend on your model. Try `practice` first.
-- No request smuggling: requests are well-formed.
-- No device for mobile applications: only their API, from traffic you record.
+- Request smuggling: no HTTP/3, no hosts that only your own Chrome reaches, and raw requests are never signed in. Without `scope --raw full` or a test host a check ends with a sign, not with a proof.
+- Apps: what comes from the App Store is encrypted and does not run on the virtual iPhone, the traffic of a phone on the cable is not recorded, and desktop programs are only read.
 - Pi packages run with your user's rights. Read the code before you install one, this one too.
 
 ## Development

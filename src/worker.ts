@@ -87,13 +87,13 @@ export function cellScope(db: DatabaseSync, run: RunRow, scope: ScopeConfig, cel
 export function requestsFor(scope: ScopeConfig, cell: CellRow): number {
   const allow = allowanceOf(cell);
   const base = Number(scope.max_requests ?? 10);
-  return Math.max(base, accountsForHost(scope.accounts_file, cell.host).length ? REQUESTS_SIGNED_IN : 0, allow.requests ?? (allow.script ? REQUESTS_SCRIPT : 0));
+  return Math.max(base, accountsForHost(scope.accounts_file, cell.host).length ? REQUESTS_SIGNED_IN : 0, allow.requests ?? (allow.raw ? HARD_MAX_REQUESTS : allow.script ? REQUESTS_SCRIPT : 0));
 }
 
 /** Tools that exist only when the planner allowed them for this check. */
 export function allowedTools(cell: CellRow, opts: { blind?: boolean } = {}): string[] {
   const a = allowanceOf(cell);
-  return [...(a.script ? ["script"] : []), ...(a.blind_xss && opts.blind !== false ? ["blind_xss"] : []), ...(a.race ? ["race"] : []), ...(a.callback ? ["callback"] : [])];
+  return [...(a.script ? ["script"] : []), ...(a.blind_xss && opts.blind !== false ? ["blind_xss"] : []), ...(a.race ? ["race"] : []), ...(a.callback ? ["callback"] : []), ...(a.raw ? ["rawhttp"] : [])];
 }
 
 /** One line for the live view. */
@@ -555,6 +555,7 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
     allow.blind_xss ? `- blind_xss: yes, one payload, only in a field that staff or other users read later.` : `- blind_xss: no.`,
     allow.race ? `- race: yes, at most twice, ${RACE_MAX} copies, as one of our accounts on its own object. Read the state before and after; the change is the proof.` : `- race: no.`,
     allow.callback ? `- callback: yes. An address on the operator's own server: use it where the target may fetch or trust an address, then read what reached it. A request that arrives shows only that the target calls out. That alone is no finding: show what it opens.` : `- callback: no.`,
+    allow.raw ? `- rawhttp: yes, for bytes a normal client cannot send. Start with probe (timing, harmless). ${allow.raw === "full" ? "Hidden requests (confirm) are allowed in this run" : "confirm and other hidden requests may reach a visitor of the site, so they work only on test hosts here: with a sign and no proof, end with PARTIAL and NEED: operator: scope --raw full"}. A timeout, or a change on our own connection alone, proves nothing.` : `- rawhttp: no.`,
     `- requests: ${cap}, scripts included.`,
     `If the check cannot be finished without something that is a no here, or with more requests, do not work around it: end with BLOCKED or PARTIAL and NEED: allowance: <what>, and why. The planner can give it once.`,
   );

@@ -82,7 +82,7 @@ export function handOver(db: DatabaseSync, runId: number, from: number, scope: S
   const [id] = insertCells(db, runId, [{ host, feature: `handed over by #${from}: ${words.slice(0, 70)}`, cls, hint: `[team] From #${from} ${nameOf(me)}: ${words}` }]);
   if (!id) return "This is in the queue already, or known as a duplicate.";
   setRole(db, id, role.id);
-  setAllowance(db, id, { script: true, callback: true, requests: 40, why: `handed over by #${from}` });
+  setAllowance(db, id, { script: scope.may?.script !== false, callback: scope.may?.callback !== false, requests: 40, why: `handed over by #${from}` });
   return `Check #${id} is queued for the ${role.name}. Go on with your own.`;
 }
 
@@ -111,7 +111,7 @@ export function teamBoard(db: DatabaseSync, runId: number): string {
 }
 
 /** A proven bug, or a strong sign that got stuck, goes to the escalator once. */
-export function queueEscalation(db: DatabaseSync, run: RunRow, cell: CellRow, o: { finding?: number; severity: string; summary: string }): number | undefined {
+export function queueEscalation(db: DatabaseSync, run: RunRow, cell: CellRow, o: { finding?: number; severity: string; summary: string }, scope?: ScopeConfig): number | undefined {
   // An escalation is never escalated again, and Critical needs none.
   if (cell.cls === ESCALATION || /critical/i.test(o.severity)) return undefined;
   if (!o.finding && !/high/i.test(o.severity)) return undefined;
@@ -121,7 +121,7 @@ export function queueEscalation(db: DatabaseSync, run: RunRow, cell: CellRow, o:
   ]);
   if (!id) return undefined;
   setRole(db, id, "escalator");
-  setAllowance(db, id, { script: true, callback: true, requests: HARD_MAX_REQUESTS, why: `to show the highest real impact of ${what}` });
+  setAllowance(db, id, { script: scope?.may?.script !== false, callback: scope?.may?.callback !== false, requests: HARD_MAX_REQUESTS, why: `to show the highest real impact of ${what}` });
   return id;
 }
 

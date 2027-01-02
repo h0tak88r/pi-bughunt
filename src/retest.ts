@@ -4,8 +4,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { loadAccounts } from "./accounts.ts";
 import { addUsage, getCell, listFindings, type CellRow, type FindingRow, type RunRow } from "./ledger.ts";
 import { normalEndpoint } from "./notes.ts";
-import { checkProof, parseProof } from "./proof.ts";
-import type { ScopeConfig } from "./scope.ts";
+import { checkProof, parseProof, type RawRun } from "./proof.ts";
+import { HARD_MAX_REQUESTS, type ScopeConfig } from "./scope.ts";
 import { freshSession } from "./validator.ts";
 import { accountLines, decidedLines, evidenceRootFor, requestRules, runDirFor } from "./worker.ts";
 
@@ -29,6 +29,7 @@ interface Saved {
   request?: { method: string; url: string; account?: string | null; headers?: Record<string, string>; body?: string | null };
   visit?: { url: string; account?: string | null; attacker_html?: string | null };
   response?: { status: number; body?: string; headers?: Record<string, string> } | null;
+  raw?: RawRun;
 }
 
 const load = (file: string): Saved | undefined => {
@@ -40,7 +41,8 @@ const load = (file: string): Saved | undefined => {
 };
 const placeOf = (s: Saved | undefined): string | undefined => {
   try {
-    const u = new URL(String(s?.request?.url ?? s?.visit?.url));
+    // A raw run is known by the address it was called with: the one it saves changes with its outcome.
+    const u = new URL(String(s?.raw?.call.url ?? s?.request?.url ?? s?.visit?.url));
     return `${s?.request?.method ?? "GET"} ${u.host}${normalEndpoint(u.pathname)}`;
   } catch {
     return undefined;
@@ -53,12 +55,17 @@ export const retestable = (db: DatabaseSync, runId: number): FindingRow[] => lis
 export const retestsOf = (db: DatabaseSync, runId: number): Retest[] => db.prepare("SELECT * FROM retests WHERE run_id = ? ORDER BY id").all(runId) as unknown as Retest[];
 
 /** The saved proof in words: the exact requests, without the session values, which the tools add themselves. */
-function proofText(dir: string, answer: string): { text: string; place?: string } {
+export function proofText(dir: string, answer: string): { text: string; place?: string } {
   const p = parseProof(answer);
   const out: string[] = [];
   for (const [what, name] of [["ATTACK", p.attack], ["CONTROL", p.control], ["ACTION", p.action]] as const) {
     const s = name && name !== "none" ? load(path.join(dir, path.basename(name))) : undefined;
-    if (!s) continue;
+    // A raw run is attack and control in one.
+    if (!s || (s.raw && what !== "ATTACK")) continue;
+    if (s.raw) {
+      out.push(`${what}: raw bytes, which the http tool cannot send. Repeat it with the rawhttp tool and exactly these arguments; it sends its own controls:\n${JSON.stringify(s.raw.call)}\nresult then: ${s.raw.verdict}; our next request got ${s.response?.status ?? "no answer"}, without the attack ${s.raw.normal?.status ?? "no answer"}; ${s.raw.hidden} asked for directly gave ${s.raw.direct?.status ?? "no answer"}`);
+      continue;
+    }
     const headers = Object.fromEntries(Object.entries(s.request?.headers ?? {}).filter(([k]) => !/^(?:cookie|authorization)$/i.test(k)));
     out.push(
       s.visit
@@ -71,13 +78,15 @@ function proofText(dir: string, answer: string): { text: string; place?: string 
 }
 
 /** Requests of this retest that reached the same address and got an answer of the application. */
-function reached(dir: string, place: string | undefined): boolean {
+export function reached(dir: string, place: string | undefined): boolean {
   if (!place) return false;
+  // Only the bytes themselves say whether two servers still read them differently, and a run without a clear result says nothing.
+  const ran = (r: RawRun | undefined): boolean => r?.action === "confirm" && r.verdict !== "unclear" && Boolean(r.normal && r.normal.status < 500 && r.normal.status !== 429);
   const bare = (x: string): string => x.replace(/^\S+ /, "");
   return fs.readdirSync(dir).filter((f) => /^(?:http|browser|script)-\d+.*\.json$/.test(f)).some((f) => {
     const s = load(path.join(dir, f));
     const at = placeOf(s);
-    return Boolean(at && bare(at) === bare(place) && (s?.visit || (s?.response && s.response.status < 500 && s.response.status !== 429)));
+    return Boolean(at && bare(at) === bare(place) && (place.startsWith("RAW ") ? ran(s?.raw) : s?.visit || (s?.response && s.response.status < 500 && s.response.status !== 429)));
   });
 }
 
@@ -102,7 +111,7 @@ export function buildRetestPrompt(run: RunRow, cell: CellRow, f: FindingRow, o: 
     ``,
     `# Your job, at most ${o.cap} requests`,
     `1. Send the control first: it shows that the address and our session still work. A session that ended, a changed address or a block is no fix.`,
-    `2. Send the attack exactly as it was (XSS: xss_check). Ids of ours may have changed: use fresh ones of the same kind.`,
+    `2. Send the attack exactly as it was (XSS: xss_check, raw bytes: rawhttp). Ids of ours may have changed: use fresh ones of the same kind.`,
     `3. It still works: save attack and control, call check_proof, answer STILL_THERE.`,
     `4. It no longer works: find out what changed (status, filter, missing field), then try up to four ways around the fix, by its kind: another method or content type, another version or sibling route, the same id in another place, another encoding or context, the other role. One that works is BYPASSED, with its own proof from check_proof.`,
     `5. None works and the control is fine: FIXED. Anything else is UNCLEAR: say what is missing.`,
@@ -110,7 +119,7 @@ export function buildRetestPrompt(run: RunRow, cell: CellRow, f: FindingRow, o: 
     `End your final answer with these lines, in plain text:`,
     `VERDICT: STILL_THERE, BYPASSED, FIXED or UNCLEAR`,
     `SUMMARY: one or two sentences: what you sent, what came back, what changed`,
-    `PROOF: victim_data, fields, content, state_change, true_false, browser or none`,
+    `PROOF: victim_data, fields, content, state_change, true_false, browser, desync (request smuggling) or none`,
     `ATTACK: file name of the saved request that shows the bug now, or the one that is refused now`,
     `CONTROL: file name of the control request`,
     `ACTION: state_change only, file name of the changing request`,
@@ -138,8 +147,9 @@ export async function runRetest(db: DatabaseSync, run: RunRow, f: FindingRow, ct
   const then = proofText(path.join(old, "validator"), claim);
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const dir = path.join(old, `retest-${stamp}`);
-  // A retest gets the tools the check had, and room for the ways around a fix.
-  const mine: CellRow = { ...cell, allow: JSON.stringify({ ...JSON.parse(cell.allow || "{}"), requests: 25 }) };
+  // A retest gets the tools the check had, and room for the ways around a fix. One raw run takes 22 requests by itself.
+  const allow = JSON.parse(cell.allow || "{}") as { raw?: unknown };
+  const mine: CellRow = { ...cell, allow: JSON.stringify({ ...allow, requests: allow.raw ? HARD_MAX_REQUESTS : 25 }) };
   const s = await freshSession(db, run, mine, {
     checkId: `retest-${f.id}`,
     chat: `retest-${f.id}`,

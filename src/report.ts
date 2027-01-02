@@ -6,7 +6,8 @@ import { loadAccounts, type Account } from "./accounts.ts";
 import { addUsage, getCell, type FindingRow, type RunRow } from "./ledger.ts";
 import { CLASS_BY_ID } from "./matrix.ts";
 import { askModel } from "./models.ts";
-import { parseProof } from "./proof.ts";
+import { parseProof, type RawRun } from "./proof.ts";
+import { show } from "./rawhttp.ts";
 import { scopeFromRun, evidenceRootFor, runDirFor } from "./worker.ts";
 
 /**
@@ -27,6 +28,8 @@ interface Saved {
   file: string;
   request: { method: string; url: string; headers?: Record<string, string>; body?: string | null; account?: string | null; through?: string };
   response: { status: number; headers?: Record<string, string>; body?: string } | null;
+  /** Sent as raw bytes (rawhttp). */
+  raw?: RawRun;
 }
 
 const WEAK = /\b(?:could potentially|may allow|might|could lead to|could allow|could be chained|potentially)\b/i;
@@ -52,6 +55,7 @@ const SYSTEM = `You write the draft of a bug bounty report for a finding that wa
 - Do not write out requests, tokens or cookies: put {{ATTACK}}, {{CONTROL}} or {{ACTION}} where a request belongs. They are filled in from the saved files. Use each one that exists once.
 - Each {{NAME}} ends its step: "Send the request without a session: {{CONTROL}}". What the answer shows goes into the sentence before it or into the next step.
 - A bug that runs in the browser is shown by opening a link: say so in the step with {{ATTACK}} and say what the visitor sees. The link stands in the block below it. In the step with {{CONTROL}} say that nothing runs.
+- Request smuggling is shown with bytes on a connection: the block of {{ATTACK}} holds them and our own next request, which gets the wrong answer. It is its own control, so there is no {{CONTROL}}. Name the technique (CL.TE and the like) and the host in the title. When our next request went out on the same connection, do not say that other visitors are reached.
 - A path, name or marker that we chose for the test is not the endpoint: name the host and the parameter in the title.
 - The title has at most 140 characters: the forms of the platforms refuse longer ones.
 - When the same bug was shown on more hosts, name all of them in the title and the summary.
@@ -153,7 +157,23 @@ export function redact(text: string, accounts: Account[]): string {
   return out.replace(/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*/g, "$JWT");
 }
 
+/** Did our next request go out on a connection of its own? */
+const crossed = (r: RawRun): boolean => r.verdict === "cross";
+
+/** The bytes of a raw run with their line ends, and our own next request. */
+function rawBytes(r: RawRun): string {
+  const over2 = r.over === "HTTP/2";
+  const text = (t: string): string => {
+    // Over HTTP/2 the head is a list of headers without line ends; only a line break that is part of a value is shown.
+    const end = over2 ? t.indexOf("\r\n\r\n") + 4 : 0;
+    const head = t.slice(0, end).replace("x-pib: x\r\ntransfer-encoding", "x-pib: x\\r\\ntransfer-encoding").replace(/\r/g, "");
+    return `${head}${show(Buffer.from(t.slice(end), "latin1"), 20_000)}`.trimEnd();
+  };
+  return `# First, on connection 1${over2 ? " (HTTP/2; what stands after the empty line is the body)" : ""}:\n${text(r.sent)}\n\n# Right after its answer, our own next request on ${crossed(r) ? "connection 2, as another visitor's would be" : "the same connection"}:\n${text(r.next ?? "")}`;
+}
+
 function rawRequest(s: Saved, accounts: Account[]): string {
+  if (s.raw) return redact(rawBytes(s.raw), accounts);
   const u = new URL(s.request.url);
   const who = s.request.account ? `_${s.request.account}` : "";
   const headers = Object.entries(s.request.headers ?? {}).filter(([, v]) => !/^\(that of the operator/.test(String(v))).map(([k, v]) => `${k}: ${SECRET_HEADER.test(k) ? (/^cookie$/i.test(k) ? `$COOKIE${who}` : /^bearer /i.test(String(v)) ? `Bearer $TOKEN${who}` : `$TOKEN${who}`) : v}`);
@@ -168,7 +188,8 @@ function answerPart(s: Saved, accounts: Account[], marker: string): string {
   if (s.visited && at < 0) return `HTTP ${s.response?.status ?? "no answer"}\n\n(the page holds nothing of ours)`;
   const from = s.visited ? Math.max(0, at - 160) : Math.max(0, at > 1200 ? at - 600 : 0);
   const cut = body.slice(from, from + room);
-  return `HTTP ${s.response?.status ?? "no answer"}\n\n${from ? "…" : ""}${cut}${body.length > from + room ? "…" : ""}`;
+  const beside = s.raw ? `\n\n# The same next request without the attack: HTTP ${s.raw.normal?.status ?? "no answer"}\n# ${redact(String(s.raw.hidden), accounts)} asked for directly: HTTP ${s.raw.direct?.status ?? "no answer"}` : "";
+  return `HTTP ${s.response?.status ?? "no answer"}\n\n${from ? "…" : ""}${cut}${body.length > from + room ? "…" : ""}${beside}`;
 }
 
 const sh = (v: string): string => `'${v.replace(/'/g, `'\\''`)}'`;
@@ -189,6 +210,81 @@ export function pocScript(list: Array<[string, Saved]>, accounts: Account[]): st
   });
   const need = [...vars].sort();
   return `#!/bin/sh\n# Repeats the saved requests in order. Set these to sessions of your own test accounts first.\n${need.map((v) => `: "\${${v}:?set ${v}}"`).join("\n")}\n\n${blocks.join("\n\n")}\n`;
+}
+
+/** Bytes as Python writes them, one line for each of theirs. */
+const py = (t: string): string =>
+  `(\n${(t.match(/[^\n]*\n|[^\n]+$/g) ?? [""]).map((l) => `    b"${l.replace(/["\\]/g, "\\$&").replace(/\r/g, "\\r").replace(/\n/g, "\\n").replace(/[^ -~]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`)}"`).join("\n")}\n)`;
+
+/** The saved bytes of a raw run over HTTP/1.1 as a script: curl cannot send them. */
+export function pocPython(r: RawRun): string {
+  const u = new URL(r.call.url);
+  const tls = u.protocol === "https:";
+  return `#!/usr/bin/env python3
+# Sends the saved bytes, then our own next request${crossed(r) ? " on a second connection" : " on the same connection"}, and prints both answers.
+# The hidden request in them is not finished: our next request completes it.
+import http.client
+import socket
+import ssl
+import time
+
+HOST = ${JSON.stringify(u.hostname.replace(/^\[|\]$/g, ""))}
+PORT = ${Number(u.port) || (tls ? 443 : 80)}
+TLS = ${tls ? "True" : "False"}
+SECOND = ${crossed(r) ? "True" : "False"}
+HIDDEN = ${JSON.stringify(r.hidden ?? "")}
+CONTROL = ${py(r.control ?? "")}
+ATTACK = ${py(r.sent)}
+NEXT = ${py(r.next ?? "")}
+
+
+class Line:
+    """One connection. Its reader is kept from one answer to the next."""
+
+    def __init__(self):
+        self.sock = socket.create_connection((HOST, PORT), timeout=15)
+        if TLS:
+            self.sock = ssl.create_default_context().wrap_socket(self.sock, server_hostname=HOST)
+        self.reader = self.sock.makefile("rb")
+
+    def makefile(self, *_):
+        return self
+
+    def __getattr__(self, name):
+        return getattr(self.reader, name)
+
+    def close(self):
+        pass
+
+    def end(self):
+        self.reader.close()
+        self.sock.close()
+
+    def ask(self, data, method):
+        try:
+            self.sock.sendall(data)
+            answer = http.client.HTTPResponse(self, method=method)
+            answer.begin()
+            return "HTTP %d\\n%s" % (answer.status, answer.read().decode("utf-8", "replace")[:1500])
+        except (OSError, http.client.HTTPException) as e:
+            return "no answer (%s)" % (e or type(e).__name__)
+
+
+def turn(name, data):
+    print("==== " + name)
+    first = Line()
+    other = Line() if SECOND else first
+    print("-- first request: " + first.ask(data, "POST"))
+    print("-- our next request: " + other.ask(NEXT, "GET") + "\\n", flush=True)
+    first.end()
+    other.end()
+
+
+turn("control: our next request gets its own page (HTTP ${r.normal?.status ?? "?"} in the saved run)", CONTROL)
+for i in range(${crossed(r) ? 3 : 2}):
+    time.sleep(2)
+    turn("attack %d: our next request gets the answer of %s (asked for directly: HTTP ${r.direct?.status ?? "?"})" % (i + 1, HIDDEN), ATTACK)
+`;
 }
 
 /** Shell-quote a text in which $TOKEN_A and the like stay variables. */
@@ -222,7 +318,8 @@ export async function draftReport(db: DatabaseSync, run: RunRow, f: FindingRow, 
   }
   const claim = parseProof(answer);
   const all: Array<["CONTROL" | "ACTION" | "ATTACK", Saved | undefined]> = [["CONTROL", readSaved(evidence, claim.control)], ["ACTION", readSaved(evidence, claim.action)], ["ATTACK", readSaved(evidence, claim.attack)]];
-  let list = all.filter((x): x is ["CONTROL" | "ACTION" | "ATTACK", Saved] => Boolean(x[1]?.request?.url));
+  // A raw run holds its own controls, so it stands there once.
+  let list = all.filter((x): x is ["CONTROL" | "ACTION" | "ATTACK", Saved] => Boolean(x[1]?.request?.url) && (x[0] === "ATTACK" || !x[1]?.raw));
   if (only) {
     // One report per host: the validator's own visits there, with their own control.
     const there = (fs.existsSync(evidence) ? fs.readdirSync(evidence) : []).filter((x) => /^browser-\d+-.*\.json$/.test(x)).sort().map((x) => readSaved(evidence, x)).filter((x): x is Saved => Boolean(x?.visited && x.visited.marker === claim.marker && new URL(x.request.url).hostname === only));
@@ -257,7 +354,7 @@ export async function draftReport(db: DatabaseSync, run: RunRow, f: FindingRow, 
     const s = list.find(([x]) => x === n)?.[1];
     if (!s) return "";
     const link = s.visited ? `\n\n   Link: \`${redact(s.visited.visit.url, accounts)}\`\n\n   ${visitText(s.visited)} The same as a request:` : "";
-    return `${link}\n\n   \`\`\`http\n${rawRequest(s, accounts).replace(/^/gm, "   ")}\n   \`\`\`\n\n   Answer:\n\n   \`\`\`http\n${answerPart(s, accounts, claim.marker).replace(/^/gm, "   ")}\n   \`\`\`\n`;
+    return `${link}\n\n   \`\`\`http\n${rawRequest(s, accounts).replace(/^/gm, "   ")}\n   \`\`\`\n\n   Answer${s.raw ? " to our next request" : ""}:\n\n   \`\`\`http\n${answerPart(s, accounts, claim.marker).replace(/^/gm, "   ")}\n   \`\`\`\n`;
   };
   const steps = (r.steps as string[]).map(clean);
   for (const [n] of list) if (!steps.some((s) => s.includes(`{{${n}}}`))) steps.push(`${n === "CONTROL" ? "For comparison, send" : "Send"} this request: {{${n}}}`);
@@ -295,8 +392,17 @@ export async function draftReport(db: DatabaseSync, run: RunRow, f: FindingRow, 
       files.push(`- \`${name}.png\`: ${s.visited.fired.length ? "the page with the link above" : "the control, where nothing of ours runs"}`);
     }
   }
-  // A host that lets only a real browser in would answer a script with a block page.
-  if (list.length && !list.some(([, s]) => /Chrome/.test(s.request.through ?? ""))) {
+  if (attack?.raw) {
+    const script = attack.raw.over === "HTTP/2" ? "" : pocPython(attack.raw);
+    if (!script) warnings.push("no script: the attack goes over HTTP/2. Repeat it in Burp Repeater with the listed headers and body (protocol HTTP/2, \"Update Content-Length\" off), then send the next request at once");
+    // A name in the place of a secret would change the length of the bytes.
+    else if (redact(script, accounts) !== script) warnings.push("no script: the bytes hold a session or password of ours");
+    else {
+      fs.writeFileSync(path.join(dir, "poc.py"), script, { mode: 0o700 });
+      files.push("- `poc.py`: the bytes above and our next request as a Python 3 script, the control first; run it with `python3 poc.py`");
+    }
+  } else if (list.length && !list.some(([, s]) => /Chrome/.test(s.request.through ?? ""))) {
+    // A host that lets only a real browser in would answer a script with a block page.
     const script = pocScript(list, accounts);
     fs.writeFileSync(path.join(dir, "poc.sh"), script, { mode: 0o700 });
     const need = [...new Set([...script.matchAll(/: "\$\{(\w+):\?/g)].map((m) => m[1]))];

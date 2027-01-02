@@ -66,6 +66,7 @@ import { activeProfileName, effortFor, profileNames, rawSettings, removeProfile,
 import { autoAnswer } from "./permissions.ts";
 import { banText, rulingsText } from "./rulings.ts";
 import { queueEscalation } from "./team.ts";
+import { queueVariants } from "./variants.ts";
 import { runRetest, retestable, retestsOf } from "./retest.ts";
 import { chatOf, PLANNER, plannerLines, readChat, writeTo, writeToCheck, writtenTo } from "./workerchat.ts";
 import { applyAsmPlan, fetchAsmCorpus, parseAsmCorpus, previewAsmApply } from "./asmrecon.ts";
@@ -197,7 +198,7 @@ function applyMay(scope: ScopeConfig, flags: Parsed["flags"], signupDefault = fa
   const script = onOff(flags, "scripts");
   const blind = onOff(flags, "blind-xss");
   const siblings = onOff(flags, "siblings") ?? scope.may?.siblings;
-  scope.may = { ...(siblings === undefined ? {} : { siblings }), script: script ?? scope.may?.script ?? true, blind_xss: blind ?? scope.may?.blind_xss ?? false, signup: onOff(flags, "signup") ?? scope.may?.signup ?? signupDefault, race: onOff(flags, "race") ?? scope.may?.race ?? false, callback: onOff(flags, "callback") ?? scope.may?.callback ?? true, real: onOff(flags, "real") ?? scope.may?.real ?? false };
+  scope.may = { ...(siblings === undefined ? {} : { siblings }), script: script ?? scope.may?.script ?? true, blind_xss: blind ?? scope.may?.blind_xss ?? false, signup: onOff(flags, "signup") ?? scope.may?.signup ?? signupDefault, race: onOff(flags, "race") ?? scope.may?.race ?? false, callback: onOff(flags, "callback") ?? scope.may?.callback ?? true, raw: flags.raw === "full" ? "full" : onOff(flags, "raw") ?? scope.may?.raw ?? true, real: onOff(flags, "real") ?? scope.may?.real ?? false };
 }
 
 async function cmdInit(db: DatabaseSync, parsed: Parsed): Promise<void> {
@@ -253,6 +254,7 @@ function printSafety(scope: ScopeConfig, run: RunRow): void {
   const accounts = loadAccounts(scope.accounts_file);
   console.log(`  our accounts: ${accounts.map((a) => `${a.name}@${a.hosts.join("+")}${a.session ? (sessionOver(a) ? " (session over)" : " (signed in)") : ""}`).join(", ") || `(none; ${signupMissing(run, scope) ? `sign-up by a worker: no, ${signupMissing(run, scope)}` : "a worker signs up two of ours if the policy allows it"})`}`);
   console.log(`  the planner may hand out: scripts ${scope.may?.script === false ? "off" : "on"}, blind XSS ${scope.may?.blind_xss ? "on" : "off"}, race tests ${scope.may?.race ? "on" : "off"}, callbacks ${scope.may?.callback === false ? "off" : callbackMissing() ? "off (no server set)" : "on"}`);
+  console.log(`  raw requests: ${scope.may?.raw === false ? "off" : scope.may?.raw === "full" ? "on, hidden requests too: one of them may reach a visitor of the site" : "timing probes and malformed requests; hidden ones only on test hosts (--raw full allows them everywhere in scope)"}`);
   console.log(`  real orders, payments and messages to people: ${scope.may?.real ? "ALLOWED" : "refused in code"}`);
 }
 
@@ -549,7 +551,7 @@ async function cmdPlan(db: DatabaseSync, parsed: Parsed): Promise<void> {
 }
 
 function allowText(a: Allowance): string {
-  return [a.script ? "script" : "", a.blind_xss ? "blind XSS" : "", a.race ? "race" : "", a.callback ? "callback" : "", a.requests ? `${a.requests} requests` : ""].filter(Boolean).join(", ") || "single requests";
+  return [a.script ? "script" : "", a.blind_xss ? "blind XSS" : "", a.race ? "race" : "", a.callback ? "callback" : "", a.raw ? (a.raw === "full" ? "raw requests, hidden too" : "raw requests") : "", a.requests ? `${a.requests} requests` : ""].filter(Boolean).join(", ") || "single requests";
 }
 
 function dreamStatePath(runId: number): string {
@@ -698,15 +700,17 @@ async function processCell(
     }
     const proved = listFindings(db, run.id).find((f) => f.id === findingId);
     if (DRAFTABLE.has(String(proved?.validator_state))) {
-      const more = queueEscalation(db, run, fresh, { finding: findingId, severity: val.severity, summary: val.summary });
+      const more = queueEscalation(db, run, fresh, { finding: findingId, severity: val.severity, summary: val.summary }, scope);
       if (more) console.log(`  check #${more} queued for the Escalator: how far F${findingId} goes`);
+      const variants = proved ? queueVariants(db, run, scope, fresh, proved) : [];
+      if (variants.length) console.log(`  ${variants.length} checks queued for the same mistake elsewhere: ${variants.map((c) => `#${c.id} ${c.host} ${c.feature.replace(/^same mistake as F\d+: /, "")}`).join("; ")}`);
       await writeDraft(db, run, findingId);
     }
     await notify(`[pi-bughunt] validator verdict=${val.verdict} reproduced=${val.reproduced} severity=${val.severity} for finding #${findingId} (run #${run.id} cell #${fresh.id})`);
     return { findingId, val };
   }
   if (outcome.verdict === "partial" && /^(?:critical|high|medium)$/i.test(outcome.parsed.severity)) {
-    const more = queueEscalation(db, run, fresh, { severity: outcome.parsed.severity, summary: outcome.parsed.summary });
+    const more = queueEscalation(db, run, fresh, { severity: outcome.parsed.severity, summary: outcome.parsed.summary }, scope);
     if (more) console.log(`  check #${more} queued for the Escalator: the sign of #${fresh.id} is strong and not finished`);
     await notify(`[pi-bughunt] lead (run #${run.id} cell #${fresh.id}, ${outcome.parsed.severity}): ${outcome.parsed.summary.slice(0, 300)}`);
   }
@@ -1260,10 +1264,10 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
     if (routes.length) console.log(`signed-in spots from the applications' scripts: ${routes.join(", ")}`);
   }
 
-  if (hadExplicitFlag && ["script", "blind-xss", "race", "callback", "requests"].some((k) => parsed.flags[k] !== undefined)) {
+  if (hadExplicitFlag && ["script", "blind-xss", "race", "callback", "raw", "requests"].some((k) => parsed.flags[k] !== undefined)) {
     // Checks the operator names himself get what he says, inside the run's own limits.
     const may = await permitted(scope);
-    const allow = clampAllowance({ script: boolFlag(parsed.flags, "script"), blind_xss: boolFlag(parsed.flags, "blind-xss"), race: boolFlag(parsed.flags, "race"), callback: boolFlag(parsed.flags, "callback"), requests: numFlag(parsed.flags, "requests", 0) }, may, "chosen by the operator");
+    const allow = clampAllowance({ script: boolFlag(parsed.flags, "script"), blind_xss: boolFlag(parsed.flags, "blind-xss"), race: boolFlag(parsed.flags, "race"), callback: boolFlag(parsed.flags, "callback"), raw: boolFlag(parsed.flags, "raw"), requests: numFlag(parsed.flags, "requests", 0) }, may, "chosen by the operator", "server-cloud");
     for (const id of explicitCells) setAllowance(db, id, allow);
     console.log(`allowed for these checks: ${allowText(allow)}`);
   }
@@ -1314,7 +1318,7 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
       console.log(`ROUND ${round}/${totalRounds} explicit cells: ${cellIds.map((id) => `#${id}`).join(", ")} workers=${workers}`);
     } else if ((leads = reconLeads(db, run, scope, maxCells)).length) {
       cellIds = leads.map((c) => c.id);
-      console.log(`ROUND ${round}/${totalRounds}: ${cellIds.length} leads, hand-overs and escalations, no planner needed`);
+      console.log(`ROUND ${round}/${totalRounds}: ${cellIds.length} leads, hand-overs, escalations and variants, no planner needed`);
     } else {
       let plan: Awaited<ReturnType<typeof runPlannerRound>>;
       try {
@@ -1628,6 +1632,7 @@ Your decisions
   answer --auto                    answer every open question that only asks permission (needs the setting permissions.skip)
   scope [--test-hosts a,b] [--accounts FILE] [--scripts on|off] [--blind-xss on|off]
        [--race on|off] [--callback on|off] [--real on|off] [--signup on|off] [--siblings on|off]
+       [--raw on|off|full]         raw requests; full also allows hidden ones, which may reach a visitor of the site
        hosts that are test systems, our own accounts, and what the planner may hand out
   allow --host HOST --ids 1[,2] [--cell N] --reason "..." | allow | allow rm N
        your yes for up to 3 real records; without it workers use 0, -1 and our own ids
