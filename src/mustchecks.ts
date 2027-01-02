@@ -11,7 +11,7 @@ import { addForbidden, addBlocker, addFinding, addUsage, answerBlocker, createRu
 import { BUG_CLASSES } from "./matrix.ts";
 import { askedBefore, autoAnswer, WORK_ANSWER } from "./permissions.ts";
 import { grepFiles } from "./pagefiles.ts";
-import { boardText, retryable } from "./planner.ts";
+import { boardText, permitted, reconLeads, retryable } from "./planner.ts";
 import { applySignedIn, buildMatrix } from "./matrix.ts";
 import { parkHopeless } from "./preflight.ts";
 import { crawlSkips } from "./recon.ts";
@@ -792,6 +792,25 @@ export async function runMustChecks(): Promise<Check[]> {
     return (!held.script && held.requests === 5 && free.script === true && free.race === true && free.blind_xss === false && free.requests === 40 && near === "api.example.test") || `${JSON.stringify([held, free])} ${near}`;
   });
 
+  await check("raw requests go to the server hunter only, only when the planner says so, and hidden ones only with your yes", async () => {
+    const may = { script: true, blind_xss: false, race: false, callback: false, raw: true as const };
+    const cfgFree = path.join(tmp, "free-raw.json");
+    fs.writeFileSync(cfgFree, '{"autonomy":"full"}');
+    const was = process.env.PI_BUGHUNT_CONFIG;
+    process.env.PI_BUGHUNT_CONFIG = cfgFree;
+    const free = [clampAllowance({ raw: true }, may, "", "server-cloud").raw, clampAllowance({}, may, "", "server-cloud").raw, clampAllowance({ raw: true }, may, "", "escalator").raw, clampAllowance({ raw: true }, may).raw].join();
+    process.env.PI_BUGHUNT_CONFIG = was;
+    // The planner says yes or no; how far a yes goes is the operator's choice for the run.
+    const held = [clampAllowance({ raw: "full" }, may, "", "server-cloud").raw, clampAllowance({ raw: true }, { ...may, raw: "full" }, "", "server-cloud").raw, clampAllowance({ raw: true }, { ...may, raw: false }, "", "server-cloud").raw].join();
+    const run_ = async (raw?: boolean | "full") => (await permitted({ in_scope: [], ...(raw === undefined ? {} : { may: { raw } }) })).raw;
+    const runs = [await run_(), await run_(false), await run_("full")].join();
+    const tools = [allowedTools({ allow: '{"raw":true}' } as never).join(), allowedTools({ allow: "{}" } as never).join()].join("|");
+    const r = newRun("raw-gate");
+    insertCells(db, r.id, [{ host: "a.example.test", feature: "x", cls: "http-smuggling", hint: "[team] From #1: y" }, { host: "a.example.test", feature: "y", cls: "ssrf", hint: "[team] From #1: y" }]);
+    const unplanned = reconLeads(db, r, scope, 9).map((c) => c.cls).join();
+    return (free === "true,,," && held === "true,full," && runs === "true,false,full" && tools === "rawhttp|" && unplanned === "ssrf") || `${free} | ${held} | ${runs} | ${tools} | ${unplanned}`;
+  });
+
   await check("the authorization scan finds another account's data, and leaves public pages and own pages alone", async () => {
     const r = newRun("authz");
     const file = path.join(tmp, "authz-accounts.json");
@@ -831,7 +850,7 @@ export async function runMustChecks(): Promise<Check[]> {
   await check("every tool a worker gets is let through by the guard", () => {
     const guard = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), "..", "extensions", "scope-guard.ts"), "utf8");
     const line = (name: string) => new RegExp(`const ${name} = new Set\\(\\[([^\\]]*)`).exec(guard)?.[1] ?? "";
-    const missing = [...POWER_TOOLS, "app", "device", "traffic", ...allowedTools({ allow: '{"script":true,"blind_xss":true,"race":true,"callback":true}' } as never)].filter((t) => !line("WORKER_ALLOWED").includes(`"${t}"`));
+    const missing = [...POWER_TOOLS, "app", "device", "traffic", "team", ...allowedTools({ allow: '{"script":true,"blind_xss":true,"race":true,"callback":true,"raw":true}' } as never)].filter((t) => !line("WORKER_ALLOWED").includes(`"${t}"`));
     return !missing.length || `refused: ${missing.join()}`;
   });
 

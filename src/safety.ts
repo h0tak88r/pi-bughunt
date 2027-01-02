@@ -138,6 +138,16 @@ function changes(req: SafetyRequest): boolean {
   return CHANGE_WORD.test(last);
 }
 
+const ACTION = /^(?:delete|remove|save|submit|send|resend|release|execute|create|update|insert|add|set|reset|purge|approve|reject|disable|enable|invite|assign|import|upload|move|merge|cancel|revoke|logout|logoff|signout|signoff|unsubscribe|subscribe|buy|pay|checkout|order|book|transfer|withdraw|confirm|accept|redeem|deactivate|activate|close|destroy|drop|vote|follow|unfollow|ban|block|verify|run|exec|trigger|start|stop|restart|apply)$/i;
+
+/** Does a GET for this address sound as if it does something? For a request that may run with the session of a stranger. */
+export function actsOnGet(url: URL): boolean {
+  const path_ = decode(url.pathname);
+  if (ENDS_SESSION.test(path_)) return true;
+  const words = [path_, ...[...url.searchParams].flat().map(decode)].flatMap((x) => x.split(/[^A-Za-z]+|(?<=[a-z])(?=[A-Z])/));
+  return words.some((w) => ACTION.test(w));
+}
+
 // ---- ids we have seen to be ours -------------------------------------------------------------
 
 const MAX_LEARN = 5;

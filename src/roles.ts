@@ -1,7 +1,7 @@
 import type { CellRow } from "./ledger.ts";
 import { appOf } from "./apps.ts";
 import { settings } from "./settings.ts";
-import { skillDir } from "./skills.ts";
+import { skillDir, skillNames } from "./skills.ts";
 
 /**
  * The specialists of the team. Each has its own skills and its own way of looking at a target; the MCP servers and
@@ -104,6 +104,14 @@ export const ROLES: Role[] = [
     takes: "chatbots, assistants and agents of the target (data of others, tools they can call, output that runs in a page), and its MCP servers: sign-in, who may call which tool, whose data a tool gives",
     how: "You find out what the assistant can read and do, and for whom. What it says is no proof: show data or an action that our user must not have. Write to a bot only, never to a person. For an MCP server read the skill hunt-mcp first: it is an API behind JSON-RPC, so test who may call each tool and with whose objects, and make sure the server is the target's own and not its platform's.",
   },
+  {
+    id: "escalator",
+    name: "Escalator",
+    classes: ["escalation"],
+    skills: ["web2-vuln-classes", "hunt-ato", "security-arsenal", "bug-bounty-checklist"],
+    takes: "a proven bug that shows less than it can do, or a strong sign that another agent could not finish: chains across features, roles and hosts. It has every skill. Give it only such checks, never a first look",
+    how: "You take a bug that is proven, or nearly, and find out how far it really goes. Write down what it gives an attacker now (a read, a write, a script in a page, a request from the server) and what would be worth most here (another account, staff rights, money, secrets, all customers). Then look for the shortest chain between the two in what the team already knows: traffic, findings, notes, the application's scripts and apps. Test one link at a time, each with its own control. Open the skill of every class you touch. Ask the specialist who works on the next link, with the team tool. Stop when the chain is proven or when its next link is refused, and say which link it was.",
+  },
 ];
 
 export const ROLE_BY_ID = new Map(ROLES.map((r) => [r.id, r]));
@@ -111,11 +119,14 @@ export const ROLE_BY_ID = new Map(ROLES.map((r) => [r.id, r]));
 /** The role as the operator changed it (setting agents.<id>.skills). */
 export function roleSkills(role: Role): string[] {
   const own = settings().agents?.[role.id]?.skills;
+  // The escalator crosses all classes, so it has all skills.
+  if (role.id === "escalator" && !own) return [...new Set([...role.skills, ...skillNames()])].filter((s) => skillDir(s));
   return [...new Set([...(Array.isArray(own) ? own : own ? String(own).split(",").map((x) => x.trim()) : role.skills), ...SHARED_SKILLS])].filter((s) => skillDir(s));
 }
 
 /** Who takes this check: an app has its own specialist, then the planner's choice, then the class. */
 export function roleOf(cell: Pick<CellRow, "host" | "cls"> & { role?: string | null }): Role | undefined {
+  if (cell.role === "escalator" || cell.cls === "escalation") return ROLE_BY_ID.get("escalator");
   const app = appOf(cell.host);
   if (app && ROLE_BY_ID.has(app.platform)) return ROLE_BY_ID.get(app.platform);
   const chosen = cell.role ? ROLE_BY_ID.get(cell.role) : undefined;
@@ -128,6 +139,7 @@ export function roleOf(cell: Pick<CellRow, "host" | "cls"> & { role?: string | n
 export function mainSkill(role: Role | undefined, ofClass: string | undefined): string | undefined {
   if (!role) return ofClass;
   const mine = roleSkills(role);
+  if (role.id === "escalator") return mine[0] ?? ofClass;
   return ofClass && mine.includes(ofClass) ? ofClass : mine.find((s) => !SHARED_SKILLS.includes(s)) ?? ofClass;
 }
 

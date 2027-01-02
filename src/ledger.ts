@@ -257,6 +257,23 @@ CREATE TABLE IF NOT EXISTS messages (
   state TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS team (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL,
+  from_cell INTEGER NOT NULL,
+  to_whom TEXT NOT NULL,
+  text TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS retests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL,
+  finding_id INTEGER NOT NULL,
+  verdict TEXT NOT NULL,
+  summary TEXT,
+  answer_path TEXT,
+  created_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_cells_run_state ON cells(run_id, state);
 CREATE INDEX IF NOT EXISTS idx_hosts_run_status ON hosts(run_id, status);
 `;
@@ -318,7 +335,10 @@ export function listRuns(db: DatabaseSync): RunRow[] {
   return db.prepare("SELECT * FROM runs ORDER BY id").all() as unknown as RunRow[];
 }
 
-export const RUN_TABLES = ["hosts", "features", "cells", "findings", "rounds", "blockers", "approvals", "forbidden", "messages", "blind_payloads", "usage"];
+export const RUN_TABLES = ["hosts", "features", "cells", "findings", "rounds", "blockers", "approvals", "forbidden", "messages", "blind_payloads", "usage", "team", "retests"];
+
+/** Class of a check that builds more impact out of a bug; any kind of proof fits it. */
+export const ESCALATION = "escalation";
 
 /** Remove a run and every row that belongs to it. The files of the run are left to the caller. */
 export function deleteRun(db: DatabaseSync, id: number): Record<string, number> {
@@ -569,7 +589,7 @@ export function listRetryable(db: DatabaseSync, runId: number, hasAccount: (host
     const why =
       c.stop === "timeout" ? "ran out of time"
       : c.stop === "paused" ? "its host was paused"
-      : /\ballowance\b[\s\S]*\b(?:scripts?|requests?|blind|race|callback)\b/i.test(need) ? (c.tries ? "" : `asked for ${need}`)
+      : /\ballowance\b[\s\S]*\b(?:scripts?|requests?|blind|race|callback|raw(?:http)?)\b/i.test(need) ? (c.tries ? "" : `asked for ${need}`)
       : answered.some((b) => b.cell_id === c.id) && !c.tries ? "the operator answered its question"
       : NEEDS_SESSION.test(need) && hasAccount(c.host, c.ended_at, c.note === SIGNED_IN || Boolean(c.tries)) ? "there is an account for this host now"
       : "";

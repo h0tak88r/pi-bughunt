@@ -19,11 +19,14 @@ import { appData, deviceLog, deviceOf, installApp, listDevices, openApp, release
 import { mainSkill, ROLE_BY_ID, roleSkills } from "../src/roles.ts";
 import { ranInPage } from "../src/proof.ts";
 import { refuseSpend } from "../src/spend.ts";
+import { maskString } from "../src/mask.ts";
+import { handOver, notesTo, teammates, tell } from "../src/team.ts";
 import { compareAs, replay, searchTraffic, seenById } from "../src/shared.ts";
-import { listBlind, openDb, updateBlind } from "../src/ledger.ts";
+import { getCell, listBlind, openDb, updateBlind } from "../src/ledger.ts";
 import { endpointsInFiles, grepFiles, interestingIn, pageFiles } from "../src/pagefiles.ts";
 import { checkUrl, currentCheckId, currentDbPath, evidenceDirFor, loadScope, withCwdCellContext } from "../src/scope.ts";
 import { sendRequest } from "../src/request.ts";
+import { runRaw, TECHNIQUES, VARIANTS, type RawParams } from "../src/rawhttp.ts";
 import { runScript, SCRIPT_MINUTES } from "../src/script.ts";
 import { markVerified, marksOf } from "../src/signup.ts";
 import { readSkill, searchSkills, skillFiles, skillNames } from "../src/skills.ts";
@@ -526,6 +529,44 @@ export default function powerTools(pi: ExtensionAPI) {
   });
 
   pi.registerTool({
+    name: "team",
+    label: "Your team",
+    description:
+      "The other agents of this hunt. Actions: who (who works on what now, and what waits); tell {to, text} sends a fact to a check number, a specialist (authorization, api, escalator, ...) or all, and they read it at their next step; read (what was written to you); hand {to, text, host?, class?} queues a check of its own for another specialist. Costs no request.",
+    promptSnippet: "See who works on what, pass data to another agent while it works, or hand work over to another specialist",
+    promptGuidelines: [
+      "Tell the others at once what they can use, with the traffic id or file where it is saved. One fact per message.",
+      "Hand over what belongs to another specialist instead of doing it badly yourself; say what you saw and the first step.",
+    ],
+    parameters: Type.Object({
+      action: literals(["who", "tell", "read", "hand"]),
+      to: Type.Optional(Type.String({ description: "A check number, a specialist, or all (hand: a specialist)" })),
+      text: Type.Optional(Type.String({ description: "What you found and where it is saved" })),
+      host: Type.Optional(Type.String({ description: "hand: host in scope, if it is another one than yours" })),
+      class: Type.Optional(Type.String({ description: "hand: bug class" })),
+    }),
+    async execute(_id, params, _signal, _update, ctx) {
+      return withCwdCellContext(ctx?.cwd, async () => {
+        const scope = loadScope();
+        const me = Number(scope?.cell_id);
+        if (!scope?.run_id || !scope.db_path || !me) return no("only a worker with a check of its own has a team");
+        const db = openDb(scope.db_path);
+        try {
+          if (params.action === "who") return ok(teammates(db, scope.run_id, me).join("\n"));
+          if (params.action === "read") return ok(notesTo(db, scope.run_id, getCell(db, me)!).map((n) => `#${n.from_cell}: ${n.text}`).join("\n") || "nobody wrote to you");
+          const text = maskString(String(params.text ?? ""), { own: [], secrets: loadAccounts(scope.accounts_file).flatMap((a) => [a.password, ...Object.values(a.session?.tokens ?? {})]).filter(Boolean) as string[], level: "evidence" });
+          if (params.action === "tell") return ok(tell(db, scope.run_id, me, String(params.to ?? "all"), text));
+          return ok(handOver(db, scope.run_id, me, scope, { to: String(params.to ?? ""), host: params.host, cls: params.class, text }));
+        } catch (e) {
+          return no(e instanceof Error ? e.message : String(e));
+        } finally {
+          db.close();
+        }
+      });
+    },
+  });
+
+  pi.registerTool({
     name: "traffic",
     label: "Requests of the whole team",
     description:
@@ -554,6 +595,8 @@ export default function powerTools(pi: ExtensionAPI) {
           if (params.action === "search") return ok(searchTraffic(scope.run_id, params).join("\n") || "no such request yet");
           const s = params.id ? seenById(scope.run_id, params.id) : undefined;
           if (!s) return no("id is missing or unknown; take it from search");
+          // Raw bytes cannot go out again through the normal client.
+          if (s.method === "RAW" && params.action !== "show") return no("that was a raw request: send it again with rawhttp; show gives its bytes");
           if (params.action === "show") {
             const text = fs.readFileSync(s.file, "utf8");
             return ok(`${text.slice(0, 14_000)}${text.length > 14_000 ? `\n… all of it: read ${s.file}` : ""}`);
@@ -754,6 +797,38 @@ export default function powerTools(pi: ExtensionAPI) {
     async execute(_id, params, _signal, _update, ctx) {
       return withCwdCellContext(ctx?.cwd, async () => {
         const r = await runRace({ url: params.url, method: params.method, account: params.account, headers: params.headers, body: params.body }, params.count);
+        return r.ok ? ok(r.text, { evidence: r.evidence }) : no(r.text);
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: "rawhttp",
+    label: "Raw HTTP",
+    description:
+      `Bytes that a normal client cannot send, for request smuggling and malformed requests. Actions: probe {url, over?: h1|h2, variant?} asks with timing whether a front and a back server read the length differently (CL.TE, TE.CL; over h2 H2.CL, H2.TE): harmless, repeated, with controls. confirm {url, technique, variant?, hidden?, follow?} hides an unfinished GET for \`hidden\` in a request and shows what our own next request gets, on the same and on another connection: only where hidden requests are allowed. send {url, raw, follow?, dry?} sends your own bytes exactly as written and says how each kind of server reads them; {{header}} is the program's header line, {{host}} the host; dry only explains. Every request counts.`,
+    promptSnippet: "Probe for request smuggling by timing, prove it with our own next request, or send exact bytes",
+    promptGuidelines: [
+      "Begin with probe on a page that only shows something (/), plain first, then two or three variants, then over h2. It does the controls and the repeats by itself.",
+      "A timeout is a sign, not a proof. An answer that changes only on our own connection is pipelining until another connection shows it too.",
+      "With send, write line ends as \\r\\n and look at the readings before you trust your lengths: use dry first.",
+    ],
+    parameters: Type.Object({
+      action: literals(["probe", "confirm", "send"]),
+      url: Type.String({ description: "Full http(s) URL of a page that only shows something" }),
+      over: Type.Optional(literals(["h1", "h2"])),
+      technique: Type.Optional(literals(TECHNIQUES)),
+      variant: Type.Optional(literals([...VARIANTS])),
+      hidden: Type.Optional(Type.String({ description: "confirm: path for the hidden request, a page that looks different or that the front refuses. Default /robots.txt" })),
+      follow: Type.Optional(Type.String({ description: "Path of our own next request; a page that is the same each time. Default: the path of url" })),
+      raw: Type.Optional(Type.String({ description: "send: the bytes, with \\r\\n" })),
+      dry: Type.Optional(Type.Boolean({ description: "send: only explain the bytes" })),
+      timeout_ms: Type.Optional(Type.Number({ description: "3000 to 15000, default 8000" })),
+      note: Type.Optional(Type.String()),
+    }),
+    async execute(_id, params, _signal, _update, ctx) {
+      return withCwdCellContext(ctx?.cwd, async () => {
+        const r = await runRaw(params as RawParams);
         return r.ok ? ok(r.text, { evidence: r.evidence }) : no(r.text);
       });
     },
