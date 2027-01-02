@@ -39,6 +39,7 @@ Fixed:
 - One slow answer of the planner ended a whole hunt. It is asked once more, and the hunt goes on with the checks that wait; the watchdog starts a hunt again that broke.
 - Workers repeat what refused a guest as one of our accounts.
 - Agents use the operator's Chrome freely: scripts that send requests, sign-in with our accounts, proof of XSS. Only the program's limits stand there.
+- Drafts of browser bugs give the link, what ran, the answer, every host where the validator saw it, and only files that exist; the recorder `poc-rec` films the link when it is there. They had "(request missing)" and named a script that was not written.
 - In the operator's Chrome every agent keeps to its own tab. They could read each other's, and `xss_check` read the wrong one.
 - XSS can be proven in the operator's own Chrome (`xss_check`), also when the page loads the script from a source that the link names. Such a check could only end as partial before.
 - **MCP servers of a target.** The AI agent has a skill for them (`playbooks/hunt-mcp`): finding them, OAuth, sessions, who may call which tool, and whose data it gives.

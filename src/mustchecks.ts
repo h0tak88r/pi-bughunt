@@ -853,6 +853,30 @@ export async function runMustChecks(): Promise<Check[]> {
     return (got === "title,global,,,," && claim("browser-02-x.json") && !claim("browser-03-x.json")) || `${got} ${claim("browser-02-x.json")} ${claim("browser-03-x.json")}`;
   });
 
+  await check("a draft of a browser bug gives the link, what ran, all hosts, and only files that exist", async () => {
+    const r = newRun("browserdraft");
+    const id = insertCells(db, r.id, [{ host: "a.test", feature: "loader", cls: "xss" }])[0];
+    const dir = path.join(evidenceRootFor(r.id), `cell-${id}`, "validator");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(path.join(runDirFor(r.id), "answers"), { recursive: true });
+    const visit = (n: number, url: string, ran: boolean) => {
+      fs.writeFileSync(path.join(dir, `http-0${n}-GET-x.json`), JSON.stringify({ at: "", request: { method: "GET", url, account: null, through: "the operator's own Chrome", headers: { "User-Agent": "(that of the operator's Chrome)", "X-Test": "1" }, body: null }, response: { status: ran ? 200 : 404, headers: {}, body: `${"x".repeat(3000)}${ran ? '<script>document.title="pibh48213"</script>' : ""}${"y".repeat(3000)}` } }));
+      fs.writeFileSync(path.join(dir, `browser-0${n}-x.json`), JSON.stringify({ at: "", visit: { url, account: null, attacker_html: null, script_used_before: false }, marker: "pibh48213", fired: ran ? [{ type: "title", url, in_scope: true }] : [], screenshot: `browser-0${n}-x.png`, requests: [`GET ${url} -> 200 (1 bytes) http-0${n}-GET-x.json`] }));
+      fs.writeFileSync(path.join(dir, `browser-0${n}-x.png`), "png");
+    };
+    visit(1, "https://a.test/p?key=ours", true);
+    visit(2, "https://a.test/p", false);
+    visit(3, "https://b.test/p?key=ours", true);
+    fs.writeFileSync(path.join(runDirFor(r.id), "answers", `validate-cell-${id}.md`), "VERDICT: PASS\nPROOF: browser\nATTACK: browser-01-x.json\nCONTROL: browser-02-x.json\nMARKER: pibh48213\n");
+    const f = { ...listFindings(db, r.id)[0], id: addFinding(db, { run_id: r.id, cell_id: id, host: "a.test", title: "t", severity: "Medium", validator_state: "passed" }) };
+    const ask = (async () => ({ answer: { title: "XSS", summary: "S.", steps: ["Open the link without the part: {{CONTROL}}", "Open the link: {{ATTACK}}"], impact: "I.", fix: "F.", cvss: "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N" } })) as never;
+    const d = await draftReport(db, r, listFindings(db, r.id).find((x) => x.id === f.id)!, ask);
+    const text = fs.readFileSync(d.file, "utf8");
+    const named = [...text.split("## Proof files")[1].matchAll(/`([^`]+)`/g)].map((m) => m[1]);
+    const want = ["Link: `https://a.test/p?key=ours`", "the title of the page became `pibh48213`", "In the browser no script of ours ran", "a.test, b.test", "`https://b.test/p?key=ours`"].filter((w) => !text.includes(w));
+    return (!want.length && !/missing|that of the operator|poc\.sh/.test(text) && text.length < 4500 && named.length === 3 && named.every((n) => fs.existsSync(path.join(d.dir, n)))) || `${want} | ${named} | ${text.length} | ${/missing/.test(text)}`;
+  });
+
   await check("no real order, payment, message to a person or end of the shared session", () => {
     const withSession = [{ name: "A", host: "api.example.test", hosts: ["api.example.test"], login: "", password: "", fields: { user_id: "5911286" }, session: { hosts: ["api.example.test"], headers: { Authorization: "Bearer x" }, cookies: "", tokens: {} } }] as never;
     const go = (method: string, p: string, sc: ScopeConfig = scope) => (checkSafety({ method, url: `https://api.example.test${p}`, headers: {}, body: method === "GET" ? null : "{}", account: "A" }, sc, withSession, `real-${method}${p}`).ok ? 1 : 0);
