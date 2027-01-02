@@ -27,7 +27,9 @@ const steps = (same: string[], other: string[]): RawRun["steps"] => [
   ...other.map((took, i) => ({ what: `attack then another connection ${i + 1}: our next request`, status: 200, took })),
 ];
 const CROSS = steps(["hidden", "hidden"], ["hidden", "normal", "hidden"]);
-const BYPASS = steps(["bypass", "bypass"], ["normal", "normal"]);
+const BYPASS = steps(["changed", "changed"], ["bypass", "bypass"]);
+/** The false proof the review found: our own connection changes, no other connection does. */
+const OWN_ONLY = steps(["bypass", "bypass"], ["normal", "normal"]);
 
 /** A run as rawhttp saves it: CL.TE, with characters that a script has to write with care. */
 function rawRun(o: Partial<RawRun> = {}, url = AT): RawRun {
@@ -101,10 +103,12 @@ export async function runDesyncProofChecks(): Promise<Check[]> {
     ["smuggling as a proof of XSS", "xss", file(rawRun()), /request smuggling only/],
     ["cross by word, once by its steps", "http-smuggling", file(rawRun({ steps: steps(["hidden", "hidden"], ["hidden", "normal", "normal"]) })), /1 of 3 times/],
     ["cross by word, only our own connection by its steps", "http-smuggling", file(rawRun({ steps: steps(["hidden", "hidden"], []) })), /0 of 0 times/],
-    ["bypass by word, another page by its steps", "http-smuggling", file(rawRun({ verdict: "bypass", steps: steps(["bypass", "changed"], []) })), /1 of 2 times/],
-    ["bypass of a page that is open", "http-smuggling", file(rawRun({ verdict: "bypass", steps: BYPASS, direct: { status: 200 } })), /no refusal/],
-    ["bypass of a page that was busy", "http-smuggling", file(rawRun({ verdict: "bypass", steps: BYPASS, direct: { status: 429 } })), /no refusal/],
-    ["bypass without a direct answer", "http-smuggling", file(rawRun({ verdict: "bypass", steps: BYPASS, direct: null })), /no refusal/],
+    ["bypass by word, another page by its steps", "http-smuggling", file(rawRun({ verdict: "bypass", steps: steps(["changed", "changed"], ["bypass", "changed"]) })), /1 of 2 times/],
+    ["bypass only on our own connection is not a proof", "http-smuggling", file(rawRun({ verdict: "bypass", steps: OWN_ONLY })), /0 of 2 times/],
+    ["bypass of a page that is open", "http-smuggling", file(rawRun({ verdict: "bypass", steps: BYPASS, direct: { status: 200 } })), /no access rule/],
+    ["bypass of a page that was busy", "http-smuggling", file(rawRun({ verdict: "bypass", steps: BYPASS, direct: { status: 429 } })), /no access rule/],
+    ["bypass without a direct answer", "http-smuggling", file(rawRun({ verdict: "bypass", steps: BYPASS, direct: null })), /no access rule/],
+    ["bypass of a page that is merely missing (404)", "http-smuggling", file(rawRun({ verdict: "bypass", steps: BYPASS, direct: { status: 404 } })), /no access rule/],
     ["a control that breaks our next request by itself", "http-smuggling", file(rawRun({ normal: { status: 400 } })), /the control breaks our next request too/],
     ["only our own connection", "http-smuggling", file(rawRun({ verdict: "own", steps: steps(["hidden", "hidden"], ["normal", "normal"]) })), /one server that reads leftovers as the next request looks the same/],
     ["a timeout", "http-smuggling", file(rawRun({ action: "probe", verdict: "timing" })), /Run rawhttp confirm/],
@@ -214,7 +218,7 @@ export async function runDesyncProofChecks(): Promise<Check[]> {
     const [cross, bypass] = [await draft(rawRun()), await draft(rawRun({ verdict: "bypass", steps: BYPASS }))];
     const has = ["Transfer-Encoding: chunked\\r\\n", "X-Pib: x", "GET / HTTP/1.1\\r\\n", "on connection 2", "The same next request without the attack: HTTP 200", "/admin asked for directly: HTTP 403", "`poc.py`"].filter((x) => !cross.text.includes(x));
     const not = ["RAW /", "poc.sh", "request missing", "For comparison"].filter((x) => cross.text.includes(x));
-    return (!has.length && !not.length && cross.files === "poc.py,report.md" && bypass.text.includes("on the same connection") && !bypass.text.includes("on connection 2") && asked[0].includes("X-Pib: x") && !asked[0].includes("# {{CONTROL}}")) || `missing ${has.join("; ")}, too much ${not.join("; ")}, ${cross.files}\n${cross.text}`;
+    return (!has.length && !not.length && cross.files === "poc.py,report.md" && bypass.text.includes("connection 2") && asked[0].includes("X-Pib: x") && !asked[0].includes("# {{CONTROL}}")) || `missing ${has.join("; ")}, too much ${not.join("; ")}, ${cross.files}\n${cross.text}`;
   });
 
   await check("a draft of an HTTP/2 run lists the headers and says how to repeat it, without a script", async () => {
@@ -241,9 +245,9 @@ export async function runDesyncProofChecks(): Promise<Check[]> {
           const raw = rawRun({ verdict, steps: verdict === "cross" ? CROSS : BYPASS }, site.url);
           const d = await draft(raw);
           const said = await new Promise<string>((r) => execFile("python3", [path.join(d.dir, "poc.py")], { timeout: 40_000 }, (e, so, se) => r(`${so}${se}${e ? e.message : ""}`)));
-          const want = verdict === "cross" ? [raw.control, raw.next, raw.sent, raw.next, raw.sent, raw.next, raw.sent, raw.next] : [`${raw.control}${raw.next}`, `${raw.sent}${raw.next}`, `${raw.sent}${raw.next}`];
+          const want = [raw.control, raw.next, raw.sent, raw.next, raw.sent, raw.next, raw.sent, raw.next];
           const pages = [...said.matchAll(/our next request: HTTP 200\nthe (\w+) page/g)].map((m) => m[1]).join();
-          return (JSON.stringify(site.got) === JSON.stringify(want) && pages === (verdict === "cross" ? "home,admin,admin,admin" : "home,admin,admin")) || `${pages}\n${said}\n${JSON.stringify(site.got)}`;
+          return (JSON.stringify(site.got) === JSON.stringify(want) && pages === "home,admin,admin,admin") || `${pages}\n${said}\n${JSON.stringify(site.got)}`;
         } finally {
           site.close();
         }

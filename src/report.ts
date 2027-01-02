@@ -158,7 +158,7 @@ export function redact(text: string, accounts: Account[]): string {
 }
 
 /** Did our next request go out on a connection of its own? */
-const crossed = (r: RawRun): boolean => r.verdict === "cross";
+const crossed = (r: RawRun): boolean => r.verdict === "cross" || r.verdict === "bypass";
 
 /** The bytes of a raw run with their line ends, and our own next request. */
 function rawBytes(r: RawRun): string {

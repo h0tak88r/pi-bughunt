@@ -104,7 +104,7 @@ export async function runRawChecks(): Promise<Check[]> {
   };
   for (const k of KINDS) check(`${k[0]}: another connection of ours gets the hidden answer, so the verdict is cross`, async () => wants(k[0], await cross(k), "cross") ?? true);
   check("a page that the front refuses answers when hidden: bypass, and cross is not claimed", () =>
-    all(KINDS, async ([technique, servers]) => wants(technique, await ask(host(technique, "bypass"), { ...servers, pool: "own" }, { action: "confirm", technique, hidden: "/admin" }), "bypass")));
+    all(KINDS, async ([technique, servers]) => wants(technique, await ask(host(technique, "bypass"), { ...servers, pool: "shared" }, { action: "confirm", technique, hidden: "/admin" }), "bypass")));
   check("a single server that reads leftovers as the next request is never called proven", () =>
     all<[Technique, Servers, string, string?]>(
       [
@@ -216,7 +216,7 @@ export async function runRawChecks(): Promise<Check[]> {
   check("harmless malformed requests pass without the operator's yes, and one unfinished GET with it", () => {
     const good: Array<[string, string]> = [
       ["line ends without \\r", `GET / HTTP/1.1\nHost: app.example.test\n${MINE}\n\n`],
-      ["two Content-Length", `POST / HTTP/1.1\r\nHost: app.example.test\r\n${MINE}\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nx=1`],
+      ["two equal Content-Length", `POST / HTTP/1.1\r\nHost: app.example.test\r\n${MINE}\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nx=1`],
       ["no Host", `GET / HTTP/1.1\r\n${MINE}\r\n\r\n`],
       ["odd spacing", `GET  /  HTTP/1.1\r\nHost : app.example.test\r\n${MINE}\r\nX-Odd\t:\t1 \r\n\r\n`],
       ["GET with a body", `GET / HTTP/1.1\r\nHost: app.example.test\r\n${MINE}\r\nContent-Length: 3\r\n\r\nx=1`],

@@ -217,17 +217,18 @@ function checkDesync(raw: RawRun | undefined): ProofResult {
   if (raw.verdict === "own") return no("only our own connection is changed, and one server that reads leftovers as the next request looks the same. Missing: another connection of ours that gets the hidden answer, or a hidden page that is refused when asked for directly");
   if (raw.verdict === "none") return no("our next request got its own page: nothing was shown");
   if (raw.verdict !== "cross" && raw.verdict !== "bypass") return no("the run has no clear result: the page changes by itself, or the site no longer answers us as it did at first. Missing: a run with a steady page as follow");
-  const tries = (raw.steps ?? []).filter((s) => s.took && s.what.includes(raw.verdict === "cross" ? "another connection" : "same connection"));
-  const hits = tries.filter((s) => s.took === "bypass" || (raw.verdict === "cross" && s.took === "hidden")).length;
+  // Both cross and bypass are proven only on ANOTHER connection: a change on our own connection alone is pipelining.
+  const tries = (raw.steps ?? []).filter((s) => s.took && s.what.includes("another connection"));
+  const hits = tries.filter((s) => s.took === "bypass" || s.took === "hidden").length;
   if (hits < 2) return no(`the run says ${raw.verdict}, but its steps show it ${hits} of ${tries.length} times; it takes two`);
   // A server that ignores bodies reads the control's body as the start of our next request. Then every intact answer looks like a hit.
   const normal = raw.normal?.status ?? 400;
   if ([400, 405, 501].includes(normal)) return no(`the control breaks our next request too (${normal} without the attack), so an answer that differs from it says nothing. Missing: a run where our next request gets its own page after the control`);
   if (raw.verdict === "cross") return { ok: true, reason: `another connection of ours got the answer of our hidden ${raw.hidden}, ${hits} of ${tries.length} times. Not shown: that data or a session of a visitor can be taken` };
-  // A busy or broken server refuses for a moment, and that is no rule of the front.
+  // Only an access rule (401/403) is a front rule. A 404, a busy 429/5xx or a 408 is not, and proves no bypass.
   const direct = raw.direct?.status ?? 0;
-  if (direct < 400 || direct === 408 || direct === 429 || direct >= 500) return no(`${raw.hidden} answered ${direct || "nothing"} when asked for directly: that is no refusal, so nothing was bypassed`);
-  return { ok: true, reason: `${raw.hidden} is refused (${direct}) when asked for directly and answers when hidden, ${hits} of ${tries.length} times. Not shown: whether requests of other visitors are reached` };
+  if (direct !== 401 && direct !== 403) return no(`${raw.hidden} answered ${direct || "nothing"} when asked for directly: that is no access rule, so nothing was bypassed`);
+  return { ok: true, reason: `a request on another connection reached ${raw.hidden}, which is refused (${direct}) directly, ${hits} of ${tries.length} times, so the front's access rule is bypassed. Not shown: what the forbidden page reveals` };
 }
 
 /** The request with its first comparison of two constants (7=7, '7'='8) taken out, and what that comparison says. */

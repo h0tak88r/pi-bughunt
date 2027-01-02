@@ -601,7 +601,9 @@ export function judge(got: RawAnswer | undefined, normal: RawAnswer, direct: Raw
   if (alike(got, normal)) return "normal";
   // A page that refuses us is also what a filter shows once it has seen enough of us: that is no hidden answer.
   if (direct && (direct.status < 400 || direct.status === 404) && alike(got, direct)) return "hidden";
-  if (direct && direct.status >= 400 && got.status >= 200 && got.status < 300) return "bypass";
+  // A bypass: the front forbids the page (401/403), but through the desync our request reaches it and gets a 2xx.
+  // A 404 or a busy/5xx answer is no access rule, so it is not a bypass.
+  if (direct && (direct.status === 401 || direct.status === 403) && got.status >= 200 && got.status < 300) return "bypass";
   return "changed";
 }
 
@@ -799,9 +801,10 @@ export async function runRaw(p: RawParams): Promise<Result> {
         const r = await turn(n, async () => {
           const open = (): Promise<Wire | Wire2> => (over2 ? Wire2.open(url, ms) : Wire.open(url, ms));
           const a = await open();
-          // The second visitor is there before the attack, as a real one would be.
-          const b = other ? await open() : a;
+          // The second visitor is there before the attack, as a real one would be. Open it inside the try, so a is closed even if it fails.
+          let b = a;
           try {
+            if (other) b = await open();
             const ask = async (w: Wire | Wire2, q: Out, method: string): Promise<Got> => (w instanceof Wire ? (w.write(q.h1!), w.answer(method, ms)) : w.ask(q.h2!.headers, q.h2!.body, ms));
             const first = await ask(a, o, "POST");
             // An answer nobody asked for yet: the server itself read the rest as a request.
@@ -810,7 +813,7 @@ export async function runRaw(p: RawParams): Promise<Result> {
             return { first, second, early };
           } finally {
             a.close();
-            b.close();
+            if (b !== a) b.close();
           }
         });
         healthy(r.second.answer);
@@ -842,16 +845,17 @@ export async function runRaw(p: RawParams): Promise<Result> {
       // Up to three tries on another connection: the front may hand our second visitor another line to the back.
       const cross: Array<{ took: Took; answer?: RawAnswer }> = [];
       while (cross.length < 3 && cross.filter(hit).length < 2 && 2 - cross.filter(hit).length <= 3 - cross.length) cross.push(await look(true, cross.length + 1));
-      const crossed = cross.filter(hit).length >= 2;
+      const crossHits = cross.filter(hit);
       // A site that began to refuse or to change while we asked explains every difference by itself.
       const after = (await pair(control, !normal[0].second.answer, "control 3, at the end: our next request", 2)).second.answer;
       const steady = alike(after, n1);
-      const verdict: RawVerdict = !steady ? "unclear" : crossed ? "cross" : own.every((x) => x.took === "bypass") ? "bypass" : own.every((x) => x.took !== "normal" && x.took !== "none") ? "own" : "none";
-      const shown = (crossed ? cross : own).find(hit) ?? own.find((x) => x.answer);
+      // Only a hit on ANOTHER connection proves smuggling: a change on our own connection alone is just pipelining (own).
+      const verdict: RawVerdict = !steady ? "unclear" : crossHits.length >= 2 ? (crossHits.some((x) => x.took === "hidden") ? "cross" : "bypass") : own.every((x) => x.took !== "normal" && x.took !== "none") ? "own" : "none";
+      const shown = (crossHits.length >= 2 ? cross : own).find(hit) ?? own.find((x) => x.answer);
       const file = save({ verdict, sent: textOf(attack), answer: shown?.answer, hidden, shown: new URL(follow, url).toString(), more: { follow, over: over2 ? "HTTP/2" : "HTTP/1.1", next: textOf(next).toString("latin1"), control: textOf(control).toString("latin1"), normal: brief(n1), direct: brief(direct) } });
       const say: Record<string, string> = {
         cross: `PROVEN: a request on another connection got the answer of our hidden ${hidden}, ${cross.filter(hit).length} of ${cross.length} times. Front and back read the length differently, and another visitor's request can be answered with what we choose. check_proof: kind desync, this file as attack and control, marker ${hidden}.`,
-        bypass: `PROVEN: ${hidden} answers ${direct?.status} when asked for directly and ${shown?.answer?.status} when hidden, twice. The front's rule is bypassed. Whether other visitors are reached was not shown. check_proof: kind desync, this file as attack and control, marker ${hidden}.`,
+        bypass: `PROVEN: a request on another connection reached ${hidden}, which the front refuses directly (${direct?.status}), and got ${shown?.answer?.status}, ${crossHits.length} of ${cross.length} times. The front's access rule is bypassed through the desync. check_proof: kind desync, this file as attack and control, marker ${hidden}.`,
         own: `SIGN ONLY: our next request on the same connection is changed, but never one on another connection. One server that reads leftovers as the next request looks the same, and then nobody else is touched. Not a finding by itself: try a page the front refuses as hidden, or end with PARTIAL.`,
         none: deaf ? "No sign: the server refuses the outer request or never answers it, so nothing was hidden behind it. Another variant may get through." : "No sign: our next request gets its own page.",
         unclear: "No result: at the end the site no longer answers our plain request as it did at first. It may be blocking us, and then a difference says nothing.",
@@ -873,8 +877,18 @@ export async function runRaw(p: RawParams): Promise<Result> {
     const d = checkRaw(bytes, url, scope, mayHide);
     const how = ["As sent:", show(bytes), ...readings(bytes)];
     if (d.refused) return no(`BLOCKED by scope-guard: ${d.refused}\n${how.slice(2).join("\n")}`);
-    const by = how.slice(2).filter((r) => r.startsWith("By "));
-    if (!mayHide && by.length > 1 && by.some((r) => r.includes(": left over"))) return no(`BLOCKED by scope-guard: these lengths disagree, and by one of them something is left over that another visitor's request could get. That needs the operator's yes for this run (scope --raw full) or a test host.\n${by.join("\n")}`);
+    // Without the operator's yes, bytes whose framing two servers can read differently are refused: a front and a back that
+    // disagree hand the next visitor whatever one of them left over. That is the whole of a desync, request line or not.
+    if (!mayHide) {
+      const head = toBytes(raw).toString("latin1").slice(0, headEnd(raw)?.at ?? raw.length);
+      const cls = [...head.matchAll(/^[^\n:]*content-length[^\n:]*:[ \t]*(\d+)/gim)].map((m) => m[1]);
+      const ambiguous =
+        (/^[^\n:]*transfer-encoding/im.test(head) && cls.length > 0) ? "it has both Content-Length and Transfer-Encoding"
+        : new Set(cls).size > 1 ? "it has Content-Length headers that disagree"
+        : how.some((r) => r.startsWith("By chunks") && /broken or not finished/.test(r)) ? "its chunked body is broken or unfinished"
+        : "";
+      if (ambiguous) return no(`BLOCKED by scope-guard: ${ambiguous}, so a front and a back server can read where it ends differently and hand the rest to another visitor. That needs the operator's yes for this run (scope --raw full) or a test host.\n${how.slice(2).join("\n")}`);
+    }
     if (p.dry) return { ok: true, text: ["Not sent.", ...how].join("\n") };
     if (d.hidden.length && used(dir) >= HIDDEN_PER_CHECK) return no(`This check had its ${HIDDEN_PER_CHECK} tests with hidden requests.`);
     // What is left over is taken by our own next request, not by somebody else's.
