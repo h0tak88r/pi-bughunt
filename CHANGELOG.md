@@ -38,6 +38,9 @@ Fixed:
 - Report drafts take their severity from the CVSS vector and say when the worker claimed more, name the fields that only the attack shows, put each request below its step, and hide phone numbers.
 - One slow answer of the planner ended a whole hunt. It is asked once more, and the hunt goes on with the checks that wait; the watchdog starts a hunt again that broke.
 - Workers repeat what refused a guest as one of our accounts.
+- **One memory.** Agents search all requests of the team, send one again as another account, and compare who gets what (tool `traffic`). After each round an authorization scan does that for every new request of our accounts.
+- **Accounts in Chrome.** `session chrome NAME`: each Chrome profile is one signed-in account, used by all agents.
+- The tools `app`, `race` and `callback` were refused to workers by our own guard, also when the planner had given them.
 - **Autonomy.** `config set autonomy full`: agents get every tool a run permits and follow what they find; the planner asks only for what no program can get. The red lines stay in code.
 - **Specialists.** The planner names one of ten agents per check (Android, iOS, desktop, client-side and injections, authorization, authentication, business logic, server and cloud, API, AI), each with its own skills. `agents` lists them.
 - **Apps.** Mobile and desktop apps in the scope were left out. They are now fetched (connected phone, apkeep, ipatool), unpacked and read by their own agents. `apps` shows them.

@@ -89,6 +89,8 @@ import { endpointsOf } from "./notes.ts";
 import { appHost, appsInScope, appInfo, playFile, playSignIn, prepareApps, targetAllowed } from "./apps.ts";
 import { ROLES, roleOf, roleSkills } from "./roles.ts";
 import { allowSpend, costOf, forbidSpend, listSpends, METERED_CAP } from "./spend.ts";
+import { operatorContexts } from "./operator-browser.ts";
+import { authzScan } from "./shared.ts";
 import { addAccountHosts, dropSilentHosts, parkHopeless } from "./preflight.ts";
 import { runSignup, SIGNUP, signupMissing, useRunAccounts } from "./signup.ts";
 import { runPractice } from "./practice.ts";
@@ -857,7 +859,7 @@ function inputText(parsed: Parsed, from: number): string {
   return sessionText(parsed.positional.slice(from).join(" "));
 }
 
-function cmdSession(db: DatabaseSync, parsed: Parsed): void {
+async function cmdSession(db: DatabaseSync, parsed: Parsed): Promise<void> {
   const run = resolveRun(db, parsed.flags);
   const scope = JSON.parse(run.scope_json || "{}") as ScopeConfig;
   const [sub = "list", name = ""] = parsed.positional;
@@ -869,11 +871,27 @@ function cmdSession(db: DatabaseSync, parsed: Parsed): void {
     console.log("A hunt that runs uses it from its next round. Checks that were blocked for want of an account are offered again.");
     return;
   }
+  if (sub === "chrome") {
+    // Each Chrome profile with the Interceptor extension is one signed-in account.
+    const linked = await operatorContexts();
+    const taken = new Map(loadAccounts(scope.accounts_file).filter((a) => a.session?.chrome).map((a) => [a.session!.chrome!, a.name]));
+    const which = strFlag(parsed.flags, "context", "") || linked.find((c) => !taken.has(c) && (taken.size || linked.length === 1 || c === settings().browser?.operator_context)) || "";
+    if (!name) {
+      console.log(`CHROMES linked now (${linked.length}):`);
+      for (const c of linked) console.log(`  ${c}  ${taken.get(c) ?? "no account named"}`);
+      return;
+    }
+    if (!linked.includes(which)) throw new Error(`name one with --context: ${linked.join(", ") || "no Chrome is linked; open one with the Interceptor extension"}`);
+    const hosts = strFlag(parsed.flags, "host", "").split(",").map((h) => h.trim()).filter(Boolean);
+    const s = saveSession(db, run, name, { hosts: [], headers: {}, cookies: "", tokens: {}, chrome: which }, hosts);
+    console.log(`SESSION of ${s.name}: the Chrome ${which}, for ${s.hosts.join(", ")}. Nothing was copied out of it; all agents use it from the next round on`);
+    return;
+  }
   if (sub === "rm") {
     console.log(removeSession(db, run, name) ? `SESSION of ${name} removed` : `there is no session of "${name}"`);
     return;
   }
-  if (sub !== "list") throw new Error("usage: pi-bughunt session [list] | add NAME [--host a,b] [--file F | - | TEXT] | rm NAME");
+  if (sub !== "list") throw new Error("usage: pi-bughunt session [list] | add NAME [--host a,b] [--file F | - | TEXT] | chrome [NAME --host a,b] | rm NAME");
   const list = loadAccounts(scope.accounts_file);
   console.log(`ACCOUNTS run #${run.id} ${run.target} (${list.length})`);
   for (const a of list) console.log(`  ${a.name.padEnd(14)} ${a.hosts.join(", ")}  ${a.session ? (sessionOver(a) ? `session over since ${a.session.expires_at}` : `signed in${a.session.expires_at ? ` until ${a.session.expires_at}` : ""}`) : a.password ? "password" : ""}`);
@@ -1333,6 +1351,10 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
         if (r.error) console.log(`  pool error cell #${(r.item as CellRow).id}: ${r.error}`);
       }
     }
+    if (!wasExplicit && !isRunStopped(db, run.id) && loadAccounts(scope.accounts_file).some((a) => a.session)) {
+      const z = await authzScan(db, run, scope, file, { log: (l) => console.log(`  ${l}`) });
+      if (z.looked) console.log(`AUTHORIZATION SCAN: ${z.looked} requests of our accounts sent again as the others, ${z.found.length} to look at${z.left ? `, ${z.left} wait for the next round` : ""}`);
+    }
     // A hunt that was stopped ends now; the ideas can wait for its next start.
     if (!wasExplicit && isRunStopped(db, run.id)) continue;
     if (!wasExplicit) {
@@ -1573,6 +1595,8 @@ Your decisions
   session [list] | session add NAME [--host a,b] [--file F | - | TEXT] | session rm NAME
        use a session you signed in by hand: a request copied as cURL, header lines, cookies, a token or a HAR
        file. With only --host, an account you have works on these hosts too
+  session chrome [NAME --host a,b [--context ID]]
+       an account that is signed in in one of your Chrome profiles; each profile with Interceptor is one account
   traffic FILE.har [--account NAME]
        add the routes of recorded traffic (phone, emulator, browser, Burp) and, with --account, its session
   routes [FILE.apk|.xapk|.ipa|LIST.md] [--host H]
@@ -1742,7 +1766,7 @@ async function main(argv: string[]): Promise<number> {
         cmdStop(db, parsed);
         return 0;
       case "session":
-        cmdSession(db, parsed);
+        await cmdSession(db, parsed);
         return 0;
       case "chat":
         cmdChat(db, parsed);

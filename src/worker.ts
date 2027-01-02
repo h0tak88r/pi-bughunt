@@ -702,7 +702,7 @@ export async function runCellWorker(ctx: RunCellContext, cell: CellRow): Promise
           sessionDir,
           resume,
           thinkingLevel: ctx.promptOverride ? "off" : effortFor(allowanceOf(cell).script ? "script_worker" : "worker"),
-          tools: ctx.promptOverride ? undefined : ctx.job ? ctx.job.tools : ["read", "http", "scope_check", "save_evidence", "record_cell", "check_proof", ...POWER_TOOLS, ...(readyApps(run.id).length ? ["app"] : []), ...allowedTools(cell)],
+          tools: ctx.promptOverride ? undefined : ctx.job ? ctx.job.tools : ["read", "http", "scope_check", "save_evidence", "record_cell", "check_proof", ...POWER_TOOLS, ...(readyApps(run.id).length ? ["app"] : []), "traffic", ...allowedTools(cell)],
           model: roleModel(cell),
           onEvent: (e) => {
             if (e.type !== "tool_execution_start") return;

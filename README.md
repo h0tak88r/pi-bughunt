@@ -208,6 +208,17 @@ The planner names one specialist for every check, by the target and by what the 
 
 Change one with `pi-bughunt config set agents.ios.skills hunt-ios,test-mobile`, or give it a model of its own with `agents.ios.model`.
 
+## One memory for all agents
+
+Every request of every agent is saved with its answer, and all agents can search them (`traffic`): what one has seen, the next does not ask for again. They can send a saved request again as another of our accounts or as a guest, or compare who gets what.
+
+After each round the **authorization scan** does this by itself: every new page or API answer that one of our accounts got is requested again as the other accounts and as a guest. When somebody gets what is not theirs, the Authorization agent gets a check to prove it. It sends only GET, keeps the pace, and uses only our own accounts.
+
+Sessions are shared by all agents of a run. Two accounts are best:
+
+- `pi-bughunt session add A` with a request copied as cURL, or the sign-up by a worker, where the site lets programs in.
+- `pi-bughunt session chrome A --host www.example.com` when the site only lets a real browser in: sign in there yourself. Each Chrome profile with the Interceptor extension is one account, so a second profile is account B. No cookie is copied out of Chrome.
+
 ## Apps in scope
 
 When the scope names mobile or desktop apps, a hunt fetches and unpacks them by itself while the first checks run, and queues first looks for their specialists. Android comes from a connected phone or emulator, else through `apkeep` (Google Play when apkeep is signed in there, else a mirror; package name and signature are checked). iPhone apps come through `ipatool` when it is signed in, free apps only. Desktop programs have no store: put the installer into a folder `apps` next to the policy file. What cannot be fetched becomes one question to you. `pi-bughunt apps` shows them, `apps fetch --again` tries again.

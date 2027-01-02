@@ -180,8 +180,9 @@ export async function sendRequest(params: RequestParams, cwd: string | undefined
   const { scope, url, method, host, accounts, accountName, account, headers, sendBody, checkId, ask, safety, jarKey, without } = ready;
 
   // A host that only the operator's own Chrome reaches: the same checks, pace and evidence, another way out.
-  const inChrome = throughOperator(new URL(url).hostname);
-  const cannot = inChrome ? (accountName && accountName !== chromeAccount() ? `this host is reached through the operator's own Chrome, which is signed in ${chromeAccount() ? `as ${chromeAccount()} only` : "with no account of ours"}: use that or none` : pageCannotSend(params.headers, url)) : undefined;
+  const chromeOf = account?.session?.chrome;
+  const inChrome = throughOperator(new URL(url).hostname) || Boolean(chromeOf);
+  const cannot = inChrome ? (accountName && !chromeOf && accountName !== chromeAccount() ? `this host is reached through the operator's own Chrome, and no Chrome is signed in as ${accountName}; signed in there: ${accounts.filter((a) => a.session?.chrome).map((a) => a.name).join(", ") || chromeAccount() || "nobody"}` : pageCannotSend(params.headers, url)) : undefined;
   if (cannot) return refuse(cannot);
 
   const reservation = await reserveRequest(url, scope, { hold: true });
@@ -209,7 +210,7 @@ export async function sendRequest(params: RequestParams, cwd: string | undefined
 
   try {
     if (inChrome) {
-      const r = await requestInOperatorChrome({ url, method, headers, body: sendBody, timeoutMs, dir: evidenceDir, guest: Boolean(chromeAccount()) && !accountName });
+      const r = await requestInOperatorChrome({ url, method, headers, body: sendBody, timeoutMs, dir: evidenceDir, guest: !accountName && (Boolean(chromeAccount()) || accounts.some((a) => a.session?.chrome)), context: chromeOf });
       status = r.status;
       statusText = r.redirected ? "a redirect; a page is not told its status or where it leads" : r.statusText;
       respHeaders = r.headers;

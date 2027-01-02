@@ -204,7 +204,7 @@ function point(db: DatabaseSync, run: RunRow, change: (raw: Record<string, any>)
 }
 
 /** Save a session for an account of ours, or only more hosts for an account we have. */
-export function saveSession(db: DatabaseSync, run: RunRow, name: string, got: Captured | undefined, hosts: string[]): AccountSession & { name: string } {
+export function saveSession(db: DatabaseSync, run: RunRow, name: string, got: (Captured & { chrome?: string }) | undefined, hosts: string[]): AccountSession & { name: string } {
   const scope = JSON.parse(run.scope_json || "{}") as ScopeConfig;
   const id = name.trim().replace(/\W+/g, "_");
   if (!id || id === "guest") throw new Error("give the account a name, for example A or T1");
@@ -220,6 +220,7 @@ export function saveSession(db: DatabaseSync, run: RunRow, name: string, got: Ca
     headers: got?.headers ?? old?.headers ?? {},
     cookies: got?.cookies ?? old?.cookies ?? "",
     tokens: got?.tokens ?? old?.tokens ?? {},
+    ...(got?.chrome ?? (got ? undefined : old?.chrome) ? { chrome: got?.chrome ?? old?.chrome } : {}),
     saved_at: new Date().toISOString(),
     ...(got ? (expiresAt(got) ? { expires_at: expiresAt(got) } : {}) : old?.expires_at ? { expires_at: old.expires_at } : {}),
   };

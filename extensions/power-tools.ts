@@ -17,6 +17,7 @@ import { readInbox } from "../src/inbox.ts";
 import { appOf, appOverview, appSecrets, grepApp, listApp, readApp, readyApps } from "../src/apps.ts";
 import { mainSkill, ROLE_BY_ID, roleSkills } from "../src/roles.ts";
 import { refuseSpend } from "../src/spend.ts";
+import { compareAs, replay, searchTraffic, seenById } from "../src/shared.ts";
 import { listBlind, openDb, updateBlind } from "../src/ledger.ts";
 import { endpointsInFiles, grepFiles, interestingIn, pageFiles } from "../src/pagefiles.ts";
 import { checkUrl, currentCheckId, currentDbPath, evidenceDirFor, loadScope, withCwdCellContext } from "../src/scope.ts";
@@ -86,9 +87,10 @@ export default function powerTools(pi: ExtensionAPI) {
         // read, act and the rest go on where the last page was opened.
         const real = params.url ? realOnly(params.url) : lastReal.get(ctx?.cwd ?? "") === true;
         if (params.url) lastReal.set(ctx?.cwd ?? "", real);
-        if (real && params.account && params.account !== chromeAccount()) return no(`This host is reached through the operator's own Chrome, which is signed in ${chromeAccount() ? `as ${chromeAccount()} only` : "with no account of ours"}.`);
+        const chromeOf = params.account ? loadAccounts(loadScope()?.accounts_file).find((x) => x.name === params.account)?.session?.chrome : undefined;
+        if (real && params.account && !chromeOf && params.account !== chromeAccount()) return no(`This host is reached through the operator's own Chrome, which is signed in ${chromeAccount() ? `as ${chromeAccount()} only` : "with no account of ours"}.`);
         if (real && params.action === "xss_check") return no("XSS cannot be proven by itself in the operator's Chrome. Show with http that the payload arrives unescaped where it would run, and end with PARTIAL and the exact address: the operator or a later check proves it.");
-        const which = real ? "operator" : (params.chrome ?? settings().browser?.chrome ?? "hidden");
+        const which = real || chromeOf ? "operator" : (params.chrome ?? settings().browser?.chrome ?? "hidden");
         if (which === "operator") {
           const miss = await operatorMissing();
           if (miss) return no(`The operator's Chrome is not linked: ${miss}. Use chrome: hidden or http.`);
@@ -123,7 +125,7 @@ export default function powerTools(pi: ExtensionAPI) {
         let b: AnyBrowser;
         try {
           if (which === "operator") {
-            const ctxId = await operatorContext();
+            const ctxId = chromeOf ?? (await operatorContext());
             if (!ctxId) return no("The operator's Chrome is not linked: no context from `interceptor contexts`.");
             b = operatorBrowserFor(owner, ctxId);
           } else {
@@ -448,6 +450,54 @@ export default function powerTools(pi: ExtensionAPI) {
           if (params.action === "list") return ok(listApp(scope.run_id, a, params.path).join("\n"));
           if (params.action === "read") return params.path ? ok(readApp(scope.run_id, a, params.path, Number(params.offset ?? 0))) : no("path is missing");
           return params.pattern ? ok(grepApp(scope.run_id, a, params.pattern, params.path).join("\n") || "no hit") : no("pattern is missing");
+        } catch (e) {
+          return no(e instanceof Error ? e.message : String(e));
+        }
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: "traffic",
+    label: "Requests of the whole team",
+    description:
+      "Every request that any agent of this run has sent, with its answer. Actions: search {host?, path?, method?, account?, status?, text?} (no requests); show {id} the exact request and answer; replay {id, as} sends it again as another of our accounts or as guest; compare {id} sends a GET as every account and as guest and says who gets what. Replays are checked, spaced and saved like http.",
+    promptSnippet: "Search all requests of the team, show one, replay it as another account, or compare who gets what",
+    promptGuidelines: [
+      "Before you request something, search traffic: another agent may have the answer already, and that costs nothing.",
+      "For access control: find a request of one account with search, then compare it. A difference that should not be there is the lead; prove it with the values of our own accounts.",
+    ],
+    parameters: Type.Object({
+      action: literals(["search", "show", "replay", "compare"]),
+      id: Type.Optional(Type.String({ description: "From search, e.g. 41/07" })),
+      as: Type.Optional(Type.String({ description: "replay: the name of our account, or guest" })),
+      host: Type.Optional(Type.String()),
+      path: Type.Optional(Type.String({ description: "Part of the path or query" })),
+      method: Type.Optional(Type.String()),
+      account: Type.Optional(Type.String()),
+      status: Type.Optional(Type.Number()),
+      text: Type.Optional(Type.String({ description: "Text in the request or the answer" })),
+    }),
+    async execute(_id, params, _signal, _update, ctx) {
+      return withCwdCellContext(ctx?.cwd, async () => {
+        try {
+          const scope = loadScope();
+          if (!scope?.run_id) return no("no run");
+          if (params.action === "search") return ok(searchTraffic(scope.run_id, params).join("\n") || "no such request yet");
+          const s = params.id ? seenById(scope.run_id, params.id) : undefined;
+          if (!s) return no("id is missing or unknown; take it from search");
+          if (params.action === "show") {
+            const text = fs.readFileSync(s.file, "utf8");
+            return ok(`${text.slice(0, 14_000)}${text.length > 14_000 ? `\n… all of it: read ${s.file}` : ""}`);
+          }
+          const dir = ctx?.cwd ?? evidenceDirFor(scope);
+          if (params.action === "replay") {
+            const r = await replay(s, String(params.as ?? "guest"), loadAccounts(scope.accounts_file), dir);
+            return (r.blocked ? no : ok)(r.text);
+          }
+          if (s.method !== "GET") return no("compare is for GET only; for a change use http on an object of our own");
+          const c = await compareAs(s, scope, dir);
+          return ok(`GET ${s.url}\n${c.rows.map((r) => `${r.as.padEnd(8)} ${r.text || `${r.status} ${r.bytes} characters${r.same && r.as !== s.account ? ", the same answer" : ""}${r.holds.length ? `, holds values of ${s.account}` : ""}`}`).join("\n")}\n${c.wrong ? `LOOK: ${c.wrong}` : "Nothing wrong in this one."}`);
         } catch (e) {
           return no(e instanceof Error ? e.message : String(e));
         }
