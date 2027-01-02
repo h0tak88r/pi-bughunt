@@ -9,6 +9,7 @@ import {
   reopenCell,
   setAllowance, setRole,
   addBlocker,
+  answerBlocker,
   addRound,
   listBlockers,
   listCells,
@@ -46,7 +47,7 @@ How to decide:
 3. Pick ONLY from queued cells listed on the board (their integer id). Do not invent new cells. Pick at most 3 cells for this round, the best first, with a one-sentence "why" each.
 4. Do not repeat a cell that is running, done or failed. If the best next step waits for a running test, it is fine to pick fewer or none.
 5. After a confirmed bug: its sibling cells on the same host/feature and one escalation cell that builds the chain to higher impact come first.
-6. BLOCKED cells: change the approach or put what only a person can do into needs_operator, once: read the questions on the board first, and never ask for the same thing in other words. Ask only for what a person must supply: a sign-up made by hand, a credential, an order or an account that is the operator's. A question that merely asks permission ("may workers add a product to our own guest carts and change only our own ids?", "is it ok to ...") goes there too, once. @@PERMISSION@@
+6. BLOCKED cells: change the approach or put what only a person can do into needs_operator, once: read the questions on the board first, and never ask for the same thing in other words. Ask only for what a person must supply: a sign-up made by hand, a credential, an order or an account that is the operator's. A question that merely asks permission ("may workers add a product to our own guest carts and change only our own ids?", "is it ok to ...") goes there too, once. @@PERMISSION@@ Never ask the operator to test, open a page, take a screenshot, film or repeat a proof: workers and the validator have a real Chrome and do all of that, and the draft report brings the pictures and the film. Where a policy wants a manual check, that is the operator reading the draft before it is sent, which is no question of yours.
 7. Decide for each cell what its worker may do beyond single requests, and give no more than the check needs:
    - script: the worker may write and run Python exploit scripts in a sandbox. Give it for chains of dependent requests, signatures and token forging, comparing answers, or extracting one value blind.
    - blind_xss: the worker may put one blind XSS payload in a field that staff or other users read later. Only for such a field on the board.
@@ -232,7 +233,7 @@ export function boardText(db: DatabaseSync, run: RunRow, scope: ScopeConfig, bri
   if (needs.length) lines.push(`# What workers were missing\nPlan a cell that hits the same wall only if the wall is gone.\n${needs.slice(0, 15).map((n) => `- ${n.need} (cells ${n.cells.join(", ")})`).join("\n")}`);
   const box = ownMailboxes();
   if (box.length) lines.push(`# Our mailboxes\nWorkers read mail sent to ${box.join(", ")}, each also with any +tag, by themselves (tool inbox). Sign-up confirmations, codes sent by mail and password resets of our own accounts need no operator: plan them, and never ask for a mailbox or an address.`);
-  lines.push(`# What workers can do\nSigned requests and a real browser (JavaScript pages, signed-in screens, XSS proof, attack pages for postMessage and CSRF), which can also be the operator's own Chrome (browser with chrome: operator) when a page is behind a bot check like Cloudflare that the hidden browser cannot pass, and a 2captcha solver for captcha widgets (GeeTest, Turnstile, reCAPTCHA, hCaptcha), search in loaded scripts, all hunting skills, JWT and encoding work, and mail of our own accounts. Not: mobile apps themselves (only their API), and parallel bursts or callbacks unless permitted below.\n${may.length ? `With your permission in this run:\n${may.map((m) => `- ${m}`).join("\n")}` : ""}`);
+  lines.push(`# What workers can do\nSigned requests and a real browser (JavaScript pages, signed-in screens, XSS proof, attack pages for postMessage and CSRF), which can also be the operator's own Chrome (browser with chrome: operator) when a page is behind a bot check like Cloudflare that the hidden browser cannot pass, and a 2captcha solver for captcha widgets (GeeTest, Turnstile, reCAPTCHA, hCaptcha), screenshots of any page, search in loaded scripts, all hunting skills, JWT and encoding work, and mail of our own accounts, the operator's MCP servers, and apps in scope (unpacked, and run on an emulator or test phone). After a check the validator proves the bug again by itself, and the draft report gets its pictures and a film. Not: parallel bursts or callbacks unless permitted below.\n${may.length ? `With your permission in this run:\n${may.map((m) => `- ${m}`).join("\n")}` : ""}`);
   const known = knownLines(db, run.program, "", 60);
   lines.push(`# Bugs AutoAR already has for this program (${known.length} shown)\nDo not plan a cell whose likely result is one of these. Several hosts running the same software share a bug: one host is enough.\n${known.join("\n") || "none loaded; run pi-bughunt dup pull"}`);
   return lines.join("\n\n");
@@ -286,6 +287,11 @@ export async function runPlannerRound(
       const { inserted } = applyMatrix(db, run.id, { maxCells: room, allowedHost });
       log(`matrix: ${inserted.length} new cells for spots without a check`);
     }
+  }
+  // Open questions that need nobody, asked before this was known, go away by themselves.
+  for (const b of listBlockers(db, run.id).filter((x) => x.status === "open")) {
+    const a = autoAnswer(b.question);
+    if (a && answerBlocker(db, b.id, a)) log(`planner: question #${b.id} needs nobody, answered by itself`);
   }
   const signups = addSignupCells(db, run, scope);
   if (signups) log(`accounts: ${signups} sign-up checks offered for hosts where we have none`);

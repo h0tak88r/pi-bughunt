@@ -9,7 +9,7 @@ import { createDashboardServer, refuseForeign } from "./dashboard.ts";
 import { allHunts } from "./hunts.ts";
 import { addForbidden, addBlocker, addFinding, addUsage, answerBlocker, createRun, digDeeper, finishCell, getCell, getRun, insertCells, insertDreamCells, KNOWN_CLASSES, listForbidden, removeForbidden, leadsOf, listBlockers, listCells, listFeatures, listFindings, openDb, openLeads, renderStatus, reopenCell, setNeed, setNote, setOutcome, setRunScope, SIGNED_IN, updateFinding, upsertHost, usageOf, type RunRow } from "./ledger.ts";
 import { BUG_CLASSES } from "./matrix.ts";
-import { askedBefore, autoAnswer } from "./permissions.ts";
+import { askedBefore, autoAnswer, WORK_ANSWER } from "./permissions.ts";
 import { grepFiles } from "./pagefiles.ts";
 import { boardText, retryable } from "./planner.ts";
 import { applySignedIn, buildMatrix } from "./matrix.ts";
@@ -117,6 +117,26 @@ export async function runMustChecks(): Promise<Check[]> {
     ].map(kind).join();
     put({});
     return (off === undefined && Boolean(on) && got === "Yes,Yes,Yes,No,No,No,No,Nobody,operator,operator") || `${off} ${on} ${got}`;
+  });
+
+  await check("the operator is never asked for a screenshot or a check by hand", () => {
+    const ours = [
+      "Manual check of #219, which the program requires before a report: open https://www.example.test/p?key=1 and the same path on https://b.example.test in your Chrome, and save a screenshot showing the title and the console line. Then open both without the parameter (expected: 404). Also confirm that this space is yours.",
+      "Please take a screenshot of the alert on a.example.test.",
+      "Reproduce the stored XSS of #12 by hand and record a short video.",
+    ];
+    const theirs = [
+      "Please take a screenshot of the code that the SMS to your phone shows.",
+      "Place a real order on our account and save a screenshot of the receipt.",
+      "Open https://a.example.test/login in your Chrome and sign in with the company account.",
+      "The public API key of a space that you own, with one published entry.",
+    ];
+    put({});
+    const off = ours.map((q) => autoAnswer(q) === WORK_ANSWER).join();
+    put({ permissions: { skip: true } });
+    const on = [...ours.map((q) => autoAnswer(q) === WORK_ANSWER), ...theirs.map((q) => autoAnswer(q) === WORK_ANSWER)].join();
+    put({});
+    return (off === "true,true,true" && on === "true,true,true,false,false,false,false") || `${off} | ${on}`;
   });
 
   await check("our own mailbox is known: no question for it, and a password reset for it may be sent", () => {

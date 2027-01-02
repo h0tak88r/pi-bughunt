@@ -765,7 +765,7 @@ function cmdAnswer(db: DatabaseSync, parsed: Parsed): void {
         console.log(`ANSWERED #${b.id} automatically (${a.split(",")[0]}): ${b.question.slice(0, 100)}`);
       }
     }
-    console.log(`AUTO answer: ${done} permission question(s) answered on run #${run.id}`);
+    console.log(`AUTO answer: ${done} question(s) answered on run #${run.id}`);
     return;
   }
   const id = Number(parsed.positional[0]);
