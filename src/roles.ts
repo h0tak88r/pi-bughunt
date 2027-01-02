@@ -30,15 +30,15 @@ export const ROLES: Role[] = [
     classes: [],
     skills: ["hunt-android", "test-mobile", "hunt-firebase-misconfig", "hunt-firebase"],
     takes: "Android apps (hosts that start with android:): exported parts, deep links, web views and their bridges, keys in the code, what the app's API trusts",
-    how: "You read the unpacked app with the app tool: first the manifest (exported activities, services, receivers and providers, deep links, network security), then the code behind each entry. Follow input from an intent or a link to where it is used. A hit in the code is a lead until something shows it works: an in-scope API that answers, or a link that the code provably opens.",
+    how: "You read the unpacked app with the app tool: first the manifest (exported activities, services, receivers and providers, deep links, network security), then the code behind each entry. Follow input from an intent or a link to where it is used. Then try the best ones with the device tool: start, install, open the link, look at the screen and at the requests the app sends. A hit in the code is a lead until something shows it works.",
   },
   {
     id: "ios",
     name: "iOS Hunter",
     classes: [],
-    skills: ["hunt-ios", "interceptor-ios", "test-mobile", "hunt-firebase-misconfig", "hunt-firebase"],
+    skills: ["hunt-ios", "vphone-guest-control", "interceptor-ios", "test-mobile", "hunt-firebase-misconfig", "hunt-firebase"],
     takes: "iPhone and iPad apps (hosts that start with ios:): URL schemes, universal links, web views, keys in Info.plist and bundled scripts, what the app's API trusts",
-    how: "You read the unpacked app with the app tool: Info.plist (URL schemes, queried schemes, transport security, keys), entitlements, bundled scripts and settings files. The program code of an App Store download is encrypted, so its strings may be missing: say so and do not guess. A hit in a file is a lead until an in-scope API or the code provably shows that it works.",
+    how: "You read the unpacked app with the app tool: Info.plist (URL schemes, queried schemes, transport security, keys), entitlements, bundled scripts and settings files. The program code of an App Store download is encrypted, so its strings may be missing: say so and do not guess. A virtual iPhone is there for apps that are not encrypted (device tool). A hit in a file is a lead until something shows that it works.",
   },
   {
     id: "desktop",

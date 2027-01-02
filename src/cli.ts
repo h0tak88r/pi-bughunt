@@ -88,6 +88,7 @@ import { listKnown, matchKnown, saveKnown } from "./known.ts";
 import { endpointsOf } from "./notes.ts";
 import { appHost, appsInScope, appInfo, playFile, playSignIn, prepareApps, targetAllowed } from "./apps.ts";
 import { ROLES, roleOf, roleSkills } from "./roles.ts";
+import { listDevices } from "./devices.ts";
 import { allowSpend, costOf, forbidSpend, listSpends, METERED_CAP } from "./spend.ts";
 import { operatorContexts } from "./operator-browser.ts";
 import { authzScan } from "./shared.ts";
@@ -1606,6 +1607,7 @@ Your decisions
        the mobile and desktop apps in scope. A hunt fetches them by itself: Android from a connected phone or with
        apkeep, iPhone with ipatool (free apps only), desktop programs from the folder "apps" next to the policy file;
        login connects apkeep to Google Play, once, in your own terminal
+  devices                          emulators and phones the app agents can use (settings devices.avd, devices.vphone)
   agents                           the specialists, what each takes and which skills it has
   spend | spend allow SERVER.TOOL [TIMES] | spend rm SERVER.TOOL
        tools that cost money are refused until you allow them here or answer the question with yes
@@ -1785,6 +1787,9 @@ async function main(argv: string[]): Promise<number> {
         return 0;
       case "apps":
         await cmdApps(db, parsed);
+        break;
+      case "devices":
+        for (const l of await listDevices()) console.log(`  ${l}`);
         break;
       case "agents":
         cmdAgents();

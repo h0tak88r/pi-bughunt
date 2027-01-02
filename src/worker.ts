@@ -39,6 +39,7 @@ import { browserMissing, closeBrowsers } from "./browser.ts";
 import { maskString } from "./mask.ts";
 import { appInfo, appOf, readyApps } from "./apps.ts";
 import { skillForClass } from "./matrix.ts";
+import { releaseDevice } from "./devices.ts";
 import { mainSkill, roleOf, roleSkills } from "./roles.ts";
 import { RACE_MAX } from "./race.ts";
 import { findModel, workerModel } from "./models.ts";
@@ -512,8 +513,8 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
       `This is an app, not a web host. It lies unpacked on this machine${info ? ` (version ${info.version ?? "?"}, from ${info.from})` : ""}: read it with the app tool (overview, secrets, list, grep, read). That costs no request.`,
       ...(info?.notes ?? []).map((n) => `- ${n}`),
       `- Requests go only to the hosts in scope: ${(scope.in_scope ?? []).join(", ")}. Hosts the app names that are not in this list are not tested: put them in LEADS with what the app uses them for.`,
-      `- CONFIRMED needs more than code: an in-scope host that answered, saved as evidence. Something you can only show in the code is PARTIAL: give the file, the line and the path from the input to the effect, so that it can be tried on a device.`,
-      `- The app is never run, changed or signed again here.`,
+      `- CONFIRMED needs more than code: an in-scope host that answered, saved as evidence. For a bug inside the app itself: the screen and the log of the device that show the effect, saved as evidence, and a run without the attack as the control; end with PARTIAL and say so, since the operator confirms it on a device. What you can only show in the code is PARTIAL too: give the file, the line and the path from the input to the effect.`,
+      app.platform === "desktop" ? `- The program is never run here.` : `- To see it run, use the device tool: an emulator copy of ours for Android, a virtual iPhone for apps that are not encrypted. Use test data only, sign in only with accounts of ours, place no order.`,
     );
   } else if (readyApps(run.id).length) lines.push(`The program's apps lie unpacked here: ${readyApps(run.id).map((i) => `${i.platform}:${i.id}`).join(", ")}. The app tool shows how they call this host (routes, headers, fields).`);
   const accounts = accountLines(scope, cell.host);
@@ -702,7 +703,7 @@ export async function runCellWorker(ctx: RunCellContext, cell: CellRow): Promise
           sessionDir,
           resume,
           thinkingLevel: ctx.promptOverride ? "off" : effortFor(allowanceOf(cell).script ? "script_worker" : "worker"),
-          tools: ctx.promptOverride ? undefined : ctx.job ? ctx.job.tools : ["read", "http", "scope_check", "save_evidence", "record_cell", "check_proof", ...POWER_TOOLS, ...(readyApps(run.id).length ? ["app"] : []), "traffic", ...allowedTools(cell)],
+          tools: ctx.promptOverride ? undefined : ctx.job ? ctx.job.tools : ["read", "http", "scope_check", "save_evidence", "record_cell", "check_proof", ...POWER_TOOLS, ...(readyApps(run.id).length ? ["app"] : []), ...(appOf(cell.host) ? ["device"] : []), "traffic", ...allowedTools(cell)],
           model: roleModel(cell),
           onEvent: (e) => {
             if (e.type !== "tool_execution_start") return;
@@ -724,6 +725,7 @@ export async function runCellWorker(ctx: RunCellContext, cell: CellRow): Promise
     failure = e instanceof Error ? e.message : String(e);
   } finally {
     unregisterCwdContext(cwd);
+    releaseDevice(String(cell.id));
     await closeBrowsers(workerScope, cell.id);
     for (const d of ["bodies", "scripts"]) fs.rmSync(path.join(cwd, d), { recursive: true, force: true });
   }

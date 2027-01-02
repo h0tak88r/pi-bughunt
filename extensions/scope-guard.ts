@@ -3,9 +3,9 @@ import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { evidenceDirFor, checkHost, checkUrl, isWorkerMode, loadScope, normalizeHost, withCwdCellContext } from "../src/scope.ts";
 
-const WORKER_ALLOWED = new Set(["http", "scope_check", "save_evidence", "record_cell", "check_proof", "read", "browser", "captcha", "mcp", "files", "app", "traffic", "skill", "codec", "inbox", "script", "blind_xss", "race", "callback", "save_account"]);
+const WORKER_ALLOWED = new Set(["http", "scope_check", "save_evidence", "record_cell", "check_proof", "read", "browser", "captcha", "mcp", "files", "app", "device", "traffic", "skill", "codec", "inbox", "script", "blind_xss", "race", "callback", "save_account"]);
 /** Local tools, and `browser` and `script`, whose requests are checked one by one (src/browser.ts, src/request.ts). */
-const CHECKS_ITSELF = new Set(["scope_check", "save_evidence", "record_cell", "check_proof", "browser", "captcha", "mcp", "files", "app", "traffic", "skill", "codec", "inbox", "script", "blind_xss", "race", "callback", "save_account"]);
+const CHECKS_ITSELF = new Set(["scope_check", "save_evidence", "record_cell", "check_proof", "browser", "captcha", "mcp", "files", "app", "device", "traffic", "skill", "codec", "inbox", "script", "blind_xss", "race", "callback", "save_account"]);
 const NETWORK_COMMAND = /(^|[;&|()\s])(curl|wget|nc|ncat|netcat|socat|ssh|scp|sftp|rsync|telnet|ftp|lynx|links|http|httpie|openssl\s+s_client)(\s|$)/i;
 const HTTP_URL = /https?:\/\/[^\s"'<>]+/gi;
 
