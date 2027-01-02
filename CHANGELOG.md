@@ -38,6 +38,7 @@ Fixed:
 - Report drafts take their severity from the CVSS vector and say when the worker claimed more, name the fields that only the attack shows, put each request below its step, and hide phone numbers.
 - One slow answer of the planner ended a whole hunt. It is asked once more, and the hunt goes on with the checks that wait; the watchdog starts a hunt again that broke.
 - Workers repeat what refused a guest as one of our accounts.
+- **MCP servers of a target.** The AI agent has a skill for them (`playbooks/hunt-mcp`): finding them, OAuth, sessions, who may call which tool, and whose data it gives.
 - **Test devices.** The app agents run an app on a throwaway emulator copy whose traffic is checked and saved, on a phone at the cable, or on a virtual iPhone (tool `device`, command `devices`).
 - **One memory.** Agents search all requests of the team, send one again as another account, and compare who gets what (tool `traffic`). After each round an authorization scan does that for every new request of our accounts.
 - **Accounts in Chrome.** `session chrome NAME`: each Chrome profile is one signed-in account, used by all agents.
