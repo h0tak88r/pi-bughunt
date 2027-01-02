@@ -204,7 +204,7 @@ The planner names one specialist for every check, by the target and by what the 
 | Business Logic | prices, limits, steps, races |
 | Server and Cloud | SSRF, uploads, XXE, buckets |
 | API | GraphQL, REST, hidden fields |
-| AI | chatbots and agents of the target |
+| AI | chatbots and agents of the target, and its MCP servers |
 
 Change one with `pi-bughunt config set agents.ios.skills hunt-ios,test-mobile`, or give it a model of its own with `agents.ios.model`.
 

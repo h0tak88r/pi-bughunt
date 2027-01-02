@@ -100,9 +100,9 @@ export const ROLES: Role[] = [
     id: "ai",
     name: "AI Hunter",
     classes: ["llm-ai"],
-    skills: ["hunt-llm-ai", "hunt-client-side"],
-    takes: "chatbots, assistants and agents of the target: data of others, tools they can call, output that runs in a page",
-    how: "You find out what the assistant can read and do, and for whom. What it says is no proof: show data or an action that our user must not have. Write to a bot only, never to a person.",
+    skills: ["hunt-llm-ai", "hunt-mcp", "hunt-client-side", "hunt-oauth", "hunt-idor"],
+    takes: "chatbots, assistants and agents of the target (data of others, tools they can call, output that runs in a page), and its MCP servers: sign-in, who may call which tool, whose data a tool gives",
+    how: "You find out what the assistant can read and do, and for whom. What it says is no proof: show data or an action that our user must not have. Write to a bot only, never to a person. For an MCP server read the skill hunt-mcp first: it is an API behind JSON-RPC, so test who may call each tool and with whose objects, and make sure the server is the target's own and not its platform's.",
   },
 ];
 

@@ -27,7 +27,8 @@ import { alikeFinding, sameFinding, titleOf } from "./validator.ts";
 import { clampAllowance } from "./planner.ts";
 import { targetAllowed, siblingHosts, appDir, appFile, appHost, appOverview, appSecrets, appsInScope, appTool as appToolThere, playFile, playSignIn } from "./apps.ts";
 import { appData, listAvds, pickAvd, quote, startDevice } from "./devices.ts";
-import { roleOf } from "./roles.ts";
+import { searchSkills } from "./skills.ts";
+import { ROLE_BY_ID, roleOf, roleSkills } from "./roles.ts";
 import { authzScan, bare, searchTraffic } from "./shared.ts";
 import { costOf, METERED_CAP, refuseSpend } from "./spend.ts";
 import { scopeFromCsv } from "./program.ts";
@@ -723,6 +724,7 @@ export async function runMustChecks(): Promise<Check[]> {
     const old = appsInScope({ in_scope: [] }, "## Assets\n- OUT OF SCOPE: com.example.old (GOOGLE_PLAY_APP_ID)\n- com.example.shop (GOOGLE_PLAY_APP_ID): note\n").map(appHost).join();
     const who = [["android:com.example.shop", "auth-bypass", "authorization"], ["a.test", "idor", ""], ["a.test", "idor", "business-logic"], ["a.test", "xss", "ios"], ["a.test", "oauth", "nobody"]].map(([host, cls, role]) => roleOf({ host, cls, role })?.id).join();
     const all = KNOWN_CLASSES.filter((c) => !roleOf({ host: "a.test", cls: c }));
+    if (!roleSkills(ROLE_BY_ID.get("ai")!).includes("hunt-mcp") || !searchSkills("Mcp-Session-Id initialize", "hunt-mcp").length) return "the AI agent has no MCP skill";
     const r = newRun("apps");
     const a = { platform: "android" as const, id: "com.example.shop" };
     const root = path.join(appDir(r.id, a), "files");
