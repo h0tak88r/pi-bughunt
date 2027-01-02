@@ -871,6 +871,12 @@ export async function runMustChecks(): Promise<Check[]> {
     const f = { ...listFindings(db, r.id)[0], id: addFinding(db, { run_id: r.id, cell_id: id, host: "a.test", title: "t", severity: "Medium", validator_state: "passed" }) };
     const ask = (async () => ({ answer: { title: "XSS", summary: "S.", steps: ["Open the link without the part: {{CONTROL}}", "Open the link: {{ATTACK}}"], impact: "I.", fix: "F.", cvss: "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N" } })) as never;
     const d = await draftReport(db, r, listFindings(db, r.id).find((x) => x.id === f.id)!, ask);
+    const one = await draftReport(db, r, listFindings(db, r.id).find((x) => x.id === f.id)!, ask, undefined, "b.test").then((x) => fs.readFileSync(x.file, "utf8"), (e: Error) => e.message);
+    if (!/did not show this bug on b.test with a control/.test(one)) return `b.test has no control: ${one.slice(0, 200)}`;
+    visit(4, "https://b.test/p", false);
+    const own = await draftReport(db, r, listFindings(db, r.id).find((x) => x.id === f.id)!, ask, undefined, "b.test");
+    const second = fs.readFileSync(own.file, "utf8");
+    if (own.dir === d.dir || second.includes("a.test") || !second.includes("Link: `https://b.test/p?key=ours`")) return `second report: ${second.slice(0, 300)}`;
     const text = fs.readFileSync(d.file, "utf8");
     const named = [...text.split("## Proof files")[1].matchAll(/`([^`]+)`/g)].map((m) => m[1]);
     const want = ["Link: `https://a.test/p?key=ours`", "the title of the page became `pibh48213`", "In the browser no script of ours ran", "a.test, b.test", "`https://b.test/p?key=ours`"].filter((w) => !text.includes(w));
