@@ -30,7 +30,7 @@ import { appData, listAvds, pickAvd, quote, startDevice } from "./devices.ts";
 import { searchSkills } from "./skills.ts";
 import { checkProof, ranInPage } from "./proof.ts";
 import { ROLE_BY_ID, roleOf, roleSkills } from "./roles.ts";
-import { authzScan, bare, searchTraffic } from "./shared.ts";
+import { authzScan, bare, saysNothing, searchTraffic } from "./shared.ts";
 import { costOf, METERED_CAP, refuseSpend } from "./spend.ts";
 import { scopeFromCsv } from "./program.ts";
 import { expiresAt, readSession, saveSession, shellWords } from "./sessions.ts";
@@ -790,6 +790,13 @@ export async function runMustChecks(): Promise<Check[]> {
     process.env.PI_BUGHUNT_CONFIG = was;
     const near = siblingHosts(["api.example.test", "dev.example.test", "x.vendor.test", "app.example.test", "cdn.evil.test"], { in_scope: ["app.example.test"], out_of_scope: ["dev.example.test"], third_party: ["*.vendor.test"] }).join();
     return (!held.script && held.requests === 5 && free.script === true && free.race === true && free.blind_xss === false && free.requests === 40 && near === "api.example.test") || `${JSON.stringify([held, free])} ${near}`;
+  });
+
+  await check("two accounts that both have nothing did not get each other's data", () => {
+    const nothing = ['{"status":200,"message":"ok","data":null}', "[]", '{"success":true,"data":[],"total":0,"pageable":{"pageSize":20,"sorted":false}}', '{"data":{"items":[],"count":0}}', '{"data":[],"pageSize":10,"pageNumber":1,"hasMore":false}', '{"data":[],"meta":{"pageSize":10,"total":0,"pageNumber":1,"totalPages":0},"message":"Retrieved successfully"}', ""];
+    const data = ['{"data":{"orderId":4711}}', '[{"id":1}]', '{"data":["a word"]}', "<p>a page</p>", '{"status":200,"data":{"status":"PAID"}}', '{"data":{"message":"private words"}}', '{"data":[{"status":"PAID"}]}', '{"data":{"enabled":true}}'];
+    const wrong = [...nothing.filter((b) => !saysNothing(b)), ...data.filter((b) => saysNothing(b))];
+    return !wrong.length || wrong.join(" | ");
   });
 
   await check("raw requests go to the server hunter only, only when the planner says so, and hidden ones only with your yes", async () => {

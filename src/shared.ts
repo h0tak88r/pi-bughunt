@@ -109,6 +109,22 @@ export interface Compared {
 const holds = (body: string, a: Account | undefined): string[] => (a ? ownValues([a]).filter((v) => body.toLowerCase().includes(v)) : []);
 const squeeze = (b: string): string => b.replace(/"(?:timestamp|time|date|request_?id|trace_?id|nonce|csrf\w*)"\s*:\s*"?[^",}]*"?/gi, "").replace(/\s+/g, "");
 
+/** An answer that only says it has nothing: an empty list, data: null, a count of 0. Two accounts that both have nothing get the same one. */
+export function saysNothing(body: string): boolean {
+  // `cover`: the outer object and its page counts, where a status or a message is about the request and not about anybody.
+  const empty = (v: unknown, key: string, cover: boolean): boolean => {
+    if (v === null || v === "" || v === false || v === 0) return true;
+    if (Array.isArray(v)) return v.every((x) => empty(x, "", false));
+    if (typeof v === "object") return Object.entries(v as object).every(([k, x]) => empty(x, k, key === "" ? cover : /^(?:meta|page|pageable|paging|pagination|sort)$/i.test(key)));
+    return cover && /^(?:status\w*|success|ok|code|message|msg|timestamp|time|date|path|(?:request|trace|correlation)_?id|page\w*|limit|size|offset|per_?page|total_?pages|first|last|empty|unsorted|(?:un)?paged)$/i.test(key);
+  };
+  try {
+    return empty(JSON.parse(body), "", true);
+  } catch {
+    return !body.trim();
+  }
+}
+
 /** One reading request of an account, sent again as everybody else. */
 export async function compareAs(s: Seen, scope: ScopeConfig, cwd: string, send: typeof replay = replay): Promise<Compared> {
   const accounts = loadAccounts(scope.accounts_file);
@@ -124,7 +140,7 @@ export async function compareAs(s: Seen, scope: ScopeConfig, cwd: string, send: 
       continue;
     }
     const b = squeeze(r.body);
-    if (as === s.account) first = b;
+    if (as === s.account) first = saysNothing(r.body) ? "" : b;
     rows.push({ as, status: r.status, bytes: r.body.length, same: Boolean(b) && b === first, holds: holds(r.body, owner), text: "" });
   }
   const mine = rows[0];
