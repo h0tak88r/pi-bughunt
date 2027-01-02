@@ -96,7 +96,7 @@ import { operatorContexts } from "./operator-browser.ts";
 import { authzScan } from "./shared.ts";
 import { addAccountHosts, dropSilentHosts, parkHopeless } from "./preflight.ts";
 import { runSignup, SIGNUP, signupMissing, useRunAccounts } from "./signup.ts";
-import { runPractice } from "./practice.ts";
+import { runFullPractice, runPractice } from "./practice.ts";
 import { createDashboardServer } from "./dashboard.ts";
 
 const DEFAULT_GOAL = "a High or Critical bug";
@@ -1677,7 +1677,9 @@ More
        every command takes --profile NAME for one command (or PI_BUGHUNT_PROFILE=NAME in the environment)
   selftest [--offline] [--verbose] [--only core|safety|scripts|browser|run|signup|more]
        checks on this machine; --offline uses no model
-  practice [TASK]                  real workers against a local server with 4 bugs and 4 fakes
+  practice [TASK] | practice --full [--keep DIR]
+       real workers against a local server with 4 bugs and 4 fakes; --full is the whole team (planner, specialists
+       writing to each other, validator, escalator with a chain, then a retest of the fixed and unfixed bugs)
 
 Most commands take --run N; without it the newest run is used. --hunt NUMBER or --hunt NAME picks a hunt of any
 config (pi-bughunt runs lists them) and uses that config. --background lets hunt, run, recon, plan, practice, dream
@@ -1751,7 +1753,17 @@ async function main(argv: string[]): Promise<number> {
     cmdQuestions(huntName);
     return 0;
   }
-  if (parsed.command === "practice") return runPractice(parsed.positional[0]);
+  if (parsed.command === "practice") {
+    if (boolFlag(parsed.flags, "full")) {
+      const rounds = Math.max(1, Math.floor(numFlag(parsed.flags, "rounds", 8)));
+      const workers = clampWorkers(numFlag(parsed.flags, "workers", 3));
+      return runFullPractice(
+        (db, run) => runLoop(db, run, { ...parsed, flags: { ...parsed.flags, run: String(run.id), rounds: String(rounds), workers: String(workers), "max-cells": "8" }, cells: [] } as Parsed, "hunt"),
+        strFlag(parsed.flags, "keep", ""),
+      );
+    }
+    return runPractice(parsed.positional[0]);
+  }
   if (parsed.command === "selftest") return (await import("./selftest.ts")).runSelftest({ offline: boolFlag(parsed.flags, "offline"), verbose: boolFlag(parsed.flags, "verbose"), only: strFlag(parsed.flags, "only", "") || undefined });
   const db = openDb(dbPath());
   try {

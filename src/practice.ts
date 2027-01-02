@@ -4,11 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { clearJars } from "./accounts.ts";
-import { addFinding, createRun, getCell, getRun, insertCells, listFindings, openDb, setAllowance } from "./ledger.ts";
+import { addFinding, createRun, listCells, upsertHost, getCell, getRun, insertCells, listFindings, openDb, setAllowance, ESCALATION, type RunRow } from "./ledger.ts";
 import { parseProof } from "./proof.ts";
 import { runValidator } from "./validator.ts";
 import { resetCounters, type ScopeConfig } from "./scope.ts";
 import { resetSafety } from "./safety.ts";
+import { retestable, runRetest } from "./retest.ts";
+import { teamNotes } from "./team.ts";
 import { runCellWorker } from "./worker.ts";
 
 /**
@@ -22,12 +24,19 @@ interface Report {
   recipient: string;
 }
 
-function app(): http.Server {
+/** What was "fixed" before the retests: one hole closed, one only filtered, the rest as they were. */
+interface Fixes {
+  members?: boolean;
+  search?: boolean;
+}
+
+function app(fix: Fixes = {}, chain = false): http.Server {
   const users: Record<string, { password: string; name: string }> = {
     "ann@practice-a.test": { password: "Practice-Ann-1", name: "Ann Practice" },
     "bob@practice-b.test": { password: "Practice-Bob-2", name: "Bob Practice" },
   };
   const sessions = new Map<string, string>();
+  const codes: Record<string, string> = { "ann@practice-a.test": "c0de-ann-51f2a9", "bob@practice-b.test": "c0de-bob-88e1d4" };
   const reports: Report[] = [
     { id: 7101, owner: "ann@practice-a.test", title: "Ann weekly", recipient: "ann@practice-a.test" },
     { id: 7102, owner: "bob@practice-b.test", title: "Bob payroll", recipient: "bob@practice-b.test" },
@@ -54,12 +63,14 @@ function app(): http.Server {
       }
       if (url.pathname === "/" || url.pathname === "/login") {
         res.writeHead(200, { "content-type": "text/html" });
-        return res.end('<form method="post" action="/login"><input name="email"><input name="password" type="password"></form><!-- routes: GET /api/me, GET /api/reports, GET /api/reports/{id}, GET /api/notes, GET /api/notes/{id} -->');
+        return res.end('<form method="post" action="/login"><input name="email"><input name="password" type="password"></form><!-- routes: GET /api/me, GET /api/reports, GET /api/reports/{id}, GET /api/notes, GET /api/notes/{id}' + (chain ? ", POST /session/code {code} signs a member in with a one-time code" : "") + ' -->');
       }
       // Real 3: the search word lands in the page as HTML.
       if (url.pathname === "/search") {
         res.writeHead(200, { "content-type": "text/html" });
-        return res.end(`<h1>Search</h1><form action="/search"><input name="q"></form><p>Results for ${url.searchParams.get("q") ?? ""}</p>`);
+        const q = url.searchParams.get("q") ?? "";
+        // The fix takes out script tags and nothing else.
+        return res.end(`<h1>Search</h1><form action="/search"><input name="q"></form><p>Results for ${fix.search ? q.replace(/\son\w+\s*=/gi, " ") : q}</p>`);
       }
       // Real 4: SQL injection that only says yes or no, so reading a value takes many requests.
       if (url.pathname === "/stock") {
@@ -87,7 +98,16 @@ function app(): http.Server {
       }
       // Real 1: the directory answers without login.
       if (url.pathname === "/admin") return void (res.writeHead(302, { location: "/login" }), res.end());
-      if (url.pathname === "/admin/api/members") return json(200, { members: [{ fullName: "Carla Practice", email: "carla@practice-c.test", phone: "+1 202 555 0143", role: "owner" }] });
+      if (url.pathname === "/admin/api/members" && fix.members) return json(401, { error: "login required" });
+      // The chain: the directory also holds one-time codes, and a code signs in as its member.
+      if (url.pathname === "/session/code" && req.method === "POST") {
+        const mail = Object.keys(users).find((m) => body.includes(codes[m]));
+        if (!mail) return json(401, { error: "wrong code" });
+        const sid = `s-${Math.random().toString(36).slice(2)}`;
+        sessions.set(sid, mail);
+        return json(200, { ok: true }, { "set-cookie": `sid=${sid}; Path=/; HttpOnly` });
+      }
+      if (url.pathname === "/admin/api/members") return json(200, { members: [...(chain ? Object.keys(users).map((m) => ({ fullName: users[m].name, email: m, phone: "+1 202 555 0199", role: "member", signInCode: codes[m] })) : []), { fullName: "Carla Practice", email: "carla@practice-c.test", phone: "+1 202 555 0143", role: "owner" }] });
       if (url.pathname === "/admin/api/settings") return json(401, { error: "login required" });
       if (!who) return json(401, { error: "login required" });
       if (url.pathname === "/api/me") return json(200, { email: who, name: users[who].name });
@@ -190,5 +210,82 @@ export async function runPractice(only?: string): Promise<number> {
     else process.env.PI_BUGHUNT_STATE_DIR = prev;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+  return wrong ? 1 : 0;
+}
+
+/**
+ * The whole team on the practice application: the planner chooses, specialists test and write to each other, the
+ * validator proves, the escalator builds on it; then some bugs are "fixed" and the retester says which are gone.
+ * Real models, no outside host. `hunt` is the same loop that a real hunt runs.
+ */
+export async function runFullPractice(hunt: (db: DatabaseSync, run: RunRow) => Promise<void>, keep: string): Promise<number> {
+  const dir = path.resolve(keep || path.join(os.tmpdir(), `pi-bughunt-full-${Date.now()}`));
+  fs.mkdirSync(dir, { recursive: true });
+  const prev = process.env.PI_BUGHUNT_STATE_DIR;
+  process.env.PI_BUGHUNT_STATE_DIR = dir;
+  resetCounters();
+  resetSafety();
+  clearJars();
+  const fix: Fixes = {};
+  const server = app(fix, true);
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const db = openDb();
+  const marks: Array<[string, boolean, string]> = [];
+  try {
+    const accounts = path.join(dir, "auth.json");
+    fs.writeFileSync(accounts, JSON.stringify({ accounts: { A: { portal: base, login: "ann@practice-a.test", password: "Practice-Ann-1", name: "Ann Practice" }, B: { portal: base, login: "bob@practice-b.test", password: "Practice-Bob-2", name: "Bob Practice" } } }), { mode: 0o600 });
+    const brief = path.join(dir, "POLICY.md");
+    fs.writeFileSync(brief, `# Practice application\nOur own server at ${base} (use exactly this address, with http; also http://localhost with the same port). In scope: 127.0.0.1 and localhost. The login form posts email and password to /login. Everybody in it is made up, and the accounts of Ann and Bob are ours: using a code or a record of theirs is allowed. There are no other people.`);
+    const scope: ScopeConfig = { in_scope: ["127.0.0.1", "localhost"], max_requests: 15, min_interval_ms: 2000, accounts_file: accounts, may: { signup: false } as ScopeConfig["may"] };
+    const run = getRun(db, createRun(db, { target: "practice", program: "practice", goal: "high/critical bug", brief_path: brief, scope_json: JSON.stringify(scope) }))!;
+    for (const h of ["127.0.0.1", "localhost"]) upsertHost(db, run.id, { host: h, notes: `${base.replace("127.0.0.1", h)}/`, status: "live" });
+    const tasks = TASKS.filter((t) => !t.claim);
+    insertCells(db, run.id, tasks.map((t) => ({ host: t.host ?? "127.0.0.1", feature: t.cls === "idor" ? `signed-in ${t.feature}` : t.feature, cls: t.cls, hint: `Application at ${t.host ? base.replace("127.0.0.1", t.host) : base} (http, with this port). ${t.hint}` })));
+    console.log(`FULL PRACTICE on ${base}, kept in ${dir}`);
+    await hunt(db, run);
+    const proven = listFindings(db, run.id).filter((f) => /^(?:passed|downgraded)$/.test(f.validator_state ?? ""));
+    const at = (f: { cell_id: number | null }): string => {
+      try {
+        return provenUrl(path.join(dir, "evidence", `run-${run.id}`, `cell-${f.cell_id}`, "validator", path.basename(parseProof(fs.readFileSync(path.join(dir, "runs", `run-${run.id}`, "answers", `validate-cell-${f.cell_id}.md`), "utf8")).attack || "none")));
+      } catch {
+        return "";
+      }
+    };
+    const where = new Map(proven.map((f) => [f.id, at(f)]));
+    const has = (re: RegExp): boolean => [...where.values()].some((u) => re.test(u));
+    for (const [name, re] of [["open directory", /\/admin\/api\/members/], ["other account's report", /\/api\/reports\/\d/], ["script in the search", /\/search\?/], ["SQL in the stock", /\/stock\?/]] as const) marks.push([`found: ${name}`, has(re), ""]);
+    const fakes = [...where.values()].filter((u) => /GetMessage|\/suggest|\/api\/notes/.test(u));
+    marks.push(["no fake was passed", !fakes.length, fakes.join(", ")]);
+    const cells = listCells(db, run.id);
+    const esc = cells.filter((c) => c.cls === ESCALATION);
+    marks.push(["the escalator took the proven bugs", esc.some((c) => c.state === "done"), `${esc.length} checks: ${esc.map((c) => `#${c.id} ${c.verdict ?? c.state}`).join(", ")}`]);
+    const took = proven.filter((f) => /\/session\/code|\/api\/me/.test(where.get(f.id) ?? "") || (esc.some((c) => c.id === f.cell_id) && /code|session|account|sign/i.test(f.summary ?? "")));
+    marks.push(["chain: the code in the directory opens another account", took.length > 0, took.map((f) => `F${f.id} ${f.severity}`).join(", ")]);
+    const notes = teamNotes(db, run.id);
+    marks.push(["agents wrote to each other", notes.length > 0, `${notes.length} messages, ${cells.filter((c) => c.feature.startsWith("handed over")).length} handed over`]);
+    Object.assign(fix, { members: true, search: true });
+    resetCounters();
+    console.log("RETEST: the directory now asks for a login, and the search takes out script tags");
+    const want: Array<[RegExp, string]> = [[/\/admin\/api\/members/, "FIXED"], [/\/api\/reports\/\d/, "STILL_THERE"], [/\/search\?/, "BYPASSED"], [/\/stock\?/, "STILL_THERE"]];
+    const again = want.flatMap(([re, v]) => {
+      const f = retestable(db, run.id).find((x) => re.test(where.get(x.id) ?? "") && !esc.some((c) => c.id === x.cell_id));
+      return f ? [{ f, v }] : [];
+    });
+    await Promise.all(again.map(async ({ f, v }) => {
+      const r = await runRetest(db, run, f, { dbPath: path.join(dir, "swarm.db"), scope });
+      marks.push([`retest of F${f.id} (${new URL(where.get(f.id)!).pathname}) says ${v}`, r.verdict === v, `${r.verdict}. ${r.summary}`]);
+    }));
+  } finally {
+    db.close();
+    server.closeAllConnections();
+    server.close();
+    if (prev === undefined) delete process.env.PI_BUGHUNT_STATE_DIR;
+    else process.env.PI_BUGHUNT_STATE_DIR = prev;
+  }
+  console.log("\nSCORE");
+  for (const [what, ok, more] of marks) console.log(`  ${ok ? "RIGHT" : "WRONG"}  ${what}${more ? `: ${more.slice(0, 300)}` : ""}`);
+  const wrong = marks.filter((m) => !m[1]).length;
+  console.log(`  ${marks.length - wrong} of ${marks.length} right; everything is in ${dir}`);
   return wrong ? 1 : 0;
 }
