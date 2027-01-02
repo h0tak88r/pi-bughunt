@@ -38,6 +38,7 @@ Fixed:
 - Report drafts take their severity from the CVSS vector and say when the worker claimed more, name the fields that only the attack shows, put each request below its step, and hide phone numbers.
 - One slow answer of the planner ended a whole hunt. It is asked once more, and the hunt goes on with the checks that wait; the watchdog starts a hunt again that broke.
 - Workers repeat what refused a guest as one of our accounts.
+- `browser.hosts`: hosts that refuse programs are reached through your own Chrome, with your leave. Requests from there were neither checked nor saved one by one; now they are, like all others.
 - Only the same method, host and address make a find a duplicate. One that leaks the same fields at another address is announced as a possible duplicate, and you decide (`dup F5`, `dup F5 --not`).
 - The terminal announces a bug once: a second sight of a known bug is marked in the same step as the verdict, and the status counts it apart. The title names the request that proved the bug.
 - A proven Medium counts as a finding and goes to the validator; it used to end as "partial".

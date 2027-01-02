@@ -43,7 +43,7 @@ export interface Settings {
   /** Captcha solving (2captcha) for sign-up forms behind a captcha. */
   captcha?: { api_key?: string; api_key_file?: string };
   /** Browser: "operator" uses the operator's own Chrome (Interceptor) instead of the hidden one. interceptor: another path for its command, for example a wrapper a program's rules need. */
-  browser?: { chrome?: "hidden" | "operator"; operator_context?: string; background_window?: boolean; interceptor?: string };
+  browser?: { chrome?: "hidden" | "operator"; operator_context?: string; background_window?: boolean; interceptor?: string; hosts?: string[] | string };
   /** Permissions: skip answers the planner's permission questions ("may workers do X on our own accounts?") yes at once, so a hunt runs without the operator. Never skips a question about an account, a credential or a fact only the operator knows. */
   permissions?: { skip?: boolean };
   /** Stop a hunt when it has used this much since it was started: cost in dollars (list price), tokens in millions. */
@@ -217,6 +217,13 @@ export const VERSION: string = (() => {
 export function researchHeader(): { name: string; value: string } {
   const h = settings().header;
   return h?.name && h.value ? h : { name: "X-Bug-Bounty", value: "pi-bughunt" };
+}
+
+/** Hosts that the operator lets the hunt reach only through their own Chrome (setting browser.hosts): every request goes there. */
+export function throughOperator(host: string): boolean {
+  const set = settings().browser?.hosts;
+  const hosts = (Array.isArray(set) ? set : String(set ?? "").split(",")).map((h) => h.trim().toLowerCase()).filter(Boolean);
+  return hosts.includes(host.toLowerCase());
 }
 
 export function userAgent(): string {

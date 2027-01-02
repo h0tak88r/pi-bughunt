@@ -40,7 +40,7 @@ import { maskString } from "./mask.ts";
 import { skillForClass } from "./matrix.ts";
 import { RACE_MAX } from "./race.ts";
 import { findModel, workerModel } from "./models.ts";
-import { effortFor, researchHeader, type Effort, ownMailboxes } from "./settings.ts";
+import { effortFor, researchHeader, type Effort, ownMailboxes, throughOperator } from "./settings.ts";
 import { skillFiles, skillMain } from "./skills.ts";
 import { earlierNotes, endpointsIn } from "./notes.ts";
 import { DEFAULT_MAX_REQUESTS, HARD_MAX_REQUESTS, checkHost, currentDbPath, hostMatches, readForbidden, registerCwdContext, runWithCellContext, stateDir, unregisterCwdContext, type ScopeConfig, metPause } from "./scope.ts";
@@ -527,7 +527,9 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
   lines.push(
     `- Look things up instead of guessing: skill (search for techniques, payloads and bypasses), files (endpoints, secrets and sinks in the pages and scripts you loaded), codec (encoding, hashes, JWT), inbox (mail of our own accounts; give the account name or any address of the operator's own mailbox, e.g. an alias with a +tag you signed up with). These send nothing to the target.`,
     ownMailboxes().length ? `- Our mailboxes: ${ownMailboxes().join(", ")}, each also with a +tag of your choice. Use one wherever a form of ours needs an address, also for a password reset of our own account, and read the mail with inbox. Every other address is refused.` : `- We have no mailbox here: a step that needs a mail is BLOCKED.`,
-    browserMissing() ? `- There is no browser here; use http.` : `- browser is a real Chrome for JavaScript pages, signed-in screens and XSS. It has its own cap of 40 requests, and uses the same cookies as http. With chrome: operator it is the operator's own real Chrome (Interceptor): use it when a page is behind a bot check such as a Cloudflare challenge that the hidden browser cannot pass — it is a normal browser, so the challenge passes and the page loads. A captcha widget on the page is solved with the captcha tool (2captcha: balance, detect, solve). Only when the operator's Chrome is not linked, or the check still refuses, record BLOCKED.`,
+    throughOperator(cell.host)
+      ? `- ${cell.host} refuses programs, so the operator lends their own Chrome for it. http and scripts go through it by themselves: one at a time, with the program's header, checked and saved as always. There: no account, no Host, Origin, Referer or Cookie header, and a redirect shows only that it is one. browser opens pages in it too (open, read, act, screenshot); send requests with http, not from a script in the page. Close nothing and sign in to nothing in it. If it is refused as well, or a captcha comes up, stop and record BLOCKED: do not work around it.`
+      : browserMissing() ? `- There is no browser here; use http.` : `- browser is a real Chrome for JavaScript pages, signed-in screens and XSS. It has its own cap of 40 requests, and uses the same cookies as http. With chrome: operator it is the operator's own real Chrome (Interceptor): use it when a page is behind a bot check such as a Cloudflare challenge that the hidden browser cannot pass — it is a normal browser, so the challenge passes and the page loads. A captcha widget on the page is solved with the captcha tool (2captcha: balance, detect, solve). Only when the operator's Chrome is not linked, or the check still refuses, record BLOCKED.`,
     ...mcpLine(),
     `- Before CONFIRMED, call check_proof with your saved files. If it says NOT PROVEN, get the missing proof or lower the verdict.`,
   );
