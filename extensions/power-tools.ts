@@ -10,7 +10,7 @@ import { DETECT_JS, injectJs, parseDetect, solveTask, taskFor } from "../src/cap
 import { balance as captchaBalance } from "../src/captcha.ts";
 import { mcpCall, mcpServers, mcpTools } from "../src/mcp.ts";
 import { operatorBrowserFor, operatorContext, operatorMissing, type OperatorBrowser } from "../src/operator-browser.ts";
-import { settings, throughOperator } from "../src/settings.ts";
+import { chromeAccount, settings, throughOperator } from "../src/settings.ts";
 import { blindMissing, blindPayload, blindReports } from "../src/blind.ts";
 import { codec, type CodecAction } from "../src/codec.ts";
 import { readInbox } from "../src/inbox.ts";
@@ -86,7 +86,7 @@ export default function powerTools(pi: ExtensionAPI) {
         // read, act and the rest go on where the last page was opened.
         const real = params.url ? realOnly(params.url) : lastReal.get(ctx?.cwd ?? "") === true;
         if (params.url) lastReal.set(ctx?.cwd ?? "", real);
-        if (real && params.account) return no("This host is reached through the operator's own Chrome, which cannot switch between accounts: leave account out.");
+        if (real && params.account && params.account !== chromeAccount()) return no(`This host is reached through the operator's own Chrome, which is signed in ${chromeAccount() ? `as ${chromeAccount()} only` : "with no account of ours"}.`);
         if (real && params.action === "xss_check") return no("XSS cannot be proven by itself in the operator's Chrome. Show with http that the payload arrives unescaped where it would run, and end with PARTIAL and the exact address: the operator or a later check proves it.");
         const which = real ? "operator" : (params.chrome ?? settings().browser?.chrome ?? "hidden");
         if (which === "operator") {
@@ -497,10 +497,11 @@ export default function powerTools(pi: ExtensionAPI) {
         // Each specialist has its own skills (roles.ts); without one, all of them.
         const role = ROLE_BY_ID.get(String(withCwdCellContext(ctx?.cwd, () => loadScope()?.role) ?? ""));
         const mine = role ? [...new Set([...roleSkills(role), ...[mainSkill(role, undefined)].filter((x): x is string => Boolean(x))])] : undefined;
-        if (mine && params.name && !mine.includes(params.name)) return no(`${params.name} belongs to another specialist. Yours: ${mine.join(", ")}`);
         if (params.action === "list") return ok(params.name ? skillFiles(params.name).join("\n") || "only SKILL.md" : (mine ?? skillNames()).map((n) => `${n}: ${skillFiles(n).length} more files`).join("\n"));
         if (params.action === "read") return ok(readSkill(String(params.name ?? ""), params.file, params.section, Number(params.offset ?? 0)));
-        const hits = searchSkills(String(params.query ?? ""), params.name, 6, mine);
+        // Its own skills first; what they do not know may be in those of another.
+        const own = searchSkills(String(params.query ?? ""), params.name, 6, mine);
+        const hits = own.length || params.name ? own : searchSkills(String(params.query ?? ""));
         return ok(hits.map((h) => `## ${h.skill} / ${h.file} / ${h.title}\n${h.text.trim().slice(0, 1800)}`).join("\n\n") || "no hit");
       } catch (e) {
         return no(e instanceof Error ? e.message : String(e));

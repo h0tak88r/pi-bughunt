@@ -24,7 +24,8 @@ import { checkHost, FIRST_PAUSE_MS, HOST_PAUSE_MS, noteHostResult, pausedUntil, 
 import { mayLookUp } from "./smartrecon.ts";
 import { checkSafety } from "./safety.ts";
 import { alikeFinding, sameFinding, titleOf } from "./validator.ts";
-import { appDir, appFile, appHost, appOverview, appSecrets, appsInScope, appTool as appToolThere, playFile, playSignIn } from "./apps.ts";
+import { clampAllowance } from "./planner.ts";
+import { siblingHosts, appDir, appFile, appHost, appOverview, appSecrets, appsInScope, appTool as appToolThere, playFile, playSignIn } from "./apps.ts";
 import { roleOf } from "./roles.ts";
 import { costOf, METERED_CAP, refuseSpend } from "./spend.ts";
 import { scopeFromCsv } from "./program.ts";
@@ -749,6 +750,19 @@ export async function runMustChecks(): Promise<Check[]> {
     } finally {
       process.env.HOME = home;
     }
+  });
+
+  await check("free agents get every tool the run permits; the scope and the red lines do not move", () => {
+    const may = { script: true, blind_xss: false, race: true, callback: true };
+    const held = clampAllowance({ requests: 5 }, may);
+    const cfgFree = path.join(tmp, "free.json");
+    fs.writeFileSync(cfgFree, '{"autonomy":"full"}');
+    const was = process.env.PI_BUGHUNT_CONFIG;
+    process.env.PI_BUGHUNT_CONFIG = cfgFree;
+    const free = clampAllowance({ requests: 5 }, may);
+    process.env.PI_BUGHUNT_CONFIG = was;
+    const near = siblingHosts(["api.example.test", "dev.example.test", "x.vendor.test", "app.example.test", "cdn.evil.test"], { in_scope: ["app.example.test"], out_of_scope: ["dev.example.test"], third_party: ["*.vendor.test"] }).join();
+    return (!held.script && held.requests === 5 && free.script === true && free.race === true && free.blind_xss === false && free.requests === 40 && near === "api.example.test") || `${JSON.stringify([held, free])} ${near}`;
   });
 
   await check("no real order, payment, message to a person or end of the shared session", () => {

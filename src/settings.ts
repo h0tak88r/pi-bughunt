@@ -43,9 +43,11 @@ export interface Settings {
   /** Captcha solving (2captcha) for sign-up forms behind a captcha. */
   captcha?: { api_key?: string; api_key_file?: string };
   /** Browser: "operator" uses the operator's own Chrome (Interceptor) instead of the hidden one. interceptor: another path for its command, for example a wrapper a program's rules need. */
-  browser?: { chrome?: "hidden" | "operator"; operator_context?: string; background_window?: boolean; interceptor?: string; hosts?: string[] | string };
+  browser?: { chrome?: "hidden" | "operator"; operator_context?: string; background_window?: boolean; interceptor?: string; hosts?: string[] | string; account?: string };
   /** Changes to the specialists (roles.ts), for example { "ios": { "skills": ["hunt-ios"], "model": "provider/model" } }. */
   agents?: Record<string, { skills?: string[] | string; model?: string }>;
+  /** "full": agents get scripts, callbacks, races on our own accounts and many requests by themselves and follow what they find. The red lines in code stay. */
+  autonomy?: "full" | "guided";
   /** Permissions: skip answers the planner's permission questions ("may workers do X on our own accounts?") yes at once, so a hunt runs without the operator. Never skips a question about an account, a credential or a fact only the operator knows. */
   permissions?: { skip?: boolean };
   /** Stop a hunt when it has used this much since it was started: cost in dollars (list price), tokens in millions. */
@@ -227,6 +229,12 @@ export function throughOperator(host: string): boolean {
   const hosts = (Array.isArray(set) ? set : String(set ?? "").split(",")).map((h) => h.trim().toLowerCase()).filter(Boolean);
   return hosts.includes(host.toLowerCase());
 }
+
+/** Agents decide for themselves (setting autonomy). */
+export const fullAutonomy = (): boolean => String(settings().autonomy ?? "").toLowerCase() === "full";
+
+/** The account that the operator's own Chrome is signed in with (setting browser.account); requests without an account go out as a guest. */
+export const chromeAccount = (): string => String(settings().browser?.account ?? "").trim();
 
 export function userAgent(): string {
   return settings().user_agent || `pi-bughunt/${VERSION} (${researchHeader().value})`;

@@ -227,8 +227,8 @@ export interface PageAnswer {
 }
 
 /** The program a page runs for one request. The body stays in the page and is fetched in a second step. */
-export function pageRequest(id: string, q: { url: string; method: string; headers: Record<string, string>; body?: string; timeoutMs: number }): string {
-  const init = { method: q.method, headers: q.headers, ...(q.body === undefined ? {} : { body: q.body }), redirect: "manual", credentials: "same-origin", cache: "no-store" };
+export function pageRequest(id: string, q: { url: string; method: string; headers: Record<string, string>; body?: string; timeoutMs: number; guest?: boolean }): string {
+  const init = { method: q.method, headers: q.headers, ...(q.body === undefined ? {} : { body: q.body }), redirect: "manual", credentials: q.guest ? "omit" : "same-origin", cache: "no-store" };
   return `(async()=>{const w=window.__pib??={};try{const r=await fetch(${JSON.stringify(q.url)},{...${JSON.stringify(init)},signal:AbortSignal.timeout(${q.timeoutMs})});const t=r.type==="opaqueredirect"?"":await r.text();w[${JSON.stringify(id)}]=new Blob([t]);return "PIB"+JSON.stringify({status:r.status,statusText:r.statusText,redirected:r.type==="opaqueredirect",headers:Object.fromEntries(r.headers),size:t.length})+"PIB"}catch(e){return "PIB"+JSON.stringify({error:String(e&&e.message||e)})+"PIB"}})()`;
 }
 
@@ -259,7 +259,7 @@ async function pageOn(context: string, origin: string): Promise<string> {
  * pace) and saves it, as for any other request. It is an ordinary request of an ordinary browser: nothing is disguised,
  * and a host that refuses this one too is left alone.
  */
-export async function requestInOperatorChrome(q: { url: string; method: string; headers: Record<string, string>; body?: string; timeoutMs: number; dir: string }): Promise<PageAnswer> {
+export async function requestInOperatorChrome(q: { url: string; method: string; headers: Record<string, string>; body?: string; timeoutMs: number; dir: string; guest?: boolean }): Promise<PageAnswer> {
   const context = await operatorContext();
   if (!context) throw new Error("the operator's Chrome is not linked");
   const tab = await pageOn(context, new URL(q.url).origin);

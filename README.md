@@ -180,10 +180,16 @@ The sandbox is `sandbox-exec` on macOS and `bwrap` (bubblewrap) on Linux. Withou
 - **Dashboard:** `serve` answers only on your own machine, and refuses requests that another web page sends.
 - **Evidence:** answers of the target are saved as they are, so a password or token that the target sends back is in the evidence. Keep that folder private.
 - **Proof:** a finding counts only when the saved requests show it next to a control request. XSS must run in the target's own page.
-- **Money:** the MCP servers are shared by all agents, but a tool that buys something, uses paid credit, solves captchas for money, or has your own browser or desktop in its hands is refused in code until you say yes. You get one question per tool; `yes` allows one call, `yes 3` three. Lookup services with a monthly allowance (Tavily, Shodan) get 60 calls per run. `pi-bughunt spend` shows and changes this. Tools that file reports, send messages or delete things in your name never run.
+- **Money:** the MCP servers are shared by all agents, but a tool that buys something, uses paid credit, solves captchas for money, or has your own browser or desktop in its hands is refused in code until you say yes. You get one question per tool; `yes` allows one call, `yes 3` three. Lookup services with a monthly allowance (Tavily, Shodan) get 300 calls per run. `pi-bughunt spend` shows and changes this. Tools that file reports, send messages or delete things in your name never run.
 - **Known bugs:** the same endpoint with the same kind of bug is marked as a duplicate. A find that only looks like an earlier one, at another address, is announced as a possible duplicate, and you decide: `pi-bughunt dup F5` marks it as the same bug, `dup F5 --not` as a bug of its own.
 
 These rules lower the risk; they do not replace the program's policy. A test can still have side effects, and a model can still be wrong.
+
+## Autonomy
+
+`pi-bughunt config set autonomy full` lets the agents decide for themselves: every check has scripts, callbacks, races on your own accounts and up to 50 requests, follows a sign into another feature or class, and may open every skill. The planner then asks you only for what no program can get. `pi-bughunt scope --siblings on` also takes in hosts that an in-scope app calls below the program's own domains.
+
+What stays in code, whatever the setting: the scope and the hosts a program rules out, no denial of service, no real orders or payments, no messages to people, no data of others beyond one record, no spending and no report without your yes.
 
 ## The agents
 
@@ -298,6 +304,7 @@ With a wildcard DNS record and certificate, `callback.wildcard true` gives every
 | `mcp.files`, `mcp.allow`, `mcp.deny` | extra MCP config files (the defaults are `~/.config/opencode/opencode.json` and `~/.claude.json`) and which servers the `mcp` tool may use; `{file:~/path}` values are read at call time |
 | `captcha.api_key`, `captcha.api_key_file` | the 2captcha key; without them it is read from `TWOCAPTCHA_API_KEY` or `~/.config/opencode/secrets/TWOCAPTCHA_API_KEY` |
 | `browser.hosts` | hosts that refuse programs and that you let the hunt reach through your own Chrome, e.g. `www.example.com,shop.example.com`. Every request to them goes out from a page there, one at a time, with the same checks, pace and evidence. Set the program's header in that Chrome too (`interceptor headers add NAME VALUE --domain HOST`). No accounts, no captchas |
+| `browser.account` | the account of ours that this Chrome is signed in with; requests without an account then go out as a guest |
 | `browser.interceptor` | another path for the `interceptor` command, for example a wrapper that a program's rules need |
 | `browser.chrome`, `browser.operator_context`, `browser.background_window` | `hidden` (default) or `operator` for your own Chrome through Interceptor; the context id to use (default: the first connected one); `false` keeps the tabs in the operator's window instead of moving them to a background one |
 | `autoar.url`, `autoar.token_file` | an [AutoAR](https://github.com/h0tak88r/AutoAR) server for recon data, known bugs and blind XSS |

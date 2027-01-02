@@ -191,7 +191,8 @@ const onOff = (flags: Parsed["flags"], key: string): boolean | undefined => {
 function applyMay(scope: ScopeConfig, flags: Parsed["flags"], signupDefault = false): void {
   const script = onOff(flags, "scripts");
   const blind = onOff(flags, "blind-xss");
-  scope.may = { script: script ?? scope.may?.script ?? true, blind_xss: blind ?? scope.may?.blind_xss ?? false, signup: onOff(flags, "signup") ?? scope.may?.signup ?? signupDefault, race: onOff(flags, "race") ?? scope.may?.race ?? false, callback: onOff(flags, "callback") ?? scope.may?.callback ?? true, real: onOff(flags, "real") ?? scope.may?.real ?? false };
+  const siblings = onOff(flags, "siblings") ?? scope.may?.siblings;
+  scope.may = { ...(siblings === undefined ? {} : { siblings }), script: script ?? scope.may?.script ?? true, blind_xss: blind ?? scope.may?.blind_xss ?? false, signup: onOff(flags, "signup") ?? scope.may?.signup ?? signupDefault, race: onOff(flags, "race") ?? scope.may?.race ?? false, callback: onOff(flags, "callback") ?? scope.may?.callback ?? true, real: onOff(flags, "real") ?? scope.may?.real ?? false };
 }
 
 async function cmdInit(db: DatabaseSync, parsed: Parsed): Promise<void> {
@@ -1556,7 +1557,7 @@ Your decisions
        write to a worker while it works, or to the planner; a check that ended goes on with your message
   answer --auto                    answer every open question that only asks permission (needs the setting permissions.skip)
   scope [--test-hosts a,b] [--accounts FILE] [--scripts on|off] [--blind-xss on|off]
-       [--race on|off] [--callback on|off] [--real on|off]
+       [--race on|off] [--callback on|off] [--real on|off] [--signup on|off] [--siblings on|off]
        hosts that are test systems, our own accounts, and what the planner may hand out
   allow --host HOST --ids 1[,2] [--cell N] --reason "..." | allow | allow rm N
        your yes for up to 3 real records; without it workers use 0, -1 and our own ids

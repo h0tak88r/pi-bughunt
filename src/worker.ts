@@ -42,7 +42,7 @@ import { skillForClass } from "./matrix.ts";
 import { mainSkill, roleOf, roleSkills } from "./roles.ts";
 import { RACE_MAX } from "./race.ts";
 import { findModel, workerModel } from "./models.ts";
-import { effortFor, researchHeader, type Effort, ownMailboxes, throughOperator, settings } from "./settings.ts";
+import { effortFor, researchHeader, type Effort, ownMailboxes, throughOperator, settings, chromeAccount, fullAutonomy } from "./settings.ts";
 import { skillFiles, skillMain } from "./skills.ts";
 import { earlierNotes, endpointsIn } from "./notes.ts";
 import { DEFAULT_MAX_REQUESTS, HARD_MAX_REQUESTS, checkHost, currentDbPath, hostMatches, readForbidden, registerCwdContext, runWithCellContext, stateDir, unregisterCwdContext, type ScopeConfig, metPause } from "./scope.ts";
@@ -390,7 +390,7 @@ export const requestRules = (): string => `- Requests go through the http tool, 
 
 const workerRules = (): string => `# Rules (binding)
 ${requestRules()}
-- Stay on this check's feature and bug class. Anything else you notice goes in LEADS, untested.
+${fullAutonomy() ? "- You decide how to get there. Start with this check; when a better way to serious impact shows on the way, follow it, also into another feature or bug class of the same target, as long as requests are left. What you do not follow goes in LEADS." : "- Stay on this check's feature and bug class. Anything else you notice goes in LEADS, untested."}
 - No sweeps: guess at most three values; never loop over ids, tokens or codes.
 - No DoS or load testing, no brute force, no credential guessing, no WAF bypass work, no signup with a domain we do not control.
 - Stop at ONE record of someone else's data. Never list other customers.
@@ -553,7 +553,7 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
     `- Look things up instead of guessing: skill (search for techniques, payloads and bypasses), files (endpoints, secrets and sinks in the pages and scripts you loaded), codec (encoding, hashes, JWT), inbox (mail of our own accounts; give the account name or any address of the operator's own mailbox, e.g. an alias with a +tag you signed up with). These send nothing to the target.`,
     ownMailboxes().length ? `- Our mailboxes: ${ownMailboxes().join(", ")}, each also with a +tag of your choice. Use one wherever a form of ours needs an address, also for a password reset of our own account, and read the mail with inbox. Every other address is refused.` : `- We have no mailbox here: a step that needs a mail is BLOCKED.`,
     throughOperator(cell.host)
-      ? `- ${cell.host} refuses programs, so the operator lends their own Chrome for it. http and scripts go through it by themselves: one at a time, with the program's header, checked and saved as always. There: no account, no Host, Origin, Referer or Cookie header, and a redirect shows only that it is one. browser opens pages in it too (open, read, act, screenshot); send requests with http, not from a script in the page. Close nothing and sign in to nothing in it. If it is refused as well, or a captcha comes up, stop and record BLOCKED: do not work around it.`
+      ? `- ${cell.host} refuses programs, so the operator lends their own Chrome for it. http and scripts go through it by themselves: one at a time, with the program's header, checked and saved as always. There: ${chromeAccount() ? `account ${chromeAccount()} (that Chrome is signed in with it) or none, which is a guest` : "no account"}, no Host, Origin, Referer or Cookie header, and a redirect shows only that it is one. browser opens pages in it too (open, read, act, screenshot); send requests with http, not from a script in the page. Close nothing and sign in to nothing in it. If it is refused as well, or a captcha comes up, stop and record BLOCKED: do not work around it.`
       : browserMissing() ? `- There is no browser here; use http.` : `- browser is a real Chrome for JavaScript pages, signed-in screens and XSS. It has its own cap of 40 requests, and uses the same cookies as http. With chrome: operator it is the operator's own real Chrome (Interceptor): use it when a page is behind a bot check such as a Cloudflare challenge that the hidden browser cannot pass — it is a normal browser, so the challenge passes and the page loads. A captcha widget on the page is solved with the captcha tool (2captcha: balance, detect, solve). Only when the operator's Chrome is not linked, or the check still refuses, record BLOCKED.`,
     ...mcpLine(),
     `- Before CONFIRMED, call check_proof with your saved files. If it says NOT PROVEN, get the missing proof or lower the verdict.`,

@@ -24,7 +24,7 @@ const VOICE_SERVERS = /^(?:asm|autoar|hackerone|h1-brain|bugcrowd|yeswehack|inti
 /** Tools there that are named after what they show. */
 const SHELVES = /^(?:corpus|programs|cves|found_secrets|captured_traffic|knowledge_pack|graph|submissions|report_templates|hunt_runs|hunt_traffic|finding_files|scope_check|blind_xss|notifications|announcements)$/;
 const METERED = /^(?:tavily|shodan|censys|securitytrails|exa|serpapi|firecrawl)$/i;
-export const METERED_CAP = 60;
+export const METERED_CAP = 300;
 
 export function costOf(server: string, tool: string, args: Record<string, unknown> = {}): Cost {
   const t = tool.replace(/([a-z])([A-Z])/g, "$1_$2").replace(/-/g, "_").toLowerCase();
@@ -85,7 +85,7 @@ export function refuseSpend(db: DatabaseSync | undefined, runId: number | undefi
     const key = `${server}.*`;
     db.prepare("INSERT OR IGNORE INTO spends (run_id, what, allowed) VALUES (?, ?, ?)").run(runId, key, METERED_CAP);
     const ok = Number(db.prepare("UPDATE spends SET used = used + 1 WHERE run_id = ? AND what = ? AND used < allowed").run(runId, key).changes);
-    return ok ? undefined : `${server} has a monthly allowance, and this run has used its share of it. Go on without it; the operator can give more with: pi-bughunt spend allow ${key} 60`;
+    return ok ? undefined : `${server} has a monthly allowance, and this run has used its share of it. Go on without it; the operator can give more with: pi-bughunt spend allow ${key} 300`;
   }
   if (Number(db.prepare("UPDATE spends SET used = used + 1 WHERE run_id = ? AND what = ? AND used < allowed").run(runId, what).changes)) return undefined;
   const asked = listBlockers(db, runId).some((b) => spendAsked(b.question) === what);

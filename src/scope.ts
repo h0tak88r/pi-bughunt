@@ -90,6 +90,8 @@ export interface ScopeConfig {
     signup?: boolean;
     race?: boolean;
     callback?: boolean;
+    /** Hosts that an app in scope calls, below the program's own domains, count as in scope too. */
+    siblings?: boolean;
     /** Real orders, payments and messages to people. Off unless the operator turns it on. */
     real?: boolean;
   };

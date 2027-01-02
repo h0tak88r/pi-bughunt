@@ -2,9 +2,9 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { insertCells, type RunRow } from "./ledger.ts";
-import { addAppRoutes } from "./routes.ts";
-import { stateDir, type ScopeConfig } from "./scope.ts";
+import { insertCells, setRunScope, upsertHost, type RunRow } from "./ledger.ts";
+import { addAppRoutes, routesInApp } from "./routes.ts";
+import { checkHost, stateDir, type ScopeConfig } from "./scope.ts";
 
 /**
  * Apps in the scope. They are found in the program's scope, fetched with the tools on this machine (adb, apkeep,
@@ -323,6 +323,14 @@ const FIRST: Record<Platform, Array<[string, string, string]>> = {
   ],
 };
 
+/** Hosts an app calls that lie below a domain of the scope: the program's own, never one it rules out or a vendor's. */
+export function siblingHosts(named: string[], scope: ScopeConfig): string[] {
+  const base = (h: string): string => h.replace(/^\*\./, "").split(".").slice(/\.(?:co|com|org|net|gov|ac)\.[a-z]{2}$/.test(h) ? -3 : -2).join(".");
+  const ours = new Set(scope.in_scope.map(base));
+  const out = (h: string): boolean => [...(scope.out_of_scope ?? []), ...(scope.third_party ?? [])].some((r) => (r.startsWith("*.") ? h === r.slice(2) || h.endsWith(r.slice(1)) : h === r));
+  return [...new Set(named.map((h) => h.toLowerCase()))].filter((h) => ours.has(base(h)) && !out(h) && !checkHost(h, scope).allowed).slice(0, 20);
+}
+
 export interface AppResult {
   app: ScopeApp;
   ready: boolean;
@@ -365,7 +373,19 @@ export async function prepareApps(db: DatabaseSync, r: RunRow, scope: ScopeConfi
     }
     let routes = 0;
     try {
-      if (info.file && a.platform !== "desktop") routes = addAppRoutes(db, r, scope, info.file).length;
+      if (info.file && a.platform !== "desktop") {
+        const more = scope.may?.siblings === true ? siblingHosts(routesInApp(info.file).hosts, scope) : [];
+        if (more.length) {
+          scope.in_scope = [...scope.in_scope, ...more];
+          const kept = JSON.parse(r.scope_json || "{}") as ScopeConfig;
+          kept.in_scope = [...new Set([...(kept.in_scope ?? []), ...more])];
+          r.scope_json = JSON.stringify(kept);
+          setRunScope(db, r.id, r.scope_json);
+          for (const h of more) upsertHost(db, r.id, { host: h, notes: `named in ${appHost(a)}`, status: "live" });
+          log(`app ${appHost(a)}: its hosts below the program's own domains are in scope now (you allowed that): ${more.join(", ")}`);
+        }
+        routes = addAppRoutes(db, r, scope, info.file).length;
+      }
     } catch {
       /* the routes are an extra */
     }
