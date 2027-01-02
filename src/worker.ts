@@ -37,10 +37,12 @@ import { accountsForHost, loadAccounts, ownValues, sessionFor } from "./accounts
 import { knownLines } from "./known.ts";
 import { browserMissing, closeBrowsers } from "./browser.ts";
 import { maskString } from "./mask.ts";
+import { appInfo, appOf, readyApps } from "./apps.ts";
 import { skillForClass } from "./matrix.ts";
+import { mainSkill, roleOf, roleSkills } from "./roles.ts";
 import { RACE_MAX } from "./race.ts";
 import { findModel, workerModel } from "./models.ts";
-import { effortFor, researchHeader, type Effort, ownMailboxes, throughOperator } from "./settings.ts";
+import { effortFor, researchHeader, type Effort, ownMailboxes, throughOperator, settings } from "./settings.ts";
 import { skillFiles, skillMain } from "./skills.ts";
 import { earlierNotes, endpointsIn } from "./notes.ts";
 import { DEFAULT_MAX_REQUESTS, HARD_MAX_REQUESTS, checkHost, currentDbPath, hostMatches, readForbidden, registerCwdContext, runWithCellContext, stateDir, unregisterCwdContext, type ScopeConfig, metPause } from "./scope.ts";
@@ -68,6 +70,7 @@ export function cellScope(db: DatabaseSync, run: RunRow, scope: ScopeConfig, cel
       .map((a) => ({ host: a.host, ids: JSON.parse(a.ids) as string[] })),
     forbidden: listForbidden(db, run.id).map(({ host, path, method }) => ({ host, path, method })),
     host: cell.host,
+    role: roleOf(cell)?.id,
     may: { real: scope.may?.real === true },
     allow: allowanceOf(cell),
     max_requests: requestsFor(scope, cell),
@@ -97,7 +100,12 @@ export function doingLine(tool: string, args: Record<string, unknown> | undefine
   return `${tool} ${what}`.replace(/\s+/g, " ").trim();
 }
 
+/** A model of its own for a specialist (setting agents.<id>.model). */
+const roleModel = (cell: CellRow): string | undefined => settings().agents?.[roleOf(cell)?.id ?? ""]?.model || undefined;
+
 export interface PiRunOptions {
+  /** Another model than the workers' own. */
+  model?: string;
   cwd: string;
   prompt: string;
   timeoutMs?: number;
@@ -160,7 +168,7 @@ export async function runPiSession(opts: PiRunOptions): Promise<PiRunResult> {
   const cwd = path.resolve(opts.cwd);
   fs.mkdirSync(cwd, { recursive: true });
   const modelRuntime = await ModelRuntime.create();
-  const name = workerModel();
+  const name = opts.model || workerModel();
   const model = name ? findModel(modelRuntime, name) : undefined;
 
   const loader = new DefaultResourceLoader({
@@ -473,7 +481,9 @@ export function accountLines(scope: ScopeConfig, host: string): string[] {
 }
 
 export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeConfig, cell: CellRow, briefText: string): string {
-  const skillName = skillForClass(cell.cls);
+  const role = roleOf(cell);
+  const app = appOf(cell.host);
+  const skillName = mainSkill(role, skillForClass(cell.cls));
   const skillText = skillName ? skillMain(skillName) : undefined;
   const skill = skillName && skillText ? { name: skillName, text: skillText } : null;
   const allow = allowanceOf(cell);
@@ -486,11 +496,26 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
   lines.push(briefText.slice(0, 20_000).trim());
   lines.push(``, workerRules());
   lines.push(...decidedLines(db, run, cell));
+  if (role) {
+    lines.push(``, `# Who you are`, `You are the ${role.name} of this team. ${role.how}`);
+    const more = roleSkills(role).filter((n) => n !== skillName);
+    if (more.length) lines.push(`Your other skills, open them with the skill tool when the check needs them: ${more.join(", ")}.`);
+  }
   lines.push(``, `# Your cell`);
   lines.push(`Host: ${cell.host}`);
   lines.push(`Feature: ${cell.feature}`);
   lines.push(`Bug class: ${cell.cls}`);
   lines.push(`Hypothesis / first step: ${cell.hint ?? "(none given; derive it from the brief and feature)"}`);
+  if (app) {
+    const info = appInfo(run.id, app);
+    lines.push(
+      `This is an app, not a web host. It lies unpacked on this machine${info ? ` (version ${info.version ?? "?"}, from ${info.from})` : ""}: read it with the app tool (overview, secrets, list, grep, read). That costs no request.`,
+      ...(info?.notes ?? []).map((n) => `- ${n}`),
+      `- Requests go only to the hosts in scope: ${(scope.in_scope ?? []).join(", ")}. Hosts the app names that are not in this list are not tested: put them in LEADS with what the app uses them for.`,
+      `- CONFIRMED needs more than code: an in-scope host that answered, saved as evidence. Something you can only show in the code is PARTIAL: give the file, the line and the path from the input to the effect, so that it can be tried on a device.`,
+      `- The app is never run, changed or signed again here.`,
+    );
+  } else if (readyApps(run.id).length) lines.push(`The program's apps lie unpacked here: ${readyApps(run.id).map((i) => `${i.platform}:${i.id}`).join(", ")}. The app tool shows how they call this host (routes, headers, fields).`);
   const accounts = accountLines(scope, cell.host);
   lines.push(...accounts);
   if (cell.tries) {
@@ -677,7 +702,8 @@ export async function runCellWorker(ctx: RunCellContext, cell: CellRow): Promise
           sessionDir,
           resume,
           thinkingLevel: ctx.promptOverride ? "off" : effortFor(allowanceOf(cell).script ? "script_worker" : "worker"),
-          tools: ctx.promptOverride ? undefined : ctx.job ? ctx.job.tools : ["read", "http", "scope_check", "save_evidence", "record_cell", "check_proof", ...POWER_TOOLS, ...allowedTools(cell)],
+          tools: ctx.promptOverride ? undefined : ctx.job ? ctx.job.tools : ["read", "http", "scope_check", "save_evidence", "record_cell", "check_proof", ...POWER_TOOLS, ...(readyApps(run.id).length ? ["app"] : []), ...allowedTools(cell)],
+          model: roleModel(cell),
           onEvent: (e) => {
             if (e.type !== "tool_execution_start") return;
             const t = e as unknown as { toolName?: string; args?: Record<string, unknown> };

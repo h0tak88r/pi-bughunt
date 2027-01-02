@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { NOT_A_HOST, scopeFromBrief, withThirdParty } from "./brief.ts";
+import { appFromAsset, appHost } from "./apps.ts";
 import type { ScopeConfig } from "./scope.ts";
 import { expandHome } from "./settings.ts";
 
@@ -90,6 +91,11 @@ export function scopeFromCsv(file: string): ProgramScope {
     const web = WEB.test(at(type));
     const rules = web ? name.split(/[\s,]+/).filter(Boolean).map((x) => [x, hostRule(x)] as const) : [];
     out.notes.push(`- ${isOut ? "OUT OF SCOPE: " : ""}${name.slice(0, 200)}${at(type) ? ` (${at(type)})` : ""}${!isOut && NO.test(at(bounty)) ? ", no bounty" : ""}${at(note) ? `: ${at(note).replace(/\s+/g, " ").slice(0, 400)}` : ""}`);
+    const app = appFromAsset(name, at(type));
+    if (app) {
+      if (!isOut && !(out.scope.apps ??= []).some((a) => appHost(a) === appHost(app))) out.scope.apps.push({ ...app, ...(at(note) ? { note: at(note).replace(/\s+/g, " ").slice(0, 300) } : {}) });
+      continue;
+    }
     if (!web) {
       if (!isOut) other.push(name.slice(0, 80));
       continue;
@@ -103,7 +109,7 @@ export function scopeFromCsv(file: string): ProgramScope {
       }
     }
   }
-  if (other.length) out.warnings.push(`not a web host, so the workers do not test it: ${other.join(", ")}`);
+  if (other.length) out.warnings.push(`neither a web host nor an app this tool can fetch, so nobody tests it: ${other.join(", ")}`);
   out.scope.in_scope = [...new Set(out.scope.in_scope)];
   out.scope.out_of_scope = [...new Set(out.scope.out_of_scope)];
   return out;

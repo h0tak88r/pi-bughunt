@@ -180,9 +180,33 @@ The sandbox is `sandbox-exec` on macOS and `bwrap` (bubblewrap) on Linux. Withou
 - **Dashboard:** `serve` answers only on your own machine, and refuses requests that another web page sends.
 - **Evidence:** answers of the target are saved as they are, so a password or token that the target sends back is in the evidence. Keep that folder private.
 - **Proof:** a finding counts only when the saved requests show it next to a control request. XSS must run in the target's own page.
+- **Money:** the MCP servers are shared by all agents, but a tool that buys something, uses paid credit, solves captchas for money, or has your own browser or desktop in its hands is refused in code until you say yes. You get one question per tool; `yes` allows one call, `yes 3` three. Lookup services with a monthly allowance (Tavily, Shodan) get 60 calls per run. `pi-bughunt spend` shows and changes this. Tools that file reports, send messages or delete things in your name never run.
 - **Known bugs:** the same endpoint with the same kind of bug is marked as a duplicate. A find that only looks like an earlier one, at another address, is announced as a possible duplicate, and you decide: `pi-bughunt dup F5` marks it as the same bug, `dup F5 --not` as a bug of its own.
 
 These rules lower the risk; they do not replace the program's policy. A test can still have side effects, and a model can still be wrong.
+
+## The agents
+
+The planner names one specialist for every check, by the target and by what the check really is. Each has its own skills and way of working; rules, tools and MCP servers are the same for all. `pi-bughunt agents` lists them with their skills.
+
+| Agent | Takes |
+|---|---|
+| Android, iOS, Desktop | apps in scope: links, exported parts, web views, keys, updaters |
+| Client-Side and Injections | XSS, DOM, SQL, templates, web cache |
+| Authorization | IDOR, BOLA, BFLA, tenants |
+| Authentication | sign-in, tokens, OAuth, SAML, account takeover |
+| Business Logic | prices, limits, steps, races |
+| Server and Cloud | SSRF, uploads, XXE, buckets |
+| API | GraphQL, REST, hidden fields |
+| AI | chatbots and agents of the target |
+
+Change one with `pi-bughunt config set agents.ios.skills hunt-ios,test-mobile`, or give it a model of its own with `agents.ios.model`.
+
+## Apps in scope
+
+When the scope names mobile or desktop apps, a hunt fetches and unpacks them by itself while the first checks run, and queues first looks for their specialists. Android comes from a connected phone or emulator, else through `apkeep` (Google Play when apkeep is signed in there, else a mirror; package name and signature are checked). iPhone apps come through `ipatool` when it is signed in, free apps only. Desktop programs have no store: put the installer into a folder `apps` next to the policy file. What cannot be fetched becomes one question to you. `pi-bughunt apps` shows them, `apps fetch --again` tries again.
+
+Needed: `brew install apkeep ipatool jadx`, and the Android build-tools for the signature. Apps are only read, never run. The code of an App Store download is encrypted, so an iPhone app shows its settings, scripts and links but not its program code. A bug seen only in code is a lead, not a finding, until something shows that it works.
 
 ## Your accounts
 

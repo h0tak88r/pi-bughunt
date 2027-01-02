@@ -14,6 +14,9 @@ import { settings, throughOperator } from "../src/settings.ts";
 import { blindMissing, blindPayload, blindReports } from "../src/blind.ts";
 import { codec, type CodecAction } from "../src/codec.ts";
 import { readInbox } from "../src/inbox.ts";
+import { appOf, appOverview, appSecrets, grepApp, listApp, readApp, readyApps } from "../src/apps.ts";
+import { mainSkill, ROLE_BY_ID, roleSkills } from "../src/roles.ts";
+import { refuseSpend } from "../src/spend.ts";
 import { listBlind, openDb, updateBlind } from "../src/ledger.ts";
 import { endpointsInFiles, grepFiles, interestingIn, pageFiles } from "../src/pagefiles.ts";
 import { checkUrl, currentCheckId, currentDbPath, evidenceDirFor, loadScope, withCwdCellContext } from "../src/scope.ts";
@@ -243,6 +246,11 @@ export default function powerTools(pi: ExtensionAPI) {
         }
         const scope = loadScope();
         if (!scope) return no("BLOCKED by scope-guard: no scope");
+        if (params.action === "solve") {
+          const s = loadScope();
+          const dear = refuseSpend(s?.run_id ? openDb(currentDbPath()) : undefined, s?.run_id, "2captcha", "solve");
+          if (dear) return no(`REFUSED: ${dear}`);
+        }
         if (realOnly(params.url) || (!params.url && lastReal.get(ctx?.cwd ?? ""))) return no("No captcha is solved on a host that is reached through the operator's own Chrome. Record the step as BLOCKED and name the page: the operator decides.");
         const which = params.chrome ?? settings().browser?.chrome ?? "hidden";
         if (which === "operator") {
@@ -414,6 +422,40 @@ export default function powerTools(pi: ExtensionAPI) {
   });
 
   pi.registerTool({
+    name: "app",
+    label: "Apps in scope",
+    description:
+      "Local only: read the unpacked mobile and desktop apps of this program. Actions: overview (manifest or Info.plist, exported parts, deep links, entitlements); secrets (keys and tokens in the code); list {path?}; grep {pattern, path?}; read {path, offset?}. Without app: the app of this check, or the only one.",
+    promptSnippet: "Read the unpacked apps in scope: overview, secrets, list, grep, read (no requests)",
+    parameters: Type.Object({
+      action: literals(["overview", "secrets", "list", "grep", "read"]),
+      app: Type.Optional(Type.String({ description: "e.g. android:com.example.app" })),
+      path: Type.Optional(Type.String()),
+      pattern: Type.Optional(Type.String({ description: "grep: a regular expression, case is ignored" })),
+      offset: Type.Optional(Type.Number()),
+    }),
+    async execute(_id, params, _signal, _update, ctx) {
+      return withCwdCellContext(ctx?.cwd, async () => {
+        try {
+          const scope = loadScope();
+          if (!scope?.run_id) return no("no run");
+          const ready = readyApps(scope.run_id).map((i) => `${i.platform}:${i.id}`);
+          const name = params.app || (appOf(scope.host ?? "") ? scope.host! : ready.length === 1 ? ready[0] : "");
+          if (!ready.includes(name)) return no(`name the app; there are: ${ready.join(", ") || "none"}`);
+          const a = appOf(name)!;
+          if (params.action === "overview") return ok(appOverview(scope.run_id, a));
+          if (params.action === "secrets") return ok(appSecrets(scope.run_id, a).join("\n") || "no hit");
+          if (params.action === "list") return ok(listApp(scope.run_id, a, params.path).join("\n"));
+          if (params.action === "read") return params.path ? ok(readApp(scope.run_id, a, params.path, Number(params.offset ?? 0))) : no("path is missing");
+          return params.pattern ? ok(grepApp(scope.run_id, a, params.pattern, params.path).join("\n") || "no hit") : no("pattern is missing");
+        } catch (e) {
+          return no(e instanceof Error ? e.message : String(e));
+        }
+      });
+    },
+  });
+
+  pi.registerTool({
     name: "files",
     label: "Loaded pages and scripts",
     description:
@@ -450,11 +492,15 @@ export default function powerTools(pi: ExtensionAPI) {
       section: Type.Optional(Type.String()),
       offset: Type.Optional(Type.Number()),
     }),
-    async execute(_id, params) {
+    async execute(_id, params, _signal, _update, ctx) {
       try {
-        if (params.action === "list") return ok(params.name ? skillFiles(params.name).join("\n") || "only SKILL.md" : skillNames().map((n) => `${n}: ${skillFiles(n).length} more files`).join("\n"));
+        // Each specialist has its own skills (roles.ts); without one, all of them.
+        const role = ROLE_BY_ID.get(String(withCwdCellContext(ctx?.cwd, () => loadScope()?.role) ?? ""));
+        const mine = role ? [...new Set([...roleSkills(role), ...[mainSkill(role, undefined)].filter((x): x is string => Boolean(x))])] : undefined;
+        if (mine && params.name && !mine.includes(params.name)) return no(`${params.name} belongs to another specialist. Yours: ${mine.join(", ")}`);
+        if (params.action === "list") return ok(params.name ? skillFiles(params.name).join("\n") || "only SKILL.md" : (mine ?? skillNames()).map((n) => `${n}: ${skillFiles(n).length} more files`).join("\n"));
         if (params.action === "read") return ok(readSkill(String(params.name ?? ""), params.file, params.section, Number(params.offset ?? 0)));
-        const hits = searchSkills(String(params.query ?? ""), params.name);
+        const hits = searchSkills(String(params.query ?? ""), params.name, 6, mine);
         return ok(hits.map((h) => `## ${h.skill} / ${h.file} / ${h.title}\n${h.text.trim().slice(0, 1800)}`).join("\n\n") || "no hit");
       } catch (e) {
         return no(e instanceof Error ? e.message : String(e));

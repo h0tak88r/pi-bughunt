@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { banText, readRulings, type Ban, type Rulings } from "./rulings.ts";
 import { dbPath, hostMatches, normalizeHost, type Allowance } from "./scope.ts";
 import { matchDupRule, reconcileDuplicates } from "./dedup.ts";
+import { spendAsked, takeSpendAnswer } from "./spend.ts";
 
 export type CellState = "queued" | "running" | "done" | "failed" | "dup" | "parked";
 export type CellVerdict = "confirmed" | "not_confirmed" | "blocked" | "partial";
@@ -78,6 +79,8 @@ export interface CellRow {
   stop?: "timeout" | "paused" | null;
   started_at: string | null;
   ended_at: string | null;
+  /** The specialist the planner named (roles.ts); empty: the class decides. */
+  role?: string | null;
 }
 
 export interface FindingRow {
@@ -270,7 +273,7 @@ export function openDb(file: string = dbPath()): DatabaseSync {
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec(SCHEMA);
   const have = new Set((db.prepare("PRAGMA table_info(cells)").all() as Array<{ name: string }>).map((c) => c.name));
-  for (const [name, type] of [["note", "TEXT"], ["need", "TEXT"], ["allow", "TEXT"], ["doing", "TEXT"], ["tries", "INTEGER DEFAULT 0"], ["summary", "TEXT"], ["severity", "TEXT"], ["leads", "TEXT"], ["stop", "TEXT"]]) {
+  for (const [name, type] of [["note", "TEXT"], ["need", "TEXT"], ["allow", "TEXT"], ["doing", "TEXT"], ["tries", "INTEGER DEFAULT 0"], ["summary", "TEXT"], ["severity", "TEXT"], ["leads", "TEXT"], ["stop", "TEXT"], ["role", "TEXT"]]) {
     if (!have.has(name)) db.exec(`ALTER TABLE cells ADD COLUMN ${name} ${type}`);
   }
   const cols = new Set((db.prepare("PRAGMA table_info(features)").all() as Array<{ name: string }>).map((c) => c.name));
@@ -467,7 +470,7 @@ function cellClasses(db: DatabaseSync, runId: number): string[] {
   return [...KNOWN_CLASSES, ...(db.prepare("SELECT DISTINCT cls FROM cells WHERE run_id = ? AND cls <> 'signup'").all(runId) as Array<{ cls: string }>).map((c) => c.cls)];
 }
 /** The ids of BUG_CLASSES in matrix.ts, which imports this file; a selftest keeps the two the same. */
-export const KNOWN_CLASSES = ["idor", "bfla", "auth-bypass", "ato", "business-logic", "race-condition", "ssrf", "sqli", "xss", "file-upload", "oauth", "jwt", "saml", "graphql", "web-cache", "http-smuggling", "ssti", "cloud-misconfig", "mobile-app", "llm-ai"];
+export const KNOWN_CLASSES = ["idor", "bfla", "auth-bypass", "ato", "business-logic", "race-condition", "ssrf", "sqli", "xss", "file-upload", "oauth", "jwt", "saml", "graphql", "web-cache", "http-smuggling", "ssti", "cloud-misconfig", "mobile-app", "desktop-app", "llm-ai"];
 
 const SEVERITY = ["critical", "high", "medium", "low"];
 
@@ -501,6 +504,10 @@ export function listCells(db: DatabaseSync, runId: number, state?: CellState): C
 
 export function getCell(db: DatabaseSync, id: number): CellRow | undefined {
   return db.prepare("SELECT * FROM cells WHERE id = ?").get(id) as CellRow | undefined;
+}
+
+export function setRole(db: DatabaseSync, id: number, role: string | null): void {
+  db.prepare("UPDATE cells SET role = ? WHERE id = ?").run(role, id);
 }
 
 export function setNeed(db: DatabaseSync, id: number, need: string): void {
@@ -766,7 +773,9 @@ export function getBlocker(db: DatabaseSync, id: number): BlockerRow | undefined
 export function answerBlocker(db: DatabaseSync, id: number, answer: string): boolean {
   const res = db.prepare("UPDATE blockers SET status = 'answered', answer = ? WHERE id = ?").run(String(answer ?? ""), id);
   const row = Number(res.changes) > 0 ? getBlocker(db, id) : undefined;
-  if (row) forbidFromAnswer(db, row);
+  // A yes to a question about money opens that one tool; such an answer is no rule about addresses.
+  if (row && spendAsked(row.question)) takeSpendAnswer(db, row.run_id, row.question, answer);
+  else if (row) forbidFromAnswer(db, row);
   return Boolean(row);
 }
 

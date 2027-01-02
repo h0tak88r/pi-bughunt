@@ -28,8 +28,8 @@ const LAUNCHER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 const IN_CHAT = process.env.PI_BUGHUNT_CHAT === "1";
 /** These take minutes and run on their own; the rest answers at once. */
 const LONG = new Set(["hunt", "run", "recon", "plan", "practice", "dream"]);
-const READS = new Set(["chat", "status", "dup", "blind", "help", "stop", "leads", "questions", "usage"]);
-const ASKS = new Set(["hunt", "run", "recon", "init", "scope", "allow", "forbid", "answer", "say", "park", "dig", "report", "traffic", "practice", "plan", "dream", "sync"]);
+const READS = new Set(["chat", "status", "agents", "dup", "blind", "help", "stop", "leads", "questions", "usage"]);
+const ASKS = new Set(["hunt", "run", "recon", "init", "scope", "allow", "forbid", "answer", "say", "park", "dig", "report", "traffic", "practice", "plan", "dream", "sync", "apps"]);
 
 interface View {
   run: RunRow;

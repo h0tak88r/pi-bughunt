@@ -36,6 +36,7 @@ export const BUG_CLASSES: BugClass[] = [
   { id: "ssti", name: "SSTI", skill: "hunt-ssti", weight: 76 },
   { id: "cloud-misconfig", name: "cloud/infra misconfig", skill: "hunt-cloud-misconfig", weight: 90 },
   { id: "mobile-app", name: "mobile app", skill: "hunt-android", weight: 68 },
+  { id: "desktop-app", name: "desktop program", skill: "hunt-thick-client", weight: 66 },
   { id: "llm-ai", name: "LLM/AI", skill: "hunt-llm-ai", weight: 62 },
 ];
 

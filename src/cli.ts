@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import {
+import { addBlocker,
   digDeeper,
   openLeads,
   setOutcome,
@@ -86,6 +86,9 @@ import { emptyTrash, exportRun, findTrash, importRun, KEEP_DAYS, listTrash, rest
 import { BROKE, checkHunts, installWatchdog, logLines, removeWatchdog, ROUNDS_USED, watchdogStatus } from "./watchdog.ts";
 import { listKnown, matchKnown, saveKnown } from "./known.ts";
 import { endpointsOf } from "./notes.ts";
+import { appHost, appsInScope, appInfo, prepareApps } from "./apps.ts";
+import { ROLES, roleOf, roleSkills } from "./roles.ts";
+import { allowSpend, costOf, forbidSpend, listSpends, METERED_CAP } from "./spend.ts";
 import { addAccountHosts, dropSilentHosts, parkHopeless } from "./preflight.ts";
 import { runSignup, SIGNUP, signupMissing, useRunAccounts } from "./signup.ts";
 import { runPractice } from "./practice.ts";
@@ -230,6 +233,7 @@ async function cmdInit(db: DatabaseSync, parsed: Parsed): Promise<void> {
   console.log(`  policy: ${run.brief_path || "(none: the team knows only the scope)"}`);
   console.log(`  in scope: ${scope.in_scope.join(", ")}`);
   console.log(`  out of scope: ${(scope.out_of_scope ?? []).join(", ") || "(nothing named)"}`);
+  if (scope.apps?.length) console.log(`  apps, fetched when the hunt starts: ${scope.apps.map(appHost).join(", ")}`);
   console.log(`  third party, never tested: ${(scope.third_party ?? []).join(", ") || "(none)"}`);
   for (const w of given_scope?.warnings ?? []) console.log(`  NOTE: ${w}`);
   printSafety(scope, run);
@@ -288,6 +292,59 @@ function cmdAllow(db: DatabaseSync, parsed: Parsed): void {
   const rows = listApprovals(db, run.id);
   console.log(`APPROVED IDS (${rows.length})`);
   for (const r of rows) console.log(`  #${r.id} ${r.host} ids=${(JSON.parse(r.ids) as string[]).join(",")} cell=${r.cell_id ?? "all"} — ${r.reason ?? ""}`);
+}
+
+/** Apps in scope: what is here, and fetching what is not. */
+async function cmdApps(db: DatabaseSync, parsed: Parsed): Promise<void> {
+  const run = resolveRun(db, parsed.flags);
+  const scope = scopeFromRun(run);
+  const brief = run.brief_path && fs.existsSync(run.brief_path) ? fs.readFileSync(run.brief_path, "utf8") : "";
+  const apps = appsInScope(scope, brief);
+  console.log(`APPS run #${run.id} (${apps.length})${apps.length ? "" : ": the scope names none"}`);
+  if (parsed.positional[0] === "fetch") await getApps(db, run, scope, brief, boolFlag(parsed.flags, "again"));
+  else
+    for (const a of apps) {
+      const i = appInfo(run.id, a);
+      console.log(`  ${appHost(a)}: ${i ? `version ${i.version ?? "?"}, from ${i.from}` : "not fetched yet (pi-bughunt apps fetch; a hunt does it by itself)"}`);
+    }
+}
+
+/** Fetch the apps; what cannot be fetched becomes one question to the operator. */
+async function getApps(db: DatabaseSync, run: RunRow, scope: ScopeConfig, brief: string, again = false): Promise<number> {
+  const res = await prepareApps(db, run, scope, brief, (l) => console.log(`  ${l}`), again);
+  for (const r of res.filter((x) => !x.ready)) {
+    const start = `The app ${appHost(r.app)} is in scope`;
+    if (listBlockers(db, run.id).some((b) => b.question.startsWith(start))) continue;
+    addBlocker(db, { run_id: run.id, kind: "operator", question: `${start}, but it could not be fetched: ${r.text}. Put its file into ${path.join(path.dirname(run.brief_path || runDirFor(run.id)), "apps")}${r.app.platform === "android" ? ", or install it on a connected phone," : ""} and run: pi-bughunt apps fetch --again. Answer "skip" to leave it out.`, status: "open", answer: null });
+  }
+  return res.filter((x) => x.ready).length;
+}
+
+/** The specialists, their skills and models. */
+function cmdAgents(): void {
+  console.log(`AGENTS (${ROLES.length}); the planner picks one per check. Change one with: pi-bughunt config set agents.NAME.skills a,b (or agents.NAME.model PROVIDER/MODEL)`);
+  for (const r of ROLES) console.log(`  ${r.id.padEnd(16)} ${r.name}${settings().agents?.[r.id]?.model ? ` [${settings().agents![r.id].model}]` : ""}\n${" ".repeat(19)}${r.takes}\n${" ".repeat(19)}skills: ${roleSkills(r).join(", ")}`);
+}
+
+/** What may cost money: nothing without the operator's yes. */
+function cmdSpend(db: DatabaseSync, parsed: Parsed): void {
+  const run = resolveRun(db, parsed.flags);
+  const [sub, what, times] = parsed.positional;
+  if (sub === "allow" || sub === "rm") {
+    const m = /^([\w-]+)\.([\w.-]+|\*)$/.exec(what ?? "");
+    if (!m) throw new Error("usage: pi-bughunt spend allow SERVER.TOOL [TIMES] | spend rm SERVER.TOOL");
+    if (sub === "rm") console.log(forbidSpend(db, run.id, what!) ? `${what}: refused again` : `${what}: nothing was allowed`);
+    else {
+      if (m[2] !== "*" && costOf(m[1], m[2]) === "speaks") throw new Error(`${what} speaks in your name; no agent does that`);
+      if (m[2] === "*" && costOf(m[1], "search") !== "metered") throw new Error("name one tool; a whole server can be allowed only for lookup services such as tavily.*");
+      const n = Math.max(1, Math.min(500, Math.floor(Number(times ?? 1)) || 1));
+      allowSpend(db, run.id, what!, n);
+      console.log(`${what}: ${n} more call${n === 1 ? "" : "s"} in run #${run.id}`);
+    }
+  }
+  const rows = listSpends(db, run.id);
+  console.log(`MONEY run #${run.id}: tools that buy something or use paid credit are refused until you allow them; lookup services get ${METERED_CAP} calls per run`);
+  for (const r of rows) console.log(`  ${r.what}: ${r.used} used, ${Math.max(0, r.allowed - r.used)} left`);
 }
 
 /** Addresses no check may call. Plain ones come from your answers by themselves. */
@@ -1113,6 +1170,9 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
     console.log(`allowed for these checks: ${allowText(allow)}`);
   }
 
+  // The apps come in while the first checks run.
+  let appsIn = hadExplicitFlag || !appsInScope(scope, briefText).length;
+  const fetching = appsIn ? undefined : getApps(db, run, scope, briefText).catch((e: Error) => (console.log(`  apps: ${e.message.slice(0, 200)}`), 0)).finally(() => (appsIn = true));
   const began = new Date().toISOString();
   const over = limitCheck(db, run.id, parsed.flags, began);
   let why = hadExplicitFlag ? "the named checks are done" : mode === "run" ? "the small round is done" : ROUNDS_USED;
@@ -1156,7 +1216,7 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
       console.log(`ROUND ${round}/${totalRounds} explicit cells: ${cellIds.map((id) => `#${id}`).join(", ")} workers=${workers}`);
     } else if ((leads = reconLeads(db, run, scope, maxCells)).length) {
       cellIds = leads.map((c) => c.id);
-      console.log(`ROUND ${round}/${totalRounds}: ${cellIds.length} leads of the recon agent, no planner needed`);
+      console.log(`ROUND ${round}/${totalRounds}: ${cellIds.length} leads of recon and first looks at apps, no planner needed`);
     } else {
       let plan: Awaited<ReturnType<typeof runPlannerRound>>;
       try {
@@ -1178,7 +1238,12 @@ async function runLoop(db: DatabaseSync, run: RunRow, parsed: Parsed, mode: "run
       console.log(`  done=${plan.done} queued=${plan.queuedCount} matrix=${plan.totalCells} maxSelect=${maxCells}`);
       if (plan.needs_operator.length) console.log(`  needs_operator: ${plan.needs_operator.join(" | ")}`);
       for (const q of plan.newBlockers) await notify(`[pi-bughunt] new blocker (run #${run.id}): ${q}`);
-      for (const s of plan.selected) console.log(`  picked #${s.cell_id} ${s.cell.host} :: ${s.cell.feature} :: ${s.cell.cls} (${allowText(s.allow)}): ${s.why}`);
+      for (const s of plan.selected) console.log(`  picked #${s.cell_id} for ${roleOf(s.cell)?.name ?? "a worker"}: ${s.cell.host} :: ${s.cell.feature} :: ${s.cell.cls} (${allowText(s.allow)}): ${s.why}`);
+      if ((plan.done || !plan.selected.length) && !appsIn && fetching) {
+        console.log("  the apps are still being unpacked; their checks come next");
+        await fetching;
+        continue;
+      }
       if (plan.done) {
         console.log("PLANNER: done=true — stopping");
         why = NOTHING_LEFT;
@@ -1477,6 +1542,12 @@ Your decisions
   routes [FILE.apk|.xapk|.ipa|LIST.md] [--host H]
        what a signed-in user can do; with a file, add the routes of an app or a list. Files next to the brief or the
        accounts are found by themselves
+  apps [fetch [--again]]
+       the mobile and desktop apps in scope. A hunt fetches them by itself: Android from a connected phone or with
+       apkeep, iPhone with ipatool (free apps only), desktop programs from the folder "apps" next to the policy file
+  agents                           the specialists, what each takes and which skills it has
+  spend | spend allow SERVER.TOOL [TIMES] | spend rm SERVER.TOOL
+       tools that cost money are refused until you allow them here or answer the question with yes
   leads | dig CHECK [NUMBER | "what to look at"]
        partial results and signs nobody followed; dig queues a closer look
   report FINDING                   write a draft report and a script with the requests; nothing is submitted
@@ -1651,6 +1722,15 @@ async function main(argv: string[]): Promise<number> {
       case "dig":
         cmdDig(db, parsed);
         return 0;
+      case "apps":
+        await cmdApps(db, parsed);
+        break;
+      case "agents":
+        cmdAgents();
+        break;
+      case "spend":
+        cmdSpend(db, parsed);
+        break;
       case "usage":
         cmdUsage(db, parsed);
         return 0;
