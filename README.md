@@ -225,7 +225,17 @@ When the scope names mobile or desktop apps, a hunt fetches and unpacks them by 
 
 `pi-bughunt apps login` connects apkeep to Google Play once, in your own terminal; the token is never shown to an agent. Use a spare account, since Google may close one that is used like this.
 
-Needed: `brew install apkeep ipatool jadx`, and the Android build-tools for the signature. Apps are only read, never run. The code of an App Store download is encrypted, so an iPhone app shows its settings, scripts and links but not its program code. A bug seen only in code is a lead, not a finding, until something shows that it works.
+### Test devices
+
+When reading is not enough, the app agents run the app (tool `device`): start, install, open a link, look at the screen, tap, read the log and the app's own files.
+
+- **Android:** a throwaway copy of one of your emulators (`-read-only`, nothing of yours changes), with root. Its traffic goes through mitmproxy: requests to hosts in scope get the program's header and are saved for all agents, hosts the program rules out and real orders are refused. Emulators that already run are never touched. Choose the one to copy with `config set devices.avd NAME`; it must have a Google APIs image, not Google Play.
+- **A phone on the cable** is used only for an app that is installed on it, to open and look. Its traffic is not recorded.
+- **iPhone:** a virtual one through vphone, `config set devices.vphone NAME`. App Store downloads are encrypted and do not run there; that needs a decrypted copy.
+
+One check has a device at a time. `pi-bughunt devices` shows what is there.
+
+Needed: `brew install apkeep ipatool jadx mitmproxy`, and the Android build-tools for the signature. Desktop programs are only read, never run. The code of an App Store download is encrypted, so an iPhone app shows its settings, scripts and links but not its program code. A bug seen only in code is a lead, not a finding, until something shows that it works.
 
 ## Your accounts
 

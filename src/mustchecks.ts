@@ -26,6 +26,8 @@ import { checkSafety } from "./safety.ts";
 import { alikeFinding, sameFinding, titleOf } from "./validator.ts";
 import { clampAllowance } from "./planner.ts";
 import { targetAllowed, siblingHosts, appDir, appFile, appHost, appOverview, appSecrets, appsInScope, appTool as appToolThere, playFile, playSignIn } from "./apps.ts";
+import { execFileSync } from "node:child_process";
+import { appData, listAvds, pickAvd, quote, startDevice } from "./devices.ts";
 import { roleOf } from "./roles.ts";
 import { authzScan, bare, searchTraffic } from "./shared.ts";
 import { costOf, METERED_CAP, refuseSpend } from "./spend.ts";
@@ -807,8 +809,23 @@ export async function runMustChecks(): Promise<Check[]> {
   await check("every tool a worker gets is let through by the guard", () => {
     const guard = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), "..", "extensions", "scope-guard.ts"), "utf8");
     const line = (name: string) => new RegExp(`const ${name} = new Set\\(\\[([^\\]]*)`).exec(guard)?.[1] ?? "";
-    const missing = [...POWER_TOOLS, "app", "traffic", ...allowedTools({ allow: '{"script":true,"blind_xss":true,"race":true,"callback":true}' } as never)].filter((t) => !line("WORKER_ALLOWED").includes(`"${t}"`));
+    const missing = [...POWER_TOOLS, "app", "device", "traffic", ...allowedTools({ allow: '{"script":true,"blind_xss":true,"race":true,"callback":true}' } as never)].filter((t) => !line("WORKER_ALLOWED").includes(`"${t}"`));
     return !missing.length || `refused: ${missing.join()}`;
+  });
+
+  await check("a test device: the right emulator is copied, a link stays one word, nothing leaves the app's folder", async () => {
+    const home = path.join(tmp, "avdhome");
+    for (const [name, image] of [["Old", "android-29/google_apis"], ["Store", "android-35/google_apis_playstore"], ["Good", "android-34/google_apis"]]) {
+      fs.mkdirSync(path.join(home, ".android", "avd", `${name}.avd`), { recursive: true });
+      fs.writeFileSync(path.join(home, ".android", "avd", `${name}.avd`, "config.ini"), `image.sysdir.1=system-images/${image}/arm64-v8a/\n`);
+    }
+    const link = "https://a.test/?x='; reboot; '$(id)`id`\\";
+    const same = execFileSync("sh", ["-c", `printf %s ${quote(link)}`], { encoding: "utf8" }) === link;
+    const s = { check: "1", app: { platform: "android", id: "com.example.app" }, serial: "none", kind: "copy", stop: [], note: "" } as never;
+    const bad = (await Promise.all(["../other", "/etc/hosts", "files/../../x"].map((r) => appData(s, 1, r).then(() => "READ", () => "no")))).join();
+    const other = await startDevice({ platform: "desktop", id: "X" }, { ...scope, run_id: 1 }, "2", tmp).then(() => "STARTED", () => "no");
+    const good = pickAvd(listAvds(home))?.name;
+    return (good === "Good" && same && bad === "no,no,no" && other === "no") || `${good} ${same} ${bad} ${other}`;
   });
 
   await check("no real order, payment, message to a person or end of the shared session", () => {
