@@ -22,12 +22,13 @@ import {
 import { signedInLeft } from "./routes.ts";
 import { banText } from "./rulings.ts";
 import { markRead, messagesFor, PLANNER } from "./workerchat.ts";
+import { teamBoard } from "./team.ts";
 import { knownLines } from "./known.ts";
 import { askedBefore, autoAnswer } from "./permissions.ts";
 import { applySignedIn, applyMatrix } from "./matrix.ts";
 import { parkHopeless, newAccountSince } from "./preflight.ts";
 import { fullAutonomy, ownMailboxes, skipPermissions } from "./settings.ts";
-import { loadAccounts } from "./accounts.ts";
+import { accountsForHost, loadAccounts } from "./accounts.ts";
 import { callbackMissing } from "./callbacks.ts";
 import { formatDupRule, listDupRules } from "./dedup.ts";
 import { askModel } from "./models.ts";
@@ -36,7 +37,7 @@ import { checkHost, HARD_MAX_REQUESTS, loadScope, type Allowance, type ScopeConf
 import { scriptsMissing } from "./script.ts";
 import { addSignupCells, SIGNUP, signupMissing, signupsLeft } from "./signup.ts";
 import { readyApps } from "./apps.ts";
-import { ROLE_BY_ID, ROLES, rolesText } from "./roles.ts";
+import { ROLE_BY_ID, roleOf, ROLES, rolesText } from "./roles.ts";
 import { runDirFor } from "./worker.ts";
 
 export const PLANNER_PROMPT = `You are the planner of an authorized bug bounty hunt. Workers do the testing, one worker per test cell. You decide which test cells run next. You never test anything yourself: you only read and plan.
@@ -46,13 +47,14 @@ How to decide:
 2. Aim for bugs a program pays as High or Critical: another user's or tenant's data, account takeover, code execution, money, internal access. No tests for missing headers, version banners, self-XSS, cost-only issues, rate limits, username/email enumeration, blind/DNS-only SSRF, DoS, CVSS <= 3.9, open redirect alone, missing cookie flags/CSP, third-party services, or non-critical issues on dev/test instances.
 3. Pick ONLY from queued cells listed on the board (their integer id). Do not invent new cells. Pick at most 3 cells for this round, the best first, with a one-sentence "why" each.
 4. Do not repeat a cell that is running, done or failed. If the best next step waits for a running test, it is fine to pick fewer or none.
-5. After a confirmed bug: its sibling cells on the same host/feature and one escalation cell that builds the chain to higher impact come first.
+5. After a confirmed bug, hunt its variants before anything new: the developer who made this mistake here almost always made it again elsewhere. From the queued cells, pick first every cell that tests the SAME bug class on a sibling route of that host (the routes that lie next to the proven one, and the other methods of it), then the same feature and class on every OTHER in-scope host that has it. Name the proven bug in the "why" so it is clear which variant you are chasing. The tool itself queues checks for the closest variants it knows (sibling routes and the same address on other hosts); they run without you, so pick what it missed. It also queues one escalation check for every proven bug, for the escalator, and the checks that agents hand over to each other; both run without you. Keep one or two other routes open too, but variants of a proven bug are the best spend of a worker.
 6. BLOCKED cells: change the approach or put what only a person can do into needs_operator, once: read the questions on the board first, and never ask for the same thing in other words. Ask only for what a person must supply: a sign-up made by hand, a credential, an order or an account that is the operator's. A question that merely asks permission ("may workers add a product to our own guest carts and change only our own ids?", "is it ok to ...") goes there too, once. @@PERMISSION@@ Never ask the operator to test, open a page, take a screenshot, film or repeat a proof: workers and the validator have a real Chrome and do all of that, and the draft report brings the pictures and the film. Where a policy wants a manual check, that is the operator reading the draft before it is sent, which is no question of yours.
 7. Decide for each cell what its worker may do beyond single requests, and give no more than the check needs:
    - script: the worker may write and run Python exploit scripts in a sandbox. Give it for chains of dependent requests, signatures and token forging, comparing answers, or extracting one value blind.
    - blind_xss: the worker may put one blind XSS payload in a field that staff or other users read later. Only for such a field on the board.
    - race: the worker may send a few copies of one request of our own account at the same moment. Give it only where a limit protects money, stock, a coupon, a vote or an invitation, and we have an account there.
    - callback: the worker gets an address on the operator's own server. Give it for SSRF, trusted host headers, key or metadata addresses in tokens, webhooks and imports by address.
+   - raw: the worker may send bytes that a normal client cannot send (tool rawhttp). Only for server-cloud, and only for request smuggling or malformed requests: a front server (proxy, CDN, load balancer) before another one, or HTTP/2 before HTTP/1.1. Say true or false yourself for each cell; nobody else gives it.
    - requests: how many requests the check may send. 10 is normal, 25 with our accounts, up to 50 for a script that needs them.
    The board says what the operator permits in this run; anything else is ignored. Cells listed under "worth another try" may be picked too: prefer them when they were close to something, with the allowance they asked for when the reason is good.
    Signed in comes first: where we have accounts, checks of features that start with "signed-in" (orders, cart, cards, coupons, addresses, profile) come before anything a stranger can reach. That is where High and Critical bugs are, and the hunt is not done while one of them has not run.
@@ -69,12 +71,12 @@ Your answer is JSON matching the schema:
 - assessment: where the hunt stands and why these cells come next, two or three sentences.
 - done: true only when the goal is met or no queued cell is worth a worker.
 - needs_operator: array of things only a person can do (an account, a code, a CAPTCHA); empty array if none.
-- cells: up to 3 objects {cell_id: integer, agent: string, why: string, allow: {script, blind_xss, race, callback, requests}}, best first; empty array if none.`;
+- cells: up to 3 objects {cell_id: integer, agent: string, why: string, allow: {script, blind_xss, race, callback, raw, requests}}, best first; empty array if none.`;
 
 /** Added when the agents are free. */
 const FREE = `
 
-This hunt runs by itself. Every worker already has scripts, callbacks, races on our own accounts and ${HARD_MAX_REQUESTS} requests, so do not ration them and do not ask for them. needs_operator is only for what no program can get: a code sent to a phone, a document, a credential that the program hands out. Never ask for permission, for an app (the tool fetches the apps in scope by itself), for a tool, or for an account that the normal sign-up gives. When something is missing, plan around it and go on. Plan many different routes at once, and be bold inside the scope.`;
+This hunt runs by itself. Every worker already has scripts, callbacks, races on our own accounts and ${HARD_MAX_REQUESTS} requests, so do not ration them and do not ask for them (raw is the exception: you decide it per cell). needs_operator is only for what no program can get: a code sent to a phone, a document, a credential that the program hands out. Never ask for permission, for an app (the tool fetches the apps in scope by itself), for a tool, or for an account that the normal sign-up gives. When something is missing, plan around it and go on. Plan many different routes at once, and be bold inside the scope.`;
 
 export function planSchema(maxSelect = 3): Record<string, unknown> {
   const max = Math.max(1, Math.min(24, Math.floor(maxSelect || 3)));
@@ -100,12 +102,13 @@ export function planSchema(maxSelect = 3): Record<string, unknown> {
             allow: {
               type: "object",
               additionalProperties: false,
-              required: ["script", "blind_xss", "race", "callback", "requests"],
+              required: ["script", "blind_xss", "race", "callback", "raw", "requests"],
               properties: {
                 script: { type: "boolean", description: "may run sandboxed Python exploit scripts" },
                 blind_xss: { type: "boolean", description: "may place one blind XSS payload" },
                 race: { type: "boolean", description: "may send up to 10 copies of one request of our own account at once" },
                 callback: { type: "boolean", description: "may use an address of our own server to see whether the target calls out" },
+                raw: { type: "boolean", description: "server-cloud only: may send raw bytes, for request smuggling and malformed requests" },
                 requests: { type: "integer", description: "requests this check may send, 10 to 50" },
               },
             },
@@ -121,6 +124,7 @@ export interface Permitted {
   blind_xss: boolean;
   race: boolean;
   callback: boolean;
+  raw: boolean | "full";
   notes: string[];
 }
 
@@ -130,15 +134,18 @@ export async function permitted(scope: ScopeConfig): Promise<Permitted> {
   const noBlind = scope.may?.blind_xss !== true ? "not turned on by the operator" : blindMissing();
   const noRace = scope.may?.race === true || (fullAutonomy() && scope.may?.race !== false) ? (loadAccounts(scope.accounts_file).length ? "" : "no account of ours") : "not turned on by the operator";
   const noCallback = scope.may?.callback === false ? "turned off by the operator" : callbackMissing();
-  return { script: !noScript, blind_xss: !noBlind, race: !noRace, callback: !noCallback, notes: [`race: ${noRace ? `no (${noRace})` : "yes"}`, `callback: ${noCallback ? `no (${noCallback})` : "yes"}`, `script: ${noScript ? `no (${noScript})` : "yes"}`, `blind_xss: ${noBlind ? `no (${noBlind})` : "yes"}`, `requests: up to ${HARD_MAX_REQUESTS} for one check`] };
+  const raw = scope.may?.raw === false ? false : scope.may?.raw === "full" ? "full" : true;
+  return { script: !noScript, blind_xss: !noBlind, race: !noRace, callback: !noCallback, raw, notes: [`raw: ${raw === false ? "no (turned off by the operator)" : raw === "full" ? "yes, hidden requests too" : `yes: timing probes and malformed requests everywhere; hidden requests, which the proof of smuggling needs, only on test hosts${(scope.test_hosts ?? []).length ? ` (${scope.test_hosts!.join(", ")})` : " (none here)"}, until the operator says scope --raw full`}`, `race: ${noRace ? `no (${noRace})` : "yes"}`, `callback: ${noCallback ? `no (${noCallback})` : "yes"}`, `script: ${noScript ? `no (${noScript})` : "yes"}`, `blind_xss: ${noBlind ? `no (${noBlind})` : "yes"}`, `requests: up to ${HARD_MAX_REQUESTS} for one check`] };
 }
 
-export function clampAllowance(raw: unknown, may: Omit<Permitted, "notes">, why = ""): Allowance {
+export function clampAllowance(raw: unknown, may: Omit<Permitted, "notes">, why = "", role?: string): Allowance {
   const a = (raw ?? {}) as Allowance;
   const n = Math.floor(Number(a.requests));
+  // Raw bytes are for one specialist, and only when the planner says so: free agents do not get them by themselves.
+  const bytes = a.raw && may.raw && role === "server-cloud" ? { raw: may.raw } : {};
   // Free agents get every tool this run permits, without asking for it first.
-  if (fullAutonomy()) return { script: may.script, blind_xss: may.blind_xss, race: may.race, callback: may.callback, requests: Math.min(HARD_MAX_REQUESTS, Math.max(40, n || 0)), ...(why ? { why } : {}) };
-  return { script: a.script === true && may.script, blind_xss: a.blind_xss === true && may.blind_xss, race: a.race === true && may.race, callback: a.callback === true && may.callback, ...(n > 0 ? { requests: Math.min(HARD_MAX_REQUESTS, n) } : {}), ...(why ? { why } : {}) };
+  if (fullAutonomy()) return { script: may.script, blind_xss: may.blind_xss, race: may.race, callback: may.callback, requests: Math.min(HARD_MAX_REQUESTS, Math.max(40, n || 0)), ...bytes, ...(why ? { why } : {}) };
+  return { script: a.script === true && may.script, blind_xss: a.blind_xss === true && may.blind_xss, race: a.race === true && may.race, callback: a.callback === true && may.callback, ...(n > 0 ? { requests: Math.min(HARD_MAX_REQUESTS, n) } : {}), ...bytes, ...(why ? { why } : {}) };
 }
 
 export const PLAN_SCHEMA: Record<string, unknown> = planSchema(3);
@@ -151,10 +158,10 @@ function reconSummary(runId: number): string {
   }
 }
 
-/** Leads of the recon agent that wait for a worker: they come with their steps, so no planner has to choose them. */
+/** Leads of the recon agent that wait for a worker: they come with their steps, so no planner has to choose them. Smuggling waits for the planner: only it gives raw requests. */
 export function reconLeads(db: DatabaseSync, run: RunRow, scope: ScopeConfig, max: number): CellRow[] {
   parkHopeless(db, run, scope);
-  return listCells(db, run.id, "queued").filter((c) => /^\[(?:recon|app)\] /.test(c.hint ?? "") && !c.tries).slice(0, max);
+  return listCells(db, run.id, "queued").filter((c) => /^\[(?:recon|app|escalate|team|variant)\] /.test(c.hint ?? "") && !c.tries && c.cls !== "http-smuggling").slice(0, max);
 }
 
 export function boardText(db: DatabaseSync, run: RunRow, scope: ScopeConfig, briefText: string, limit = 40, may: string[] = []): string {
@@ -182,6 +189,8 @@ export function boardText(db: DatabaseSync, run: RunRow, scope: ScopeConfig, bri
   const rank = (f: (typeof features)[number]): number => Number(/signed|our accounts|both/.test(f.auth ?? "")) * 2 + Number(/^From /.test(f.about ?? ""));
   const show = sorted ? features.filter((f) => f.rank != null || rank(f) > 0).slice(0, 60) : [...features].sort((a, b) => rank(b) - rank(a)).slice(0, 140);
   for (const f of show) lines.push(`- ${f.host} :: ${f.name} (${f.method ?? "GET"} ${f.endpoint ?? "/"}) auth=${f.auth ?? "?"} — ${(f.about ?? "").slice(0, 200)}`);
+  const withAccounts = [...new Set(loadAccounts(scope.accounts_file).flatMap((a) => a.hosts))].filter((h) => accountsForHost(scope.accounts_file, h).length);
+  if (withAccounts.length) lines.push(`# Our accounts (the workers have them, do not ask for them)\nOn ${withAccounts.join(", ")} workers send requests as our accounts by themselves: the tools hold their sessions or sign-in data. Never put credentials for these in needs_operator.`);
   const cells = listCells(db, run.id);
   // Sign-ups first: other cells wait for them. Then what our accounts can reach.
   const first = new Set(signedInLeft(db, run, scope).map((c) => c.id));
@@ -219,6 +228,7 @@ export function boardText(db: DatabaseSync, run: RunRow, scope: ScopeConfig, bri
   for (const r of rounds.slice(-3)) lines.push(`- round #${r.id}: ${String(r.answer_json).slice(0, 500)}`);
   const blockers = listBlockers(db, run.id).filter((b) => b.status !== "closed");
   lines.push(`# Questions to the operator (${blockers.length})\n${blockers.map((b) => `- ${b.question}${b.answer ? ` | the operator answered: ${b.answer}` : " | no answer yet"}`).join("\n") || "none"}`);
+  lines.push(teamBoard(db, run.id));
   const told = messagesFor(db, run.id, PLANNER).slice(-12);
   if (told.length) lines.push(`# What the operator wrote to you in the chat (binding, a later line stands above an earlier one)\nFollow it, and say in the assessment what you did with the ones marked new.\n${told.map((m) => `- ${m.state === "waiting" ? "(new) " : ""}${m.text.replace(/\s+/g, " ").slice(0, 1500)}`).join("\n")}`);
   const banned = listForbidden(db, run.id);
@@ -233,7 +243,7 @@ export function boardText(db: DatabaseSync, run: RunRow, scope: ScopeConfig, bri
   if (needs.length) lines.push(`# What workers were missing\nPlan a cell that hits the same wall only if the wall is gone.\n${needs.slice(0, 15).map((n) => `- ${n.need} (cells ${n.cells.join(", ")})`).join("\n")}`);
   const box = ownMailboxes();
   if (box.length) lines.push(`# Our mailboxes\nWorkers read mail sent to ${box.join(", ")}, each also with any +tag, by themselves (tool inbox). Sign-up confirmations, codes sent by mail and password resets of our own accounts need no operator: plan them, and never ask for a mailbox or an address.`);
-  lines.push(`# What workers can do\nSigned requests and a real browser (JavaScript pages, signed-in screens, XSS proof, attack pages for postMessage and CSRF), which can also be the operator's own Chrome (browser with chrome: operator) when a page is behind a bot check like Cloudflare that the hidden browser cannot pass, and a 2captcha solver for captcha widgets (GeeTest, Turnstile, reCAPTCHA, hCaptcha), screenshots of any page, search in loaded scripts, all hunting skills, JWT and encoding work, and mail of our own accounts, the operator's MCP servers, and apps in scope (unpacked, and run on an emulator or test phone). After a check the validator proves the bug again by itself, and the draft report gets its pictures and a film. Not: parallel bursts or callbacks unless permitted below.\n${may.length ? `With your permission in this run:\n${may.map((m) => `- ${m}`).join("\n")}` : ""}`);
+  lines.push(`# What workers can do\nSigned requests and a real browser (JavaScript pages, signed-in screens, XSS proof, attack pages for postMessage and CSRF), which can also be the operator's own Chrome (browser with chrome: operator) when a page is behind a bot check like Cloudflare that the hidden browser cannot pass, and a 2captcha solver for captcha widgets (GeeTest, Turnstile, reCAPTCHA, hCaptcha), screenshots of any page, search in loaded scripts, all hunting skills, JWT and encoding work, and mail of our own accounts, the operator's MCP servers, and apps in scope (unpacked, and run on an emulator or test phone). After a check the validator proves the bug again by itself, and the draft report gets its pictures and a film. Not: parallel bursts, callbacks or raw bytes unless permitted below.\n${may.length ? `With your permission in this run:\n${may.map((m) => `- ${m}`).join("\n")}` : ""}`);
   const known = knownLines(db, run.program, "", 60);
   lines.push(`# Bugs AutoAR already has for this program (${known.length} shown)\nDo not plan a cell whose likely result is one of these. Several hosts running the same software share a bug: one host is enough.\n${known.join("\n") || "none loaded; run pi-bughunt dup pull"}`);
   return lines.join("\n\n");
@@ -332,10 +342,10 @@ export async function runPlannerRound(
     }
     if (selected.some((s) => s.cell_id === cell.id)) continue;
     if (cell.cls === SIGNUP && selected.filter((s) => s.cell.cls === SIGNUP).length >= signupsLeft(db, run.id)) continue;
-    const allow = clampAllowance(item.allow, may, String(item.why ?? ""));
+    const role = ROLE_BY_ID.has(String(item.agent)) ? String(item.agent) : null;
+    const allow = clampAllowance(item.allow, may, String(item.why ?? ""), roleOf({ ...cell, role })?.id);
     if (cell.state !== "queued") reopenCell(db, cell.id);
     setAllowance(db, cell.id, allow);
-    const role = ROLE_BY_ID.has(String(item.agent)) ? String(item.agent) : null;
     setRole(db, cell.id, role);
     selected.push({ cell_id: cell.id, why: String(item.why ?? ""), allow, cell: { ...cell, role, state: "queued" } });
   }

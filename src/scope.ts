@@ -90,6 +90,8 @@ export interface ScopeConfig {
     signup?: boolean;
     race?: boolean;
     callback?: boolean;
+    /** Raw requests (rawhttp.ts): on unless false; "full" also allows hidden requests, which may reach a visitor of the site. */
+    raw?: boolean | "full";
     /** Hosts that an app in scope calls, below the program's own domains, count as in scope too. */
     siblings?: boolean;
     /** Real orders, payments and messages to people. Off unless the operator turns it on. */
@@ -113,6 +115,8 @@ export interface Allowance {
   race?: boolean;
   /** The worker may use an address of the operator's own server and read which requests reached it. */
   callback?: boolean;
+  /** The worker may send bytes that a normal client cannot send (rawhttp.ts), for the Server and Cloud Hunter only. */
+  raw?: boolean | "full";
   /** The worker registers test accounts of ours (signup.ts); never set by the planner. */
   signup?: boolean;
   /** Requests for the check; the hard limit stays 50. */
@@ -418,6 +422,12 @@ export async function reserveRequest(rawUrl: string, scope: ScopeConfig | null =
   const seq = opts.counter?.endsWith(":scripts") ? undefined : (state.seq[seqId] = (state.seq[seqId] ?? 0) + 1);
   if (!opts.hold) release();
   return { ok: true, host, url: decision.url, used: state.counts[checkId], seq, cap, waited_ms: Date.now() - asked, release };
+}
+
+/** Requests that went out on the slot of another one: they count, without a wait of their own. */
+export function countMore(n: number, checkId = currentCheckId()): void {
+  const s = guardState();
+  s.counts[checkId] = (s.counts[checkId] ?? 0) + Math.max(0, n);
 }
 
 export function requestsUsed(checkId?: string): number {

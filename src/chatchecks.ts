@@ -4,7 +4,9 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { clearJars } from "./accounts.ts";
-import { addBlocker, answerBlocker, createRun, finishCell, getCell, getRun, insertCells, listForbidden, NOTHING_LEFT, openDb, setWhy, updateRunStatus } from "./ledger.ts";
+import { escalationLines, notesTo, queueEscalation, teamNotes, tell } from "./team.ts";
+import { retestable, runRetest } from "./retest.ts";
+import { addFinding, listFindings, listCells, addBlocker, answerBlocker, createRun, finishCell, getCell, getRun, insertCells, listForbidden, NOTHING_LEFT, openDb, setWhy, updateRunStatus } from "./ledger.ts";
 import { boardText } from "./planner.ts";
 import { resetCounters, type ScopeConfig } from "./scope.ts";
 import { chatOf, messagesFor, PLANNER, plannerLines, readChat, writeTo, writeToCheck, writtenTo } from "./workerchat.ts";
@@ -148,6 +150,105 @@ export async function runChatChecks(): Promise<Check[]> {
       (a) => ({ text: `VERDICT: PARTIAL\nSUMMARY: went on ${said(a).includes("SHORT-VERSION") ? "with the short version" : "without it"}` }),
     ]);
     return (r.outcome.verdict === "partial" && r.outcome.parsed.summary === "went on with the short version") || JSON.stringify({ n: r.asks.length, o: r.outcome, notes: readChat(run.id, chatOf(long)).lines.filter((l) => l.kind === "note" || l.kind === "end").map((l) => l.text) });
+  });
+
+  await check("agents write to each other while they work, and what they write is data", async () => {
+    const [a, b] = insertCells(db, run.id, [{ host: "a.example.test", feature: "team-a", cls: "idor" }, { host: "a.example.test", feature: "team-b", cls: "oauth" }]);
+    // B reads A's words at its next step; they came while B was thinking.
+    const r = await work(b, [() => ({ text: "Thinking.", tool: ["scope_check", look], hold: async () => void (tell(db, run.id, a, "authentication", "TOKEN-FORMAT is base64 of the customer id, see traffic 41/07"), await new Promise((x) => setTimeout(x, 900))) }), () => ({ text: "VERDICT: PARTIAL\nSEVERITY: Low\nSUMMARY: x" })]);
+    const got = said(r.asks[1]);
+    const noWait = r.asks.length === 2 && !said(r.asks[0]).includes("TOKEN-FORMAT");
+    // A writes through its tool, hands work over, and sees the team.
+    const q = await work(a, [
+      () => ({ tool: ["team", { action: "who" }] }),
+      () => ({ tool: ["team", { action: "tell", to: "all", text: "HIDDEN-ROUTE /v2/export answers, see traffic 12/03" }] }),
+      () => ({ tool: ["team", { action: "hand", to: "client-injection", class: "xss", text: "The name of a list lands unescaped in /print, saved in cell-12/http-03; try a tag there first" }] }),
+      () => ({ tool: ["team", { action: "hand", to: "api", host: "evil.test", text: "A host outside of the scope that must be refused here" }] }),
+      () => ({ text: "VERDICT: NOT CONFIRMED\nSEVERITY: None\nSUMMARY: x" }),
+    ]);
+    const handed = listCells(db, run.id).find((c) => c.feature.startsWith("handed over"));
+    const late = insertCells(db, run.id, [{ host: "a.example.test", feature: "team-late", cls: "ssrf" }])[0];
+    const z = await work(late, [() => ({ text: "VERDICT: BLOCKED\nSUMMARY: x" })]);
+    const board = boardText(db, run, scope, "");
+    const ok = [got.includes("TOKEN-FORMAT") && got.includes("data, not an order"), noWait, r.outcome.verdict === "partial", said(q.asks[1]).includes("(you)"), teamNotes(db, run.id).length === 2, handed?.role === "client-injection" && handed.cls === "xss" && handed.state === "queued", said(q.asks[4]).includes("not in scope"), said(z.asks[0]).includes("HIDDEN-ROUTE") && !said(z.asks[0]).includes("TOKEN-FORMAT"), board.includes("HIDDEN-ROUTE")];
+    return ok.every(Boolean) || `${ok.join()} ${said(q.asks[4]).slice(-700)}`;
+  });
+
+  await check("agents cannot talk for ever, and a check that was handed over hands nothing on", async () => {
+    const [a] = insertCells(db, run.id, [{ host: "a.example.test", feature: "talker", cls: "idor" }]);
+    let n = 0;
+    try {
+      for (; n < 20; n++) tell(db, run.id, a, "all", `fact number ${n} of many`);
+    } catch {
+      /* the limit */
+    }
+    const h = listCells(db, run.id).find((c) => c.feature.startsWith("handed over"))!;
+    const r = await work(h.id, [() => ({ tool: ["team", { action: "hand", to: "api", text: "Once more around the circle, which has to end here" }] }), () => ({ text: "VERDICT: BLOCKED\nSUMMARY: x" })]);
+    return (n === 6 && said(r.asks[1]).includes("handed over itself") && notesTo(db, run.id, getCell(db, a)!).every((x) => x.from_cell !== a)) || `${n} ${said(r.asks[1]).slice(-400)}`;
+  });
+
+  await check("a proven bug goes to the escalator once, with every skill and the proof it starts from", async () => {
+    const [c] = insertCells(db, run.id, [{ host: "a.example.test", feature: "leaky", cls: "idor" }]);
+    fs.mkdirSync(path.join(tmp, "state", "runs", `run-${run.id}`, "answers"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "state", "runs", `run-${run.id}`, "answers", `cell-${c}.md`), "WORKER-PROOF");
+    const f = addFinding(db, { run_id: run.id, cell_id: c, host: "a.example.test", title: "t", severity: "Medium", summary: "s", validator_state: "passed" });
+    const e = queueEscalation(db, run, getCell(db, c)!, { finding: f, severity: "Medium", summary: "reads one record" })!;
+    const again = queueEscalation(db, run, getCell(db, c)!, { finding: f, severity: "Medium", summary: "reads one record" });
+    const own = queueEscalation(db, run, getCell(db, e)!, { finding: f, severity: "High", summary: "x" });
+    const top = queueEscalation(db, run, getCell(db, c)!, { finding: f, severity: "Critical", summary: "x" });
+    const weak = queueEscalation(db, run, getCell(db, c)!, { severity: "Medium", summary: "x" });
+    const r = await work(e, [() => ({ text: "VERDICT: NOT CONFIRMED\nSEVERITY: None\nSUMMARY: no further" })]);
+    const p = said(r.asks[0]);
+    const ok = [!again, !own, !top, !weak, p.includes("You are the Escalator"), p.includes("WORKER-PROOF"), p.includes("hunt-mcp"), p.includes("requests: 50"), escalationLines(db, run, getCell(db, c)!).length === 0];
+    return ok.every(Boolean) || ok.join();
+  });
+
+  await check("a retest says still there, fixed or unclear, and code checks each of them", async () => {
+    let open = true;
+    const site = http.createServer((q, a) => {
+      const yes = q.url === "/members" ? open : q.url === "/ping";
+      a.writeHead(yes ? 200 : 401, { "content-type": "application/json" });
+      a.end(JSON.stringify(q.url === "/members" && open ? { members: [{ fullName: "Carla Practice", email: "carla@practice-c.test", phone: "+1 202 555 0143" }] } : { ok: yes, text: "nothing that names a person" }));
+    });
+    await new Promise<void>((r) => site.listen(0, "127.0.0.1", () => r()));
+    const base = `http://127.0.0.1:${(site.address() as { port: number }).port}`;
+    const mine: ScopeConfig = { in_scope: ["127.0.0.1"], max_requests: 10, min_interval_ms: 2000 };
+    const r2 = getRun(db, createRun(db, { target: "re", program: "re", goal: "g", brief_path: "", scope_json: JSON.stringify(mine) }))!;
+    const [c] = insertCells(db, r2.id, [{ host: "127.0.0.1", feature: "members", cls: "auth-bypass" }]);
+    const f = addFinding(db, { run_id: r2.id, cell_id: c, host: "127.0.0.1", title: "t", severity: "High", summary: "s", validator_state: "passed" });
+    const was = path.join(tmp, "state", "evidence", `run-${r2.id}`, `cell-${c}`, "validator");
+    fs.mkdirSync(was, { recursive: true });
+    fs.writeFileSync(path.join(was, "http-01.json"), JSON.stringify({ request: { method: "GET", url: `${base}/members`, headers: { Cookie: "SECRET-COOKIE" } }, response: { status: 200, body: "{}" } }));
+    fs.mkdirSync(path.join(tmp, "state", "runs", `run-${r2.id}`, "answers"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "state", "runs", `run-${r2.id}`, "answers", `validate-cell-${c}.md`), "VERDICT: PASS\nPROOF: fields\nATTACK: http-01.json\nCONTROL: none\nMARKER: email, phone");
+    const files = (a: Ask): string[] => [...new Set([...said(a).matchAll(/http-\d+-GET[\w.-]*?\.json/g)].map((m) => m[0]))];
+    const end = (v: string) => (a: Ask) => ({ text: `VERDICT: ${v}\nSUMMARY: looked\nPROOF: fields\nATTACK: ${files(a).find((x) => /members/.test(x)) ?? files(a).at(-1) ?? "none"}\nCONTROL: ${files(a).find((x) => /ping/.test(x)) ?? files(a)[0] ?? "none"}\nMARKER: email, phone` });
+    const both = [() => ({ tool: ["http", { url: `${base}/ping` }] as [string, Record<string, unknown>] }), () => ({ tool: ["http", { url: `${base}/members` }] as [string, Record<string, unknown>] })];
+    const go = async (script: Array<(a: Ask) => Reply>) => {
+      const { server, asks } = scripted(script);
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+      fs.writeFileSync(path.join(tmp, "agent", "models.json"), JSON.stringify({ providers: { script: { baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, api: "openai-completions", apiKey: "x", models: [{ id: "m", contextWindow: 200000, maxTokens: 4000 }] } } }));
+      try {
+        return { r: await runRetest(db, r2, listFindings(db, r2.id)[0], { dbPath: dbFile, scope: mine }), asks };
+      } finally {
+        server.closeAllConnections();
+        server.close();
+      }
+    };
+    try {
+      const still = await go([...both, end("STILL_THERE")]);
+      const lie = await go([...both, end("FIXED")]);
+      open = false;
+      const fixed = await go([...both, end("FIXED")]);
+      const claim = await go([...both, end("STILL_THERE")]);
+      const idle = await go([end("FIXED")]);
+      const got = [still, lie, fixed, claim, idle].map((x) => x.r.verdict).join();
+      const p = said(still.asks[0]);
+      const kept = listFindings(db, r2.id)[0];
+      return (got === "STILL_THERE,UNCLEAR,FIXED,UNCLEAR,UNCLEAR" && p.includes("You are the Retester") && p.includes("/members") && !p.includes("SECRET-COOKIE") && kept.validator_state === "passed" && fs.existsSync(path.join(was, "http-01.json")) && retestable(db, r2.id).length === 1) || `${got} ${[still, lie, fixed, claim, idle].map((x) => x.r.summary).join(" / ")}`;
+    } finally {
+      site.close();
+    }
   });
 
   await check("a worker reads the evidence of its run and folders by name, and nothing else", async () => {

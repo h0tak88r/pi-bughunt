@@ -20,7 +20,7 @@ description: Smallest proof per bug class and what looks like a bug but is none.
 | SAML single sign-on | A session for a user other than the one the identity provider confirmed (both ours). | An error message, a decoded assertion. |
 | GraphQL | Another account's value, or a mutation the role must not have. | Introspection alone, slow queries. |
 | Web cache deception and poisoning | A's private value read without a session, or changed content served to a second clean visitor under our cache buster. | A cached public page, a header that is reflected but never cached. |
-| Request smuggling | A second answer that belongs to a hidden request on our own connection. | A timeout alone. |
+| Request smuggling | Another connection of ours gets the hidden answer, or a page the front refuses comes back when hidden, each twice. | A timeout alone, 400 for both lengths, or a changed answer on our own connection only. |
 | Server-side template injection | The computed result in the answer, and one engine property. | A result computed by a template in the browser. |
 | Cloud and infrastructure | Private content or a working secret, one record at most. | A public asset bucket, a version page, a key meant to be public. |
 | Mobile applications | As for the bug class of the route. | Findings that need a rooted device or a changed application. |
