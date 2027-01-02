@@ -7,7 +7,7 @@ import { callbackServer } from "./callback-server.mjs";
 import { callbackHits, newCallback } from "./callbacks.ts";
 import { createDashboardServer, refuseForeign } from "./dashboard.ts";
 import { allHunts } from "./hunts.ts";
-import { addForbidden, addBlocker, addFinding, addUsage, answerBlocker, createRun, digDeeper, finishCell, getCell, getRun, insertCells, insertDreamCells, KNOWN_CLASSES, listForbidden, removeForbidden, leadsOf, listCells, listFeatures, listFindings, openDb, openLeads, reopenCell, setNeed, setNote, setOutcome, setRunScope, SIGNED_IN, upsertHost, usageOf, type RunRow } from "./ledger.ts";
+import { addForbidden, addBlocker, addFinding, addUsage, answerBlocker, createRun, digDeeper, finishCell, getCell, getRun, insertCells, insertDreamCells, KNOWN_CLASSES, listForbidden, removeForbidden, leadsOf, listCells, listFeatures, listFindings, openDb, openLeads, renderStatus, reopenCell, setNeed, setNote, setOutcome, setRunScope, SIGNED_IN, updateFinding, upsertHost, usageOf, type RunRow } from "./ledger.ts";
 import { BUG_CLASSES } from "./matrix.ts";
 import { askedBefore, autoAnswer } from "./permissions.ts";
 import { grepFiles } from "./pagefiles.ts";
@@ -23,7 +23,7 @@ import { sendRequest } from "./request.ts";
 import { checkHost, FIRST_PAUSE_MS, HOST_PAUSE_MS, noteHostResult, pausedUntil, resetCounters, runWithCellContext, type ScopeConfig } from "./scope.ts";
 import { mayLookUp } from "./smartrecon.ts";
 import { checkSafety } from "./safety.ts";
-import { sameFinding } from "./validator.ts";
+import { sameFinding, titleOf } from "./validator.ts";
 import { expiresAt, readSession, saveSession, shellWords } from "./sessions.ts";
 import { importTraffic, routeOf } from "./traffic.ts";
 import { exportRun, importRun, listTrash, restoreRun, trashRun } from "./trash.ts";
@@ -670,6 +670,10 @@ export async function runMustChecks(): Promise<Check[]> {
       return addFinding(db, { run_id: r.id, cell_id: ids[i], host: "a.example.test", title: "t", severity: "Medium", validator_state: "passed" });
     });
     const twins = found.map((f) => sameFinding(db, r, f)?.id ?? 0).join();
+    const title = titleOf("IDOR in old feature on b.example.test", "PUT a.example.test/v1/lists/{id}");
+    if (title !== "IDOR in PUT /v1/lists/{id} on a.example.test" || titleOf("IDOR in x", undefined) !== "IDOR in x") return String(title);
+    updateFinding(db, found[1], { report_state: "duplicate" });
+    if (!renderStatus(db, r).includes("FINDINGS (2, and 1 that are the same bug again)")) return "the status counts a duplicate";
     return twins === `0,${found[0]},0` || twins;
   });
 

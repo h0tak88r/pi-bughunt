@@ -887,7 +887,8 @@ export function renderStatus(db: DatabaseSync, run: RunRow): string {
   const used = usageOf(db, run.id);
   if (used.tokens_in || used.tokens_cached || used.cost) lines.push(`USAGE: ${usageText(used)}`);
   if (run.why) lines.push(`${statusWord(run) === "finished" ? "FINISHED" : "NOT RUNNING"}: ${run.why}`);
-  lines.push(`FINDINGS (${findings.length})`);
+  const twins = findings.filter((f) => f.report_state === "duplicate").length;
+  lines.push(`FINDINGS (${findings.length - twins}${twins ? `, and ${twins} that are the same bug again` : ""})`);
   for (const f of findings) lines.push(`  F#${f.id} [${f.severity ?? "-"} / validator=${f.validator_state ?? "-"} / report=${f.report_state ?? "-"}] ${f.title ?? "(untitled)"} @ ${f.host ?? "-"} (cell #${f.cell_id ?? "-"})`);
   const rounds = listRounds(db, run.id);
   lines.push(`ROUNDS (${rounds.length})`);

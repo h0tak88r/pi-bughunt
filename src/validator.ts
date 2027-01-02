@@ -151,6 +151,12 @@ function sameRecord(runId: number, a: number | null, b: number | null): boolean 
   return shared >= 5 && shared >= 0.6 * Math.min(x.names.size, y.names.size);
 }
 
+/** The title names the request that proved the bug, not the feature the check began with. */
+export function titleOf(title: string | null, at: string | undefined): string | undefined {
+  const m = /^(\S+) ([^/\s]+)(\/\S*)$/.exec(at ?? "");
+  return m ? `${(title ?? "Bug").replace(/ in .*$/s, "")} in ${m[1]} ${m[3]} on ${m[2]}` : (title ?? undefined);
+}
+
 /** An earlier finding of this run that the same request proved, or a read of the same things. */
 export function sameFinding(db: DatabaseSync, run: RunRow, findingId: number): FindingRow | undefined {
   const all = listFindings(db, run.id);
@@ -259,12 +265,14 @@ export async function runValidator(
     { mode: 0o600 },
   );
   const validatorState = outcome.verdict === "PASS" ? "passed" : outcome.verdict === "DOWNGRADE" ? "downgraded" : outcome.verdict === "UNPROVEN" ? "unproven" : "killed";
-  const severity = outcome.severity;
+  // In one write: the terminal announces a finding as soon as it is passed, and a second sight of a known bug is not news.
+  const twin = validatorState === "passed" || validatorState === "downgraded" ? sameFinding(db, run, finding.id) : undefined;
   updateFinding(db, finding.id, {
+    ...(validatorState === "passed" || validatorState === "downgraded" ? { title: titleOf(finding.title, provenAt(run.id, finding.cell_id)) } : {}),
     validator_state: validatorState,
-    severity,
+    severity: outcome.severity,
     summary: outcome.summary || finding.summary,
-    report_state: "none",
+    report_state: twin ? "duplicate" : "none",
   });
   return outcome;
 }
