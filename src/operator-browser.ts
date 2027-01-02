@@ -128,6 +128,8 @@ export class OperatorBrowser {
   blocked: string[] = [];
   saved: string[] = [];
   private url = "";
+  /** The tab of this agent. */
+  private tab = "";
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(owner: Owner, context: string) {
@@ -152,7 +154,8 @@ export class OperatorBrowser {
   }
 
   async cli(args: string[]): Promise<{ code: number; text: string }> {
-    const r = await runCli(["--context", this.context, "--group", OPERATOR_GROUP, ...args]);
+    // Every agent keeps to its own tab: others, and the tabs that send requests, are open in the same group.
+    const r = await runCli(["--context", this.context, "--group", OPERATOR_GROUP, ...(this.tab && args[0] !== "open" && args[0] !== "window" ? ["--tab", this.tab] : []), ...args]);
     return { code: r.code, text: r.text.replace(/^(?:hint:.*|\(same page: refs.*|--- changes ---\n\(no earlier read.*)$/gm, "").trim() };
   }
 
@@ -182,7 +185,11 @@ export class OperatorBrowser {
 
   async goto(url: string, opts: { html?: string; fresh?: boolean } = {}): Promise<{ code: number; text: string }> {
     if (opts.html) throw new Error("attack pages (attacker.test) work only in the hidden browser (chrome: hidden)");
-    const r = await this.cli(["open", url, "--no-wait", opts.fresh ? "--no-reuse" : "--reuse"]);
+    const before = this.tab;
+    const r = await this.cli(["open", url, "--no-wait", "--no-reuse"]);
+    this.tab = /"tabId"\s*:\s*(\d+)/.exec(r.text)?.[1] ?? "";
+    if (!this.tab) throw new Error(`Chrome opened no tab: ${r.text.slice(0, 200)}`);
+    if (before) await runCli(["--context", this.context, "--group", OPERATOR_GROUP, "tab", "close", before], 15_000);
     this.url = url;
     if (settings().browser?.background_window !== false && !backgroundMoved.has(this.context)) {
       // Move our tab group into a background window, so its tabs never cover the operator's view.
@@ -208,6 +215,11 @@ export class OperatorBrowser {
     const r = await this.cli(["wait-stable"]);
     if (r.code !== 0) await sleep(1500);
     await this.pageUrl();
+  }
+
+  /** A question of the tool itself to the page; it changes nothing, so it does not count as a script run by hand. */
+  async ask(code: string): Promise<string> {
+    return (await this.cli(["eval", code, "--main"])).text;
   }
 
   async evaluate(code: string): Promise<string> {
@@ -321,6 +333,15 @@ export function pageCannotSend(headers: Record<string, string> | undefined, url:
 
 const g = globalThis as typeof globalThis & { __PI_BUGHUNT_OPERATOR__?: Map<string, OperatorBrowser> };
 const open: Map<string, OperatorBrowser> = (g.__PI_BUGHUNT_OPERATOR__ ??= new Map());
+
+/** The tabs of a check close with it. */
+export async function closeOperatorTabs(runId: number, checkId: string | number): Promise<void> {
+  for (const [key, b] of open) {
+    if (!key.includes(`:${runId}:${checkId}:`)) continue;
+    open.delete(key);
+    await b.cli(["tab", "close"]).catch(() => undefined);
+  }
+}
 
 export function operatorBrowserFor(owner: Owner, context: string): OperatorBrowser {
   const key = `${context}:${owner.scope.run_id ?? 0}:${owner.checkId}:${owner.name}`;

@@ -1,4 +1,5 @@
 import { readyApps } from "./apps.ts";
+import { closeOperatorTabs } from "./operator-browser.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -236,6 +237,7 @@ export async function runValidator(
     unregisterCwdContext(cwd);
   }
   await closeBrowsers(checkScope, checkId);
+  await closeOperatorTabs(run.id, checkId);
   for (const d of ["bodies", "scripts"]) fs.rmSync(path.join(cwd, d), { recursive: true, force: true });
   const accounts = loadAccounts(ctx.scope.accounts_file);
   answer = maskString(answer, { own: ownValues(accounts), secrets: accounts.map((a) => a.password), level: "evidence" });
