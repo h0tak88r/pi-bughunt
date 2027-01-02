@@ -121,6 +121,15 @@ const minutes = (from: string | null | undefined): string => (from ? `${Math.max
 /** Text from the ledger can hold bytes of a target; none of them may steer the terminal. */
 const clean = (s: unknown): string => String(s ?? "").replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ");
 
+/** "asked 10:04, the hunt is not running": an old question must not look like a new one. */
+function askedWhen(at: string, state: Hunt["state"]): string {
+  const d = new Date(at);
+  if (Number.isNaN(d.getTime())) return "";
+  const time = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const day = d.toDateString() === new Date().toDateString() ? "" : `${d.toISOString().slice(0, 10)} `;
+  return `asked ${day}${time}${state === "hunting" || state === "stopping" ? "" : ", the hunt is not running"}`;
+}
+
 function summary(v: View, theme: Theme, n = allHunts().find((h) => isOnScreen(h, v))?.n): string {
   const parts = [`${count(v, "running")} running`, `${count(v, "done")} done`, `${count(v, "queued")} waiting`];
   const found = proven(v).length;
@@ -527,7 +536,7 @@ export default function bughunt(pi: ExtensionAPI) {
   const askOpen = async (ctx: ExtensionContext, clicked = false, only?: Hunt): Promise<void> => {
     if (!IN_CHAT || busy || (!clicked && (!ctx.isIdle() || ctx.ui.getEditorText().trim() || Date.now() - lastKey < 4000))) return;
     const hunts = allHunts().filter((h) => h.questions && (!only || (h.config === only.config && h.run.id === only.run.id)));
-    const list: Array<Asked & { h: Hunt }> = hunts.flatMap((h) => questionsOf(h).filter((q) => clicked || !later.has(questionKey(h, q.id))).map((q) => ({ h, hunt: `${h.n}. ${clean(h.run.target)}`, id: q.id, question: clean(q.question) })));
+    const list: Array<Asked & { h: Hunt }> = hunts.flatMap((h) => questionsOf(h).filter((q) => clicked || !later.has(questionKey(h, q.id))).map((q) => ({ h, hunt: `${h.n}. ${clean(h.run.target)}`, id: q.id, question: clean(q.question), asked: askedWhen(q.created_at, h.state) })));
     if (!list.length) return;
     for (const q of list) later.add(questionKey(q.h, q.id));
     busy = true;

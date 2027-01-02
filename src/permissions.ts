@@ -14,6 +14,9 @@ export const PERMISSION_ANSWER =
 export const PERMISSION_DENIED =
   "No, answered automatically (permissions.skip is on): orders, payments, messages to real people, deleting or changing what is not ours, and hosts outside the scope need the operator's own yes, and a hunt that runs alone does not get it. Plan a check that proves the bug without it, or leave this one out. Do not ask again for the same thing.";
 
+export const WORK_ANSWER =
+  "Nobody has to do this by hand, answered automatically: workers and the validator do it. They open pages in a real Chrome (also the operator's own), run scripts in them, take screenshots and compare with a page without the payload; the draft report adds the pictures and a film. The program's manual check is the operator reading that draft and its files before anything is sent. What an earlier answer of the operator gave (a key, a space, an account) is theirs: do not ask again whose it is. If the proof is still missing, plan a check that gets it.";
+
 export const LOOK_ANSWER =
   "Nobody has to confirm this, answered automatically (permissions.skip is on): find out with one normal request to the host at the usual pace. If it still refuses, leave that host for an hour and go on with others. Do not go around the block.";
 
@@ -48,6 +51,12 @@ const AS_A_LIMIT = /\b(?:no|not|never|without|nor)\s+[^,.;()]{0,60}/gi;
 /** Something a request can find out: whether a block is gone or a host answers again. */
 const LOOK_YOURSELF = /\b(?:confirm|check|tell\s+us|say)\s+(?:whether|if|that)\b.{0,200}\b(?:block|ban|waf|rate\s+limit|pause|outage|maintenance)\b.{0,160}\b(?:expired|lifted|gone|over|ended|cleared|removed)\b/is;
 
+/** Proof work that a worker with a browser does: pictures, films, opening an address, running it once more by hand. */
+const WORK_OF_OURS =
+  /\b(?:(?:save|take|capture|make|record|attach|provide|supply|send)\s+(?:us\s+)?(?:a|an|the|one|two|some|\s)*(?:short\s+|full\s+|new\s+)?(?:screen\s?shots?|screen\s+recordings?|videos?|films?)|manual(?:ly)?\s+(?:check|verif\w+|confirm\w*|reproduc\w+|re-?test\w*|validat\w+|open)|(?:check|verify|confirm|reproduce|re-?test|validate)\b.{0,60}\b(?:manually|by\s+hand)|open\s+https?:\/\/\S+)/i;
+/** ...and not what needs a person's hands or identity. */
+const NEEDS_HANDS = /\b(?:sms|otp|phone|iphone|ipad|sim|kyc|passport|identity|document|captcha|qr|sign(?:ed)?[\s-]?(?:in|up)|log(?:ged)?[\s-]?in|register|token|password|cookie|subscription)\b/i;
+
 /** Asks for an account or an address only because its mail must be readable. */
 const ASK_MAILBOX = /\b(?:account|address|mailbox|inbox|e-?mail)\b.{0,160}\b(?:mailbox|inbox|(?:re)?set\s+(?:e-?mail|link|mail)|confirmation\s+(?:e-?mail|mail|link)|(?:e-?mail|mail)\s+(?:that\s+)?(?:we|workers?)\s+can\s+(?:read|receive|open))\b/is;
 /** ...and not one that needs a phone, a document, a person or somebody else's yes. */
@@ -68,8 +77,11 @@ export function isPermissionQuestion(question: string): boolean {
 /** The answer to record at once, or undefined when the question must go to the operator. */
 export function autoAnswer(question: string): string | undefined {
   // Money is never answered by a program.
-  if (/^May a worker use [\w.-]+\? It costs money/.test(question) || !skipPermissions()) return undefined;
+  if (/^May a worker use [\w.-]+\? It costs money/.test(question)) return undefined;
   const q = String(question ?? "").trim();
+  // Work that the tool does itself is no question at all, whatever the setting says.
+  if (WORK_OF_OURS.test(q) && !NEEDS_HANDS.test(q.replace(/https?:\/\/\S+/g, " ")) && !ONLY_A_PERSON.test(q.replace(AS_A_LIMIT, " "))) return WORK_ANSWER;
+  if (!skipPermissions()) return undefined;
   if (LOOK_YOURSELF.test(q)) return LOOK_ANSWER;
   if (ownMailboxes().length && ASK_MAILBOX.test(q) && !MORE_THAN_MAIL.test(q)) return mailboxAnswer();
   if (!isPermissionQuestion(q)) return undefined;

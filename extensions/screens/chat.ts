@@ -350,6 +350,8 @@ export interface Asked {
   hunt: string;
   id: number;
   question: string;
+  /** When it was asked, and whether its hunt still runs. */
+  asked?: string;
 }
 
 /** Open questions, one after the other, in place of the editor: type the answer, press enter. */
@@ -405,7 +407,7 @@ export class QuestionBox implements Component, Focusable {
     return [
       t.fg("warning", "─".repeat(width)),
       ...(this.says ? wrapTextWithAnsi(t.fg("success", plain(this.says).replace(/\n/g, "  ")), width).slice(0, 3) : []),
-      cut(`${t.fg("warning", t.bold(`${q.hunt} asks`))}${t.fg("dim", `  question #${q.id}${this.list.length > 1 ? `, ${this.at + 1} of ${this.list.length}` : ""}`)}`),
+      cut(`${t.fg("warning", t.bold(`${q.hunt} asks`))}${t.fg("dim", `  question #${q.id}${this.list.length > 1 ? `, ${this.at + 1} of ${this.list.length}` : ""}${q.asked ? `, ${q.asked}` : ""}`)}`),
       ...text.slice(0, room).map((x) => `  ${x}`),
       ...(text.length > room ? [t.fg("dim", `  … ${CHAT_KEY} shows all of it`)] : []),
       "",
