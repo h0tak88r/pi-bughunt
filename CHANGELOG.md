@@ -38,6 +38,7 @@ Fixed:
 - Report drafts take their severity from the CVSS vector and say when the worker claimed more, name the fields that only the attack shows, put each request below its step, and hide phone numbers.
 - One slow answer of the planner ended a whole hunt. It is asked once more, and the hunt goes on with the checks that wait; the watchdog starts a hunt again that broke.
 - Workers repeat what refused a guest as one of our accounts.
+- The terminal announces a bug once: a second sight of a known bug is marked in the same step as the verdict, and the status counts it apart. The title names the request that proved the bug.
 - A proven Medium counts as a finding and goes to the validator; it used to end as "partial". The same bug seen from two addresses is one finding.
 - Real orders, payments and messages to people are refused in code (`scope --real on` allows them), and so are a logout and a token refresh that would end the session of all checks.
 - Workers read the evidence of the other checks of their run.
