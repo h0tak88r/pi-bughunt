@@ -17,6 +17,7 @@ import { readInbox } from "../src/inbox.ts";
 import { appOf, appOverview, appSecrets, grepApp, listApp, readApp, readyApps } from "../src/apps.ts";
 import { appData, deviceLog, deviceOf, installApp, listDevices, openApp, releaseDevice, screenOf, startDevice, touch } from "../src/devices.ts";
 import { mainSkill, ROLE_BY_ID, roleSkills } from "../src/roles.ts";
+import { ranInPage } from "../src/proof.ts";
 import { refuseSpend } from "../src/spend.ts";
 import { compareAs, replay, searchTraffic, seenById } from "../src/shared.ts";
 import { listBlind, openDb, updateBlind } from "../src/ledger.ts";
@@ -68,7 +69,7 @@ export default function powerTools(pi: ExtensionAPI) {
     promptSnippet: "Drive a hidden Chrome on in-scope hosts: open, read, act, script, wait, screenshot, xss_check",
     promptGuidelines: [
       "Prefer http for a single request; use browser when a page builds its content or tokens with JavaScript, or when something must run in a page.",
-      "To prove XSS: put a unique marker of 8+ characters in the payload, e.g. alert('pibh48213'), then xss_check the page, and xss_check the same page without the payload as the control.",
+      "To prove XSS: put a unique marker of 8+ characters in the payload, e.g. alert('pibh48213') — on a host that is reached through the operator's Chrome window.pibh48213=location.origin or document.title='pibh48213' instead, since a dialog there blocks the page — then xss_check the page, and xss_check the same page without the payload as the control.",
       "After opening a page, use the files tool to read its scripts for endpoints and sinks.",
     ],
     parameters: Type.Object({
@@ -90,7 +91,6 @@ export default function powerTools(pi: ExtensionAPI) {
         if (params.url) lastReal.set(ctx?.cwd ?? "", real);
         const chromeOf = params.account ? loadAccounts(loadScope()?.accounts_file).find((x) => x.name === params.account)?.session?.chrome : undefined;
         if (real && params.account && !chromeOf && params.account !== chromeAccount()) return no(`This host is reached through the operator's own Chrome, which is signed in ${chromeAccount() ? `as ${chromeAccount()} only` : "with no account of ours"}.`);
-        if (real && params.action === "xss_check") return no("XSS cannot be proven by itself in the operator's Chrome. Show with http that the payload arrives unescaped where it would run, and end with PARTIAL and the exact address: the operator or a later check proves it.");
         const which = real || chromeOf ? "operator" : (params.chrome ?? settings().browser?.chrome ?? "hidden");
         if (which === "operator") {
           const miss = await operatorMissing();
@@ -188,6 +188,27 @@ export default function powerTools(pi: ExtensionAPI) {
                 if (!/^[\w-]{8,64}$/.test(marker)) return no("marker must be 8 to 64 letters, digits, _ or -");
                 const scripted = b.scriptUsed;
                 await b.goto(url, { html: params.html, fresh: true });
+                if (which === "operator") {
+                  // This Chrome reports no dialogs and no requests: the page is asked, and its HTML is fetched as evidence.
+                  const sent = await sendRequest({ url, ...(account ? { account: account.name } : {}) }, ctx?.cwd);
+                  if (!sent.ok) return no(sent.text);
+                  b.saved.push(`GET ${url.slice(0, 160)} -> ${sent.status} (${sent.body.length} bytes) ${path.basename(sent.evidence ?? "")}`);
+                  await new Promise((r) => setTimeout(r, 4000));
+                  const raw = await b.evaluate(`"PIB"+JSON.stringify({title:document.title,global:typeof window[${JSON.stringify(marker)}]==="string"?window[${JSON.stringify(marker)}]:null,origin:location.origin})+"PIB"`);
+                  const got = /PIB(\{.*\})PIB/s.exec(raw)?.[1] ?? "";
+                  let live: { title?: string; global?: unknown; origin?: string } = {};
+                  try {
+                    live = JSON.parse(got);
+                  } catch {
+                    try {
+                      live = JSON.parse(JSON.parse(`"${got}"`));
+                    } catch {
+                      /* nothing to read */
+                    }
+                  }
+                  const how = ranInPage(marker, url, sent.body, live);
+                  if (how) b.fired.push({ type: how, message: marker, url: page(), in_scope: checkUrl(page(), scope).allowed });
+                }
                 const fired = b.fired.filter((f) => f.message.includes(marker));
                 const hits = fired.filter((f) => f.in_scope);
                 const main = b.saved.find((x) => x.startsWith("GET ")) ?? "";
@@ -254,8 +275,7 @@ export default function powerTools(pi: ExtensionAPI) {
           const dear = refuseSpend(s?.run_id ? openDb(currentDbPath()) : undefined, s?.run_id, "2captcha", "solve");
           if (dear) return no(`REFUSED: ${dear}`);
         }
-        if (realOnly(params.url) || (!params.url && lastReal.get(ctx?.cwd ?? ""))) return no("No captcha is solved on a host that is reached through the operator's own Chrome. Record the step as BLOCKED and name the page: the operator decides.");
-        const which = params.chrome ?? settings().browser?.chrome ?? "hidden";
+        const which = realOnly(params.url) || (!params.url && lastReal.get(ctx?.cwd ?? "")) ? "operator" : (params.chrome ?? settings().browser?.chrome ?? "hidden");
         if (which === "operator") {
           const miss = await operatorMissing();
           if (miss) return no(`The operator's Chrome is not linked: ${miss}. Use chrome: hidden.`);

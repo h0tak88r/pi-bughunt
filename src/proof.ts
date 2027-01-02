@@ -125,6 +125,24 @@ function readVisit(dir: string, name: string): Visit | string {
   }
 }
 
+/**
+ * Did script of ours run, when only the page itself can be asked (the operator's own Chrome)? A page that repeats our
+ * text is no proof, so only two things count: a global variable with the marker's name that holds the page's origin, or
+ * a title that is exactly the marker while the address and the page as it was sent have it nowhere but inside a script.
+ */
+export function ranInPage(marker: string, url: string, html: string, live: { title?: string; global?: unknown; origin?: string }): "global" | "title" | "" {
+  if (typeof live.global === "string" && live.origin && live.global === live.origin) return "global";
+  let address = url;
+  try {
+    address = `${url} ${decodeURIComponent(url)}`;
+  } catch {
+    /* keep */
+  }
+  if (live.title !== marker || address.includes(marker) || !html.includes(marker)) return "";
+  const outside = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+  return outside.includes(marker) ? "" : "title";
+}
+
 /** Script of ours ran in a page of the target, and somebody else than the victim put it there. */
 function checkBrowser(dir: string, claim: ProofClaim): ProofResult {
   const no = (reason: string): ProofResult => ({ ok: false, reason });
@@ -147,6 +165,11 @@ function checkBrowser(dir: string, claim: ProofClaim): ProofResult {
   }
   if (url.includes(m) || a.visit.url.includes(m)) return { ok: true, reason: "a link with the payload runs script in the target's page" };
   if (a.visit.attacker_html?.includes(m)) return { ok: true, reason: "an attack page makes the target's page run our script" };
+  // The link names a source of ours, and the page loads the script from there: the same page without that part runs nothing.
+  if (URL.canParse(a.visit.url) && URL.canParse(c.visit.url) && !a.visit.attacker_html) {
+    const [x, y] = [new URL(a.visit.url), new URL(c.visit.url)];
+    if (x.origin === y.origin && x.pathname === y.pathname && [...x.searchParams].some(([k, v]) => y.searchParams.get(k) !== v)) return { ok: true, reason: "a link makes the target's page load script of ours from elsewhere and run it" };
+  }
   // Stored: who sent the payload, and who saw it?
   for (const f of fs.readdirSync(dir).filter((n) => /^http-\d+-.*\.json$/.test(n)).sort()) {
     const x = read(dir, f);

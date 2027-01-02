@@ -28,6 +28,7 @@ import { clampAllowance } from "./planner.ts";
 import { targetAllowed, siblingHosts, appDir, appFile, appHost, appOverview, appSecrets, appsInScope, appTool as appToolThere, playFile, playSignIn } from "./apps.ts";
 import { appData, listAvds, pickAvd, quote, startDevice } from "./devices.ts";
 import { searchSkills } from "./skills.ts";
+import { checkProof, ranInPage } from "./proof.ts";
 import { ROLE_BY_ID, roleOf, roleSkills } from "./roles.ts";
 import { authzScan, bare, searchTraffic } from "./shared.ts";
 import { costOf, METERED_CAP, refuseSpend } from "./spend.ts";
@@ -701,8 +702,8 @@ export async function runMustChecks(): Promise<Check[]> {
 
   await check("a tool that costs money waits for the operator's yes; one that speaks for them never runs", () => {
     const r = newRun("spend");
-    const kinds = [costOf("sms1001", "order_number"), costOf("sms1001", "get_pricing"), costOf("2captcha", "solve_turnstile"), costOf("tempnumber", "purchase-number"), costOf("unknown", "buy_thing"), costOf("browse", "execute"), costOf("hackerone", "submit_report"), costOf("hackerone", "search_reports"), costOf("autoar", "raw_http"), costOf("autoar", "programs", { action: "delete" }), costOf("autoar", "programs", { action: "list" }), costOf("sec-88", "sendFeedback"), costOf("google-workspace-x", "set_drive_file_permissions"), costOf("tavily", "tavily_search"), costOf("patchright", "browser_resize")].join();
-    if (kinds !== "spends,free,spends,spends,spends,spends,speaks,free,speaks,speaks,free,speaks,speaks,metered,free") return kinds;
+    const kinds = [costOf("sms1001", "order_number"), costOf("sms1001", "get_pricing"), costOf("2captcha", "solve_turnstile"), costOf("tempnumber", "purchase-number"), costOf("unknown", "buy_thing"), costOf("mac-computer-use", "click"), costOf("browse", "execute"), costOf("hackerone", "submit_report"), costOf("hackerone", "search_reports"), costOf("autoar", "raw_http"), costOf("autoar", "programs", { action: "delete" }), costOf("autoar", "programs", { action: "list" }), costOf("sec-88", "sendFeedback"), costOf("google-workspace-x", "set_drive_file_permissions"), costOf("tavily", "tavily_search"), costOf("patchright", "browser_resize")].join();
+    if (kinds !== "spends,free,spends,spends,spends,spends,free,speaks,free,speaks,speaks,free,speaks,speaks,metered,free") return kinds;
     const ask = () => refuseSpend(db, r.id, "sms1001", "order_number");
     const first = Boolean(ask()) && Boolean(ask());
     const questions = listBlockers(db, r.id).filter((b) => b.kind === "spend");
@@ -827,6 +828,29 @@ export async function runMustChecks(): Promise<Check[]> {
     const other = await startDevice({ platform: "desktop", id: "X" }, { ...scope, run_id: 1 }, "2", tmp).then(() => "STARTED", () => "no");
     const good = pickAvd(listAvds(home))?.name;
     return (good === "Good" && same && bad === "no,no,no" && other === "no") || `${good} ${same} ${bad} ${other}`;
+  });
+
+  await check("XSS in the operator's Chrome: a run counts, repeated text does not", () => {
+    const u = "https://a.test/p?key=ours";
+    const page = (inner: string, title = "Shop") => `<html><head><title>${title}</title></head><body>${inner}</body></html>`;
+    const live = (title: string, global: unknown = null) => ({ title, global, origin: "https://a.test" });
+    const code = '<script>document.title="pibh48213"</script>';
+    const got = [
+      ranInPage("pibh48213", u, page(code), live("pibh48213")),
+      ranInPage("pibh48213", u, page("x"), live("Shop", "https://a.test")),
+      ranInPage("pibh48213", u, page(code), live("Shop")),
+      ranInPage("pibh48213", u, page("pibh48213", "pibh48213"), live("pibh48213")),
+      ranInPage("pibh48213", "https://a.test/?q=pibh48213", page(code), live("pibh48213")),
+      ranInPage("pibh48213", u, page("x"), live("Shop", "https://evil.test")),
+    ].join();
+    const dir = path.join(tmp, "xss-link");
+    fs.mkdirSync(dir, { recursive: true });
+    const visit = (n: string, url: string, ran: boolean) => fs.writeFileSync(path.join(dir, `browser-0${n}-x.json`), JSON.stringify({ at: "2027-01-01", visit: { url, account: null, attacker_html: null, script_used_before: false }, marker: "pibh48213", fired: ran ? [{ type: "title", url, in_scope: true }] : [], requests: ["GET"] }));
+    visit("1", u, true);
+    visit("2", "https://a.test/p", false);
+    visit("3", "https://a.test/other", false);
+    const claim = (control: string) => checkProof(dir, "xss", { kind: "browser", attack: "browser-01-x.json", control, marker: "pibh48213" } as never, []).ok;
+    return (got === "title,global,,,," && claim("browser-02-x.json") && !claim("browser-03-x.json")) || `${got} ${claim("browser-02-x.json")} ${claim("browser-03-x.json")}`;
   });
 
   await check("no real order, payment, message to a person or end of the shared session", () => {

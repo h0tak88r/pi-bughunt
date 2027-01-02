@@ -38,6 +38,8 @@ Fixed:
 - Report drafts take their severity from the CVSS vector and say when the worker claimed more, name the fields that only the attack shows, put each request below its step, and hide phone numbers.
 - One slow answer of the planner ended a whole hunt. It is asked once more, and the hunt goes on with the checks that wait; the watchdog starts a hunt again that broke.
 - Workers repeat what refused a guest as one of our accounts.
+- Agents use the operator's Chrome freely: scripts that send requests, sign-in with our accounts, proof of XSS. Only the program's limits stand there.
+- XSS can be proven in the operator's own Chrome (`xss_check`), also when the page loads the script from a source that the link names. Such a check could only end as partial before.
 - **MCP servers of a target.** The AI agent has a skill for them (`playbooks/hunt-mcp`): finding them, OAuth, sessions, who may call which tool, and whose data it gives.
 - **Test devices.** The app agents run an app on a throwaway emulator copy whose traffic is checked and saved, on a phone at the cable, or on a virtual iPhone (tool `device`, command `devices`).
 - **One memory.** Agents search all requests of the team, send one again as another account, and compare who gets what (tool `traffic`). After each round an authorization scan does that for every new request of our accounts.
@@ -46,7 +48,7 @@ Fixed:
 - **Autonomy.** `config set autonomy full`: agents get every tool a run permits and follow what they find; the planner asks only for what no program can get. The red lines stay in code.
 - **Specialists.** The planner names one of ten agents per check (Android, iOS, desktop, client-side and injections, authorization, authentication, business logic, server and cloud, API, AI), each with its own skills. `agents` lists them.
 - **Apps.** Mobile and desktop apps in the scope were left out. They are now fetched (connected phone, apkeep, ipatool), unpacked and read by their own agents. `apps` shows them.
-- **Money.** MCP tools that buy something or use paid credit wait for your yes, in code. Tools that act in your name, drive your own browser or desktop, or send requests past the scope check are refused too; until now only the instructions said so.
+- **Money.** MCP tools that buy something or use paid credit wait for your yes, in code. Tools that act in your name, drive your desktop, or send requests past the scope check are refused too; until now only the instructions said so.
 - `browser.hosts`: hosts that refuse programs are reached through your own Chrome, with your leave. Requests from there were neither checked nor saved one by one; now they are, like all others.
 - Only the same method, host and address make a find a duplicate. One that leaks the same fields at another address is announced as a possible duplicate, and you decide (`dup F5`, `dup F5 --not`).
 - The terminal announces a bug once: a second sight of a known bug is marked in the same step as the verdict, and the status counts it apart. The title names the request that proved the bug.
