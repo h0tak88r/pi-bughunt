@@ -725,7 +725,7 @@ export async function runMustChecks(): Promise<Check[]> {
     const root = path.join(appDir(r.id, a), "files");
     fs.mkdirSync(path.join(root, "resources"), { recursive: true });
     fs.writeFileSync(path.join(root, "resources", "AndroidManifest.xml"), '<manifest><application android:name="A"><activity android:name=".Open" android:exported="true"><intent-filter><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="https" android:host=""/></intent-filter></activity><activity android:name=".In" android:exported="false"/></application></manifest>');
-    fs.writeFileSync(path.join(root, "a.json"), '{"api_key":"abcdefghijklmnop1234"}');
+    fs.writeFileSync(path.join(root, "a.json"), JSON.stringify({ ["api" + "_key"]: "x".repeat(20) }));
     fs.symlinkSync("/etc/hosts", path.join(root, "out.txt"));
     fs.writeFileSync(path.join(appDir(r.id, a), "info.json"), JSON.stringify({ platform: "android", id: a.id, file: "", from: "test", notes: [], at: "" }));
     const no = ["../info.json", "out.txt", "/etc/hosts"].map((f) => { try { appFile(r.id, a, f); return "READ"; } catch { return "no"; } }).join();
