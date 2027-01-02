@@ -120,6 +120,25 @@ async function fromDevice(id: string, dir: string): Promise<string | undefined> 
   return undefined;
 }
 
+/** Where apkeep's Google Play sign-in is kept; only this user can read it. */
+export const playFile = (): string => path.join(process.env.HOME ?? "", ".config", "apkeep", "apkeep.ini");
+
+/** Trade the one-time token of Google's sign-in page for apkeep's own, and keep that one. Neither is printed. */
+export async function playSignIn(email: string, token: string, exec: (cmd: string, args: string[]) => Promise<Out> = (c, a) => run(c, a, 1)): Promise<string | undefined> {
+  const apkeep = appTool("apkeep");
+  if (!apkeep) return "apkeep is not installed (brew install apkeep)";
+  if (!/^[^\s@=\[\]]+@[^\s@=\[\]]+$/.test(email)) return "that is not an e-mail address";
+  if (!/^oauth2_4\/[\w./+=-]{20,}$/.test(token)) return "that is not the cookie oauth_token: its value starts with oauth2_4/";
+  const r = await exec(apkeep, ["-e", email, "--oauth-token", token]);
+  const aas = /\baas_et\/[\w./+=-]{20,}/.exec(r.text)?.[0];
+  if (!aas) return `Google did not accept it; the cookie works once and not for long, so sign in again and copy it anew (${r.text.replaceAll(token, "…").replace(/\s+/g, " ").slice(0, 160)})`;
+  const file = playFile();
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, `[google]\nemail = ${email}\naas_token = ${aas}\n`, { mode: 0o600 });
+  fs.chmodSync(file, 0o600);
+  return undefined;
+}
+
 async function fetchAndroid(a: ScopeApp, dir: string): Promise<{ from: string; why?: string }> {
   const device = await fromDevice(a.id, dir);
   if (device) return { from: device };
@@ -127,7 +146,7 @@ async function fetchAndroid(a: ScopeApp, dir: string): Promise<{ from: string; w
   if (!apkeep) return { from: "", why: "the app is on no connected device and apkeep is not installed (brew install apkeep)" };
   const have = (): boolean => files(dir, /\.(?:apk|xapk|apks|apkm)$/i).length > 0;
   // apkeep keeps the operator's Google Play sign-in in a file of its own; without one this source is left out.
-  const ini = path.join(process.env.HOME ?? "", ".config", "apkeep", "apkeep.ini");
+  const ini = playFile();
   const play = fs.existsSync(ini) && /\[google\]/.test(fs.readFileSync(ini, "utf8"));
   if (play) {
     await run(apkeep, ["-a", a.id, "-d", "google-play", "-o", "split_apk=true", "-i", ini, dir], 8);
@@ -135,7 +154,7 @@ async function fetchAndroid(a: ScopeApp, dir: string): Promise<{ from: string; w
   }
   await run(apkeep, ["-a", a.id, dir], 8);
   if (have()) return { from: "APKPure (a mirror, not Google Play)" };
-  return { from: "", why: `it is on no connected device, ${play ? "Google Play did not give it to your account" : `apkeep has no Google Play sign-in (${ini})`}, and the mirror APKPure does not have it` };
+  return { from: "", why: `it is on no connected device, ${play ? "Google Play did not give it to your account" : "apkeep is not signed in to Google Play (pi-bughunt apps login)"}, and the mirror APKPure does not have it` };
 }
 
 /** Apple's public record of the app: its bundle id and price. */

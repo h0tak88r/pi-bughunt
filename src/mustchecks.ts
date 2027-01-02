@@ -24,7 +24,7 @@ import { checkHost, FIRST_PAUSE_MS, HOST_PAUSE_MS, noteHostResult, pausedUntil, 
 import { mayLookUp } from "./smartrecon.ts";
 import { checkSafety } from "./safety.ts";
 import { alikeFinding, sameFinding, titleOf } from "./validator.ts";
-import { appDir, appFile, appHost, appOverview, appSecrets, appsInScope } from "./apps.ts";
+import { appDir, appFile, appHost, appOverview, appSecrets, appsInScope, appTool as appToolThere, playFile, playSignIn } from "./apps.ts";
 import { roleOf } from "./roles.ts";
 import { costOf, METERED_CAP, refuseSpend } from "./spend.ts";
 import { scopeFromCsv } from "./program.ts";
@@ -734,6 +734,21 @@ export async function runMustChecks(): Promise<Check[]> {
     const told = buildWorkerPrompt(db, r, { ...scope, in_scope: ["a.test"] }, cell, "b");
     const good = /\.Open exported=true BROWSABLE \| scheme=https host=\(EMPTY\)/.test(seen) && !seen.includes(".In ") && appSecrets(r.id, a).length === 1 && told.includes("You are the Android Hunter");
     return (old === "android:com.example.shop" && who === "android,authorization,business-logic,client-injection,authentication" && !all.length && no === "no,no,no" && good) || `${old} | ${who} | ${all} | ${no} | ${good} | ${seen.slice(0, 300)}`;
+  });
+
+  await check("the Google Play sign-in keeps its token to itself", async () => {
+    const home = process.env.HOME;
+    process.env.HOME = path.join(tmp, "home");
+    try {
+      const cookie = `oauth2_4/${"a".repeat(30)}`;
+      const bad = [await playSignIn("me@box.test", "ya29.x"), await playSignIn("me", cookie), await playSignIn("me@box.test", cookie, async () => ({ ok: false, text: `error for ${cookie}` }))];
+      if (!appToolThere("apkeep")) return true;
+      if (bad.some((b) => !b || b.includes(cookie)) || fs.existsSync(playFile())) return bad.join(" | ");
+      const good = await playSignIn("me@box.test", cookie, async () => ({ ok: true, text: `AAS Token: aas_et/${"b".repeat(30)}` }));
+      return (!good && (fs.statSync(playFile()).mode & 0o077) === 0 && fs.readFileSync(playFile(), "utf8").includes("aas_et/")) || String(good);
+    } finally {
+      process.env.HOME = home;
+    }
   });
 
   await check("no real order, payment, message to a person or end of the shared session", () => {

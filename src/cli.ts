@@ -86,7 +86,7 @@ import { emptyTrash, exportRun, findTrash, importRun, KEEP_DAYS, listTrash, rest
 import { BROKE, checkHunts, installWatchdog, logLines, removeWatchdog, ROUNDS_USED, watchdogStatus } from "./watchdog.ts";
 import { listKnown, matchKnown, saveKnown } from "./known.ts";
 import { endpointsOf } from "./notes.ts";
-import { appHost, appsInScope, appInfo, prepareApps } from "./apps.ts";
+import { appHost, appsInScope, appInfo, playFile, playSignIn, prepareApps } from "./apps.ts";
 import { ROLES, roleOf, roleSkills } from "./roles.ts";
 import { allowSpend, costOf, forbidSpend, listSpends, METERED_CAP } from "./spend.ts";
 import { addAccountHosts, dropSilentHosts, parkHopeless } from "./preflight.ts";
@@ -294,8 +294,39 @@ function cmdAllow(db: DatabaseSync, parsed: Parsed): void {
   for (const r of rows) console.log(`  #${r.id} ${r.host} ids=${(JSON.parse(r.ids) as string[]).join(",")} cell=${r.cell_id ?? "all"} — ${r.reason ?? ""}`);
 }
 
+/** Sign apkeep in to Google Play. Typed by the operator in a terminal: no agent and no log sees the token. */
+async function appsLogin(): Promise<void> {
+  if (!process.stdin.isTTY) throw new Error("run this yourself in a terminal: pi-bughunt apps login");
+  console.log(`Google Play sign-in for apkeep. Use a spare Google account: Google may close an account that is used like this.
+
+1. Open this page in Chrome, open the developer tools (cmd+option+I) and their tab Application:
+   https://accounts.google.com/EmbeddedSetup
+2. Sign in and click "I agree". The page may keep loading; that is fine.
+3. Application > Cookies > https://accounts.google.com > oauth_token: copy its value (it starts with oauth2_4/).
+   It works once, for a few minutes.
+`);
+  const { createInterface } = await import("node:readline/promises");
+  const { spawnSync } = await import("node:child_process");
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const echo = (on: boolean) => spawnSync("stty", [on ? "echo" : "-echo"], { stdio: "inherit" });
+  try {
+    const email = (await rl.question("E-mail of that account: ")).trim();
+    echo(false);
+    const token = (await rl.question("Paste the cookie (it stays invisible), then enter: ")).trim();
+    echo(true);
+    console.log("");
+    const why = await playSignIn(email, token);
+    if (why) throw new Error(why);
+  } finally {
+    echo(true);
+    rl.close();
+  }
+  console.log(`Signed in. Kept in ${playFile()}, readable only by you. Next: pi-bughunt apps fetch --again`);
+}
+
 /** Apps in scope: what is here, and fetching what is not. */
 async function cmdApps(db: DatabaseSync, parsed: Parsed): Promise<void> {
+  if (parsed.positional[0] === "login") return appsLogin();
   const run = resolveRun(db, parsed.flags);
   const scope = scopeFromRun(run);
   const brief = run.brief_path && fs.existsSync(run.brief_path) ? fs.readFileSync(run.brief_path, "utf8") : "";
@@ -1542,9 +1573,10 @@ Your decisions
   routes [FILE.apk|.xapk|.ipa|LIST.md] [--host H]
        what a signed-in user can do; with a file, add the routes of an app or a list. Files next to the brief or the
        accounts are found by themselves
-  apps [fetch [--again]]
+  apps [fetch [--again]] | apps login
        the mobile and desktop apps in scope. A hunt fetches them by itself: Android from a connected phone or with
-       apkeep, iPhone with ipatool (free apps only), desktop programs from the folder "apps" next to the policy file
+       apkeep, iPhone with ipatool (free apps only), desktop programs from the folder "apps" next to the policy file;
+       login connects apkeep to Google Play, once, in your own terminal
   agents                           the specialists, what each takes and which skills it has
   spend | spend allow SERVER.TOOL [TIMES] | spend rm SERVER.TOOL
        tools that cost money are refused until you allow them here or answer the question with yes

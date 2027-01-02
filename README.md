@@ -206,6 +206,8 @@ Change one with `pi-bughunt config set agents.ios.skills hunt-ios,test-mobile`, 
 
 When the scope names mobile or desktop apps, a hunt fetches and unpacks them by itself while the first checks run, and queues first looks for their specialists. Android comes from a connected phone or emulator, else through `apkeep` (Google Play when apkeep is signed in there, else a mirror; package name and signature are checked). iPhone apps come through `ipatool` when it is signed in, free apps only. Desktop programs have no store: put the installer into a folder `apps` next to the policy file. What cannot be fetched becomes one question to you. `pi-bughunt apps` shows them, `apps fetch --again` tries again.
 
+`pi-bughunt apps login` connects apkeep to Google Play once, in your own terminal; the token is never shown to an agent. Use a spare account, since Google may close one that is used like this.
+
 Needed: `brew install apkeep ipatool jadx`, and the Android build-tools for the signature. Apps are only read, never run. The code of an App Store download is encrypted, so an iPhone app shows its settings, scripts and links but not its program code. A bug seen only in code is a lead, not a finding, until something shows that it works.
 
 ## Your accounts
