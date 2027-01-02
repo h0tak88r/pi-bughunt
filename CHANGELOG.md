@@ -39,6 +39,7 @@ Fixed:
 - One slow answer of the planner ended a whole hunt. It is asked once more, and the hunt goes on with the checks that wait; the watchdog starts a hunt again that broke.
 - Workers repeat what refused a guest as one of our accounts.
 - Agents use the operator's Chrome freely: scripts that send requests, sign-in with our accounts, proof of XSS. Only the program's limits stand there.
+- In the operator's Chrome every agent keeps to its own tab. They could read each other's, and `xss_check` read the wrong one.
 - XSS can be proven in the operator's own Chrome (`xss_check`), also when the page loads the script from a source that the link names. Such a check could only end as partial before.
 - **MCP servers of a target.** The AI agent has a skill for them (`playbooks/hunt-mcp`): finding them, OAuth, sessions, who may call which tool, and whose data it gives.
 - **Test devices.** The app agents run an app on a throwaway emulator copy whose traffic is checked and saved, on a phone at the cable, or on a virtual iPhone (tool `device`, command `devices`).

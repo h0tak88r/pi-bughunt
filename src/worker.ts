@@ -40,6 +40,7 @@ import { maskString } from "./mask.ts";
 import { appInfo, appOf, readyApps } from "./apps.ts";
 import { skillForClass } from "./matrix.ts";
 import { releaseDevice } from "./devices.ts";
+import { closeOperatorTabs } from "./operator-browser.ts";
 import { mainSkill, roleOf, roleSkills } from "./roles.ts";
 import { RACE_MAX } from "./race.ts";
 import { findModel, workerModel } from "./models.ts";
@@ -727,6 +728,7 @@ export async function runCellWorker(ctx: RunCellContext, cell: CellRow): Promise
     unregisterCwdContext(cwd);
     releaseDevice(String(cell.id));
     await closeBrowsers(workerScope, cell.id);
+    await closeOperatorTabs(run.id, cell.id);
     for (const d of ["bodies", "scripts"]) fs.rmSync(path.join(cwd, d), { recursive: true, force: true });
   }
 

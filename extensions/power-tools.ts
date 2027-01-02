@@ -194,7 +194,7 @@ export default function powerTools(pi: ExtensionAPI) {
                   if (!sent.ok) return no(sent.text);
                   b.saved.push(`GET ${url.slice(0, 160)} -> ${sent.status} (${sent.body.length} bytes) ${path.basename(sent.evidence ?? "")}`);
                   await new Promise((r) => setTimeout(r, 4000));
-                  const raw = await b.evaluate(`"PIB"+JSON.stringify({title:document.title,global:typeof window[${JSON.stringify(marker)}]==="string"?window[${JSON.stringify(marker)}]:null,origin:location.origin})+"PIB"`);
+                  const raw = await (b as OperatorBrowser).ask(`"PIB"+JSON.stringify({title:document.title,global:typeof window[${JSON.stringify(marker)}]==="string"?window[${JSON.stringify(marker)}]:null,origin:location.origin})+"PIB"`);
                   const got = /PIB(\{.*\})PIB/s.exec(raw)?.[1] ?? "";
                   let live: { title?: string; global?: unknown; origin?: string } = {};
                   try {
