@@ -1,3 +1,4 @@
+import type { ScopeApp } from "./apps.ts";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -65,6 +66,10 @@ export interface ScopeConfig {
   in_scope: string[];
   out_of_scope?: string[];
   third_party?: string[];
+  /** Mobile and desktop apps the program names (apps.ts). */
+  apps?: ScopeApp[];
+  /** The specialist of this check (roles.ts). */
+  role?: string;
   /** Hosts the program names as test systems. Every other host is treated as production. */
   test_hosts?: string[];
   /** JSON file with our own test accounts (passwords inside: never copied into a prompt or evidence). */
@@ -85,6 +90,8 @@ export interface ScopeConfig {
     signup?: boolean;
     race?: boolean;
     callback?: boolean;
+    /** Hosts that an app in scope calls, below the program's own domains, count as in scope too. */
+    siblings?: boolean;
     /** Real orders, payments and messages to people. Off unless the operator turns it on. */
     real?: boolean;
   };

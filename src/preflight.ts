@@ -3,6 +3,7 @@ import tls from "node:tls";
 import type { DatabaseSync } from "node:sqlite";
 import { accountsForHost, loadAccounts, sessionFor } from "./accounts.ts";
 import { listCells, listHosts, parkCell, unparkCell, upsertFeature, upsertHost, type RunRow } from "./ledger.ts";
+import { appOf } from "./apps.ts";
 import { isStaticFile } from "./routes.ts";
 import { SIGNUP, signupMissing, signupsLeft } from "./signup.ts";
 import { checkHost, pausedUntil, type ScopeConfig } from "./scope.ts";
@@ -51,6 +52,8 @@ export function parkHopeless(db: DatabaseSync, run: RunRow, scope: ScopeConfig):
     else if (isStaticFile({ name: c.feature, endpoint: null }) && !/^\[/.test(c.hint ?? "")) why = STATIC_FILE;
     else if (c.note?.startsWith(SILENT) && Date.now() - Date.parse(c.note.slice(SILENT.length)) < RETRY_MS) why = c.note;
     else if (c.note?.startsWith(PAUSED) && Date.parse(c.note.slice(PAUSED.length)) > Date.now()) why = c.note;
+    // An app is a folder on this machine: nothing there is silent, paused or without an account.
+    if (appOf(c.host)) why = "";
     if (why && c.state === "queued") {
       parkCell(db, c.id, why);
       parked++;
@@ -82,7 +85,7 @@ export async function addAccountHosts(db: DatabaseSync, run: RunRow, scope: Scop
 export async function dropSilentHosts<T extends { id: number; run_id: number; host: string }>(db: DatabaseSync, cells: T[], test = answers): Promise<T[]> {
   const up = new Map<string, boolean>();
   const seen = new Map(cells.length ? listHosts(db, cells[0].run_id).map((h) => [h.host, [...String(h.notes ?? "").matchAll(/https?:\/\/[^\s/:]+:(\d+)/g)].map((m) => Number(m[1]))]) : []);
-  await Promise.all([...new Set(cells.map((c) => c.host))].map(async (h) => up.set(h, await test(h, seen.get(h)))));
+  await Promise.all([...new Set(cells.map((c) => c.host))].map(async (h) => up.set(h, appOf(h) ? true : await test(h, seen.get(h)))));
   return cells.filter((c) => {
     const until = pausedUntil(c.host);
     if (until) {

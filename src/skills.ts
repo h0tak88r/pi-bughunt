@@ -9,7 +9,7 @@ import { expandHome, settings } from "./settings.ts";
  */
 const BUILT_IN = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "playbooks");
 const ROOTS = [...(settings().skills_dirs ?? []).map(expandHome), ...[".claude/skills", ".agents/skills", ".config/opencode/skills", ".pi/agent/skills"].map((d) => path.join(os.homedir(), d)), BUILT_IN];
-const ALLOWED = /^(hunt-[\w-]+|gotchas|security-arsenal|web2-vuln-classes|test-(?:xss|idor|jwt|oauth|cors|csrf|graphql|mass-assignment|business-logic|ssrf|xxe|web-cache|api)|report-writing|evidence-hygiene|osint-methodology|offensive-osint|bug-bounty-checklist|bb-methodology)$/;
+const ALLOWED = /^(hunt-[\w-]+|gotchas|security-arsenal|web2-vuln-classes|test-(?:xss|idor|jwt|oauth|cors|csrf|graphql|mass-assignment|business-logic|ssrf|xxe|web-cache|api|mobile)|performing-thick-client-application-penetration-test|interceptor-(?:ios|macos)|report-writing|evidence-hygiene|osint-methodology|offensive-osint|bug-bounty-checklist|bb-methodology)$/;
 const NOT_FOR_WORKERS = /^hunt-(dispatch|sandbox-escape)$/;
 
 export function skillDir(name: string): string | undefined {
@@ -68,10 +68,10 @@ function sections(skill: string, file: string, text: string): Section[] {
   return out;
 }
 
-export function searchSkills(query: string, only?: string, max = 6): Section[] {
+export function searchSkills(query: string, only?: string, max = 6, mine?: string[]): Section[] {
   const words = [...new Set(query.toLowerCase().split(/[^a-z0-9_.-]+/).filter((w) => w.length > 2))];
   if (!words.length) return [];
-  const names = only ? [only] : skillNames();
+  const names = only ? [only] : (mine ?? skillNames());
   const all = names.flatMap((n) => {
     const dir = skillDir(n);
     return dir ? walk(dir).flatMap((f) => sections(n, f, fs.readFileSync(path.join(dir, f), "utf8"))) : [];

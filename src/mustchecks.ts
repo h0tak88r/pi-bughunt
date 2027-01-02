@@ -7,7 +7,7 @@ import { callbackServer } from "./callback-server.mjs";
 import { callbackHits, newCallback } from "./callbacks.ts";
 import { createDashboardServer, refuseForeign } from "./dashboard.ts";
 import { allHunts } from "./hunts.ts";
-import { addForbidden, addBlocker, addFinding, addUsage, answerBlocker, createRun, digDeeper, finishCell, getCell, getRun, insertCells, insertDreamCells, KNOWN_CLASSES, listForbidden, removeForbidden, leadsOf, listCells, listFeatures, listFindings, openDb, openLeads, renderStatus, reopenCell, setNeed, setNote, setOutcome, setRunScope, SIGNED_IN, updateFinding, upsertHost, usageOf, type RunRow } from "./ledger.ts";
+import { addForbidden, addBlocker, addFinding, addUsage, answerBlocker, createRun, digDeeper, finishCell, getCell, getRun, insertCells, insertDreamCells, KNOWN_CLASSES, listForbidden, removeForbidden, leadsOf, listBlockers, listCells, listFeatures, listFindings, openDb, openLeads, renderStatus, reopenCell, setNeed, setNote, setOutcome, setRunScope, SIGNED_IN, updateFinding, upsertHost, usageOf, type RunRow } from "./ledger.ts";
 import { BUG_CLASSES } from "./matrix.ts";
 import { askedBefore, autoAnswer } from "./permissions.ts";
 import { grepFiles } from "./pagefiles.ts";
@@ -24,6 +24,11 @@ import { checkHost, FIRST_PAUSE_MS, HOST_PAUSE_MS, noteHostResult, pausedUntil, 
 import { mayLookUp } from "./smartrecon.ts";
 import { checkSafety } from "./safety.ts";
 import { alikeFinding, sameFinding, titleOf } from "./validator.ts";
+import { clampAllowance } from "./planner.ts";
+import { siblingHosts, appDir, appFile, appHost, appOverview, appSecrets, appsInScope, appTool as appToolThere, playFile, playSignIn } from "./apps.ts";
+import { roleOf } from "./roles.ts";
+import { costOf, METERED_CAP, refuseSpend } from "./spend.ts";
+import { scopeFromCsv } from "./program.ts";
 import { expiresAt, readSession, saveSession, shellWords } from "./sessions.ts";
 import { importTraffic, routeOf } from "./traffic.ts";
 import { exportRun, importRun, listTrash, restoreRun, trashRun } from "./trash.ts";
@@ -689,6 +694,75 @@ export async function runMustChecks(): Promise<Check[]> {
     const run = new Function("window", "fetch", `return ${code}`) as (w: object, f: unknown) => Promise<string>;
     const out = await run({}, async (u: string, i: { body: string; redirect: string }) => (seen.push(u, i.body, i.redirect), new Response("hi", { status: 201 })));
     return (no && yes && /"status":201/.test(out) && seen.join("|") === 'https://a.example.test/"</script>|{"a":"`${1}"}|manual') || `${no} ${yes} ${out} ${seen.join("|")}`;
+  });
+
+  await check("a tool that costs money waits for the operator's yes; one that speaks for them never runs", () => {
+    const r = newRun("spend");
+    const kinds = [costOf("sms1001", "order_number"), costOf("sms1001", "get_pricing"), costOf("2captcha", "solve_turnstile"), costOf("tempnumber", "purchase-number"), costOf("unknown", "buy_thing"), costOf("browse", "execute"), costOf("hackerone", "submit_report"), costOf("hackerone", "search_reports"), costOf("autoar", "raw_http"), costOf("autoar", "programs", { action: "delete" }), costOf("autoar", "programs", { action: "list" }), costOf("sec-88", "sendFeedback"), costOf("google-workspace-x", "set_drive_file_permissions"), costOf("tavily", "tavily_search"), costOf("patchright", "browser_resize")].join();
+    if (kinds !== "spends,free,spends,spends,spends,spends,speaks,free,speaks,speaks,free,speaks,speaks,metered,free") return kinds;
+    const ask = () => refuseSpend(db, r.id, "sms1001", "order_number");
+    const first = Boolean(ask()) && Boolean(ask());
+    const questions = listBlockers(db, r.id).filter((b) => b.kind === "spend");
+    if (!first || questions.length !== 1 || autoAnswer(questions[0].question)) return "asked wrongly";
+    answerBlocker(db, questions[0].id, "yes, if it is cheap");
+    if (!ask()) return "an unclear answer allowed it";
+    answerBlocker(db, questions[0].id, "yes 2");
+    const used = [ask(), ask(), ask()].map((x) => (x ? "no" : "ok")).join();
+    for (let i = 0; i < METERED_CAP; i++) if (refuseSpend(db, r.id, "tavily", "tavily_search")) return `the allowance ended after ${i}`;
+    return (used === "ok,ok,no" && Boolean(refuseSpend(db, r.id, "tavily", "tavily_search")) && Boolean(refuseSpend(db, r.id, "hackerone", "submit_report"))) || used;
+  });
+
+  await check("apps are found in a scope list, get their own specialist, and nobody reads outside them", () => {
+    const csv = path.join(tmp, "apps.csv");
+    fs.writeFileSync(csv, "identifier,asset_type,instruction,eligible_for_submission\napp.example.test,URL,,true\ncom.example.shop,GOOGLE_PLAY_APP_ID,Order ahead,true\n123456789,APPLE_STORE_APP_ID,,true\ncom.example.old,GOOGLE_PLAY_APP_ID,,false\nExample Desktop,DOWNLOADABLE_EXECUTABLES,,true\n");
+    const sc = scopeFromCsv(csv);
+    const found = (sc.scope.apps ?? []).map(appHost).join();
+    if (found !== "android:com.example.shop,ios:123456789,desktop:Example Desktop" || sc.scope.in_scope.join() !== "app.example.test") return found;
+    const old = appsInScope({ in_scope: [] }, "## Assets\n- OUT OF SCOPE: com.example.old (GOOGLE_PLAY_APP_ID)\n- com.example.shop (GOOGLE_PLAY_APP_ID): note\n").map(appHost).join();
+    const who = [["android:com.example.shop", "auth-bypass", "authorization"], ["a.test", "idor", ""], ["a.test", "idor", "business-logic"], ["a.test", "xss", "ios"], ["a.test", "oauth", "nobody"]].map(([host, cls, role]) => roleOf({ host, cls, role })?.id).join();
+    const all = KNOWN_CLASSES.filter((c) => !roleOf({ host: "a.test", cls: c }));
+    const r = newRun("apps");
+    const a = { platform: "android" as const, id: "com.example.shop" };
+    const root = path.join(appDir(r.id, a), "files");
+    fs.mkdirSync(path.join(root, "resources"), { recursive: true });
+    fs.writeFileSync(path.join(root, "resources", "AndroidManifest.xml"), '<manifest><application android:name="A"><activity android:name=".Open" android:exported="true"><intent-filter><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="https" android:host=""/></intent-filter></activity><activity android:name=".In" android:exported="false"/></application></manifest>');
+    fs.writeFileSync(path.join(root, "a.json"), JSON.stringify({ ["api" + "_key"]: "x".repeat(20) }));
+    fs.symlinkSync("/etc/hosts", path.join(root, "out.txt"));
+    fs.writeFileSync(path.join(appDir(r.id, a), "info.json"), JSON.stringify({ platform: "android", id: a.id, file: "", from: "test", notes: [], at: "" }));
+    const no = ["../info.json", "out.txt", "/etc/hosts"].map((f) => { try { appFile(r.id, a, f); return "READ"; } catch { return "no"; } }).join();
+    const seen = appOverview(r.id, a);
+    const cell = getCell(db, insertCells(db, r.id, [{ host: appHost(a), feature: "deep links", cls: "mobile-app" }])[0])!;
+    const told = buildWorkerPrompt(db, r, { ...scope, in_scope: ["a.test"] }, cell, "b");
+    const good = /\.Open exported=true BROWSABLE \| scheme=https host=\(EMPTY\)/.test(seen) && !seen.includes(".In ") && appSecrets(r.id, a).length === 1 && told.includes("You are the Android Hunter");
+    return (old === "android:com.example.shop" && who === "android,authorization,business-logic,client-injection,authentication" && !all.length && no === "no,no,no" && good) || `${old} | ${who} | ${all} | ${no} | ${good} | ${seen.slice(0, 300)}`;
+  });
+
+  await check("the Google Play sign-in keeps its token to itself", async () => {
+    const home = process.env.HOME;
+    process.env.HOME = path.join(tmp, "home");
+    try {
+      const cookie = `oauth2_4/${"a".repeat(30)}`;
+      const bad = [await playSignIn("me@box.test", "ya29.x"), await playSignIn("me", cookie), await playSignIn("me@box.test", cookie, async () => ({ ok: false, text: `error for ${cookie}` }))];
+      if (!appToolThere("apkeep")) return true;
+      if (bad.some((b) => !b || b.includes(cookie)) || fs.existsSync(playFile())) return bad.join(" | ");
+      const good = await playSignIn("me@box.test", cookie, async () => ({ ok: true, text: `AAS Token: aas_et/${"b".repeat(30)}` }));
+      return (!good && (fs.statSync(playFile()).mode & 0o077) === 0 && fs.readFileSync(playFile(), "utf8").includes("aas_et/")) || String(good);
+    } finally {
+      process.env.HOME = home;
+    }
+  });
+
+  await check("free agents get every tool the run permits; the scope and the red lines do not move", () => {
+    const may = { script: true, blind_xss: false, race: true, callback: true };
+    const held = clampAllowance({ requests: 5 }, may);
+    const cfgFree = path.join(tmp, "free.json");
+    fs.writeFileSync(cfgFree, '{"autonomy":"full"}');
+    const was = process.env.PI_BUGHUNT_CONFIG;
+    process.env.PI_BUGHUNT_CONFIG = cfgFree;
+    const free = clampAllowance({ requests: 5 }, may);
+    process.env.PI_BUGHUNT_CONFIG = was;
+    const near = siblingHosts(["api.example.test", "dev.example.test", "x.vendor.test", "app.example.test", "cdn.evil.test"], { in_scope: ["app.example.test"], out_of_scope: ["dev.example.test"], third_party: ["*.vendor.test"] }).join();
+    return (!held.script && held.requests === 5 && free.script === true && free.race === true && free.blind_xss === false && free.requests === 40 && near === "api.example.test") || `${JSON.stringify([held, free])} ${near}`;
   });
 
   await check("no real order, payment, message to a person or end of the shared session", () => {

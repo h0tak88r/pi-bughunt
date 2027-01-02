@@ -67,7 +67,8 @@ export function isPermissionQuestion(question: string): boolean {
 
 /** The answer to record at once, or undefined when the question must go to the operator. */
 export function autoAnswer(question: string): string | undefined {
-  if (!skipPermissions()) return undefined;
+  // Money is never answered by a program.
+  if (/^May a worker use [\w.-]+\? It costs money/.test(question) || !skipPermissions()) return undefined;
   const q = String(question ?? "").trim();
   if (LOOK_YOURSELF.test(q)) return LOOK_ANSWER;
   if (ownMailboxes().length && ASK_MAILBOX.test(q) && !MORE_THAN_MAIL.test(q)) return mailboxAnswer();

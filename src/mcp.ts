@@ -2,7 +2,10 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { openDb } from "./ledger.ts";
+import { currentDbPath, loadScope } from "./scope.ts";
 import { expandHome, settings, VERSION } from "./settings.ts";
+import { refuseSpend } from "./spend.ts";
 
 /**
  * MCP servers the operator already has: the workers may use them.
@@ -390,6 +393,10 @@ export async function mcpTools(server: string): Promise<ToolDef[]> {
 export async function mcpCall(server: string, tool: string, args: Record<string, unknown>): Promise<{ text: string; json: unknown }> {
   const def = loadMcpServers().get(server);
   if (!def) throw new Error(`no MCP server named "${server}"; have: ${[...loadMcpServers().keys()].join(", ") || "none"}`);
+  // Checked here and nowhere else, so no agent, script or recon step gets around it.
+  const s = loadScope();
+  const no = refuseSpend(s?.run_id ? openDb(currentDbPath()) : undefined, s?.run_id, server, tool, args);
+  if (no) throw new Error(`REFUSED: ${no}`);
   return client(def).call(tool, args);
 }
 

@@ -1,3 +1,4 @@
+import { readyApps } from "./apps.ts";
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -220,7 +221,7 @@ export async function runValidator(
         timeoutMs: Number(process.env.PI_BUGHUNT_VALIDATOR_TIMEOUT_MS || 10 * 60_000),
         thinkingLevel: effortFor("validator"),
         chat,
-        tools: ["read", "http", "scope_check", "save_evidence", "check_proof", ...POWER_TOOLS, ...allowedTools(cell, { blind: false })],
+        tools: ["read", "http", "scope_check", "save_evidence", "check_proof", ...POWER_TOOLS, ...(readyApps(run.id).length ? ["app"] : []), ...allowedTools(cell, { blind: false })],
         onSession: (sid) => {
           sessionId = sid;
         },

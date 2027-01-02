@@ -37,10 +37,12 @@ import { accountsForHost, loadAccounts, ownValues, sessionFor } from "./accounts
 import { knownLines } from "./known.ts";
 import { browserMissing, closeBrowsers } from "./browser.ts";
 import { maskString } from "./mask.ts";
+import { appInfo, appOf, readyApps } from "./apps.ts";
 import { skillForClass } from "./matrix.ts";
+import { mainSkill, roleOf, roleSkills } from "./roles.ts";
 import { RACE_MAX } from "./race.ts";
 import { findModel, workerModel } from "./models.ts";
-import { effortFor, researchHeader, type Effort, ownMailboxes, throughOperator } from "./settings.ts";
+import { effortFor, researchHeader, type Effort, ownMailboxes, throughOperator, settings, chromeAccount, fullAutonomy } from "./settings.ts";
 import { skillFiles, skillMain } from "./skills.ts";
 import { earlierNotes, endpointsIn } from "./notes.ts";
 import { DEFAULT_MAX_REQUESTS, HARD_MAX_REQUESTS, checkHost, currentDbPath, hostMatches, readForbidden, registerCwdContext, runWithCellContext, stateDir, unregisterCwdContext, type ScopeConfig, metPause } from "./scope.ts";
@@ -68,6 +70,7 @@ export function cellScope(db: DatabaseSync, run: RunRow, scope: ScopeConfig, cel
       .map((a) => ({ host: a.host, ids: JSON.parse(a.ids) as string[] })),
     forbidden: listForbidden(db, run.id).map(({ host, path, method }) => ({ host, path, method })),
     host: cell.host,
+    role: roleOf(cell)?.id,
     may: { real: scope.may?.real === true },
     allow: allowanceOf(cell),
     max_requests: requestsFor(scope, cell),
@@ -97,7 +100,12 @@ export function doingLine(tool: string, args: Record<string, unknown> | undefine
   return `${tool} ${what}`.replace(/\s+/g, " ").trim();
 }
 
+/** A model of its own for a specialist (setting agents.<id>.model). */
+const roleModel = (cell: CellRow): string | undefined => settings().agents?.[roleOf(cell)?.id ?? ""]?.model || undefined;
+
 export interface PiRunOptions {
+  /** Another model than the workers' own. */
+  model?: string;
   cwd: string;
   prompt: string;
   timeoutMs?: number;
@@ -160,7 +168,7 @@ export async function runPiSession(opts: PiRunOptions): Promise<PiRunResult> {
   const cwd = path.resolve(opts.cwd);
   fs.mkdirSync(cwd, { recursive: true });
   const modelRuntime = await ModelRuntime.create();
-  const name = workerModel();
+  const name = opts.model || workerModel();
   const model = name ? findModel(modelRuntime, name) : undefined;
 
   const loader = new DefaultResourceLoader({
@@ -382,7 +390,7 @@ export const requestRules = (): string => `- Requests go through the http tool, 
 
 const workerRules = (): string => `# Rules (binding)
 ${requestRules()}
-- Stay on this check's feature and bug class. Anything else you notice goes in LEADS, untested.
+${fullAutonomy() ? "- You decide how to get there. Start with this check; when a better way to serious impact shows on the way, follow it, also into another feature or bug class of the same target, as long as requests are left. What you do not follow goes in LEADS." : "- Stay on this check's feature and bug class. Anything else you notice goes in LEADS, untested."}
 - No sweeps: guess at most three values; never loop over ids, tokens or codes.
 - No DoS or load testing, no brute force, no credential guessing, no WAF bypass work, no signup with a domain we do not control.
 - Stop at ONE record of someone else's data. Never list other customers.
@@ -473,7 +481,9 @@ export function accountLines(scope: ScopeConfig, host: string): string[] {
 }
 
 export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeConfig, cell: CellRow, briefText: string): string {
-  const skillName = skillForClass(cell.cls);
+  const role = roleOf(cell);
+  const app = appOf(cell.host);
+  const skillName = mainSkill(role, skillForClass(cell.cls));
   const skillText = skillName ? skillMain(skillName) : undefined;
   const skill = skillName && skillText ? { name: skillName, text: skillText } : null;
   const allow = allowanceOf(cell);
@@ -486,11 +496,26 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
   lines.push(briefText.slice(0, 20_000).trim());
   lines.push(``, workerRules());
   lines.push(...decidedLines(db, run, cell));
+  if (role) {
+    lines.push(``, `# Who you are`, `You are the ${role.name} of this team. ${role.how}`);
+    const more = roleSkills(role).filter((n) => n !== skillName);
+    if (more.length) lines.push(`Your other skills, open them with the skill tool when the check needs them: ${more.join(", ")}.`);
+  }
   lines.push(``, `# Your cell`);
   lines.push(`Host: ${cell.host}`);
   lines.push(`Feature: ${cell.feature}`);
   lines.push(`Bug class: ${cell.cls}`);
   lines.push(`Hypothesis / first step: ${cell.hint ?? "(none given; derive it from the brief and feature)"}`);
+  if (app) {
+    const info = appInfo(run.id, app);
+    lines.push(
+      `This is an app, not a web host. It lies unpacked on this machine${info ? ` (version ${info.version ?? "?"}, from ${info.from})` : ""}: read it with the app tool (overview, secrets, list, grep, read). That costs no request.`,
+      ...(info?.notes ?? []).map((n) => `- ${n}`),
+      `- Requests go only to the hosts in scope: ${(scope.in_scope ?? []).join(", ")}. Hosts the app names that are not in this list are not tested: put them in LEADS with what the app uses them for.`,
+      `- CONFIRMED needs more than code: an in-scope host that answered, saved as evidence. Something you can only show in the code is PARTIAL: give the file, the line and the path from the input to the effect, so that it can be tried on a device.`,
+      `- The app is never run, changed or signed again here.`,
+    );
+  } else if (readyApps(run.id).length) lines.push(`The program's apps lie unpacked here: ${readyApps(run.id).map((i) => `${i.platform}:${i.id}`).join(", ")}. The app tool shows how they call this host (routes, headers, fields).`);
   const accounts = accountLines(scope, cell.host);
   lines.push(...accounts);
   if (cell.tries) {
@@ -528,7 +553,7 @@ export function buildWorkerPrompt(db: DatabaseSync, run: RunRow, scope: ScopeCon
     `- Look things up instead of guessing: skill (search for techniques, payloads and bypasses), files (endpoints, secrets and sinks in the pages and scripts you loaded), codec (encoding, hashes, JWT), inbox (mail of our own accounts; give the account name or any address of the operator's own mailbox, e.g. an alias with a +tag you signed up with). These send nothing to the target.`,
     ownMailboxes().length ? `- Our mailboxes: ${ownMailboxes().join(", ")}, each also with a +tag of your choice. Use one wherever a form of ours needs an address, also for a password reset of our own account, and read the mail with inbox. Every other address is refused.` : `- We have no mailbox here: a step that needs a mail is BLOCKED.`,
     throughOperator(cell.host)
-      ? `- ${cell.host} refuses programs, so the operator lends their own Chrome for it. http and scripts go through it by themselves: one at a time, with the program's header, checked and saved as always. There: no account, no Host, Origin, Referer or Cookie header, and a redirect shows only that it is one. browser opens pages in it too (open, read, act, screenshot); send requests with http, not from a script in the page. Close nothing and sign in to nothing in it. If it is refused as well, or a captcha comes up, stop and record BLOCKED: do not work around it.`
+      ? `- ${cell.host} refuses programs, so the operator lends their own Chrome for it. http and scripts go through it by themselves: one at a time, with the program's header, checked and saved as always. There: ${chromeAccount() ? `account ${chromeAccount()} (that Chrome is signed in with it) or none, which is a guest` : "no account"}, no Host, Origin, Referer or Cookie header, and a redirect shows only that it is one. browser opens pages in it too (open, read, act, screenshot); send requests with http, not from a script in the page. Close nothing and sign in to nothing in it. If it is refused as well, or a captcha comes up, stop and record BLOCKED: do not work around it.`
       : browserMissing() ? `- There is no browser here; use http.` : `- browser is a real Chrome for JavaScript pages, signed-in screens and XSS. It has its own cap of 40 requests, and uses the same cookies as http. With chrome: operator it is the operator's own real Chrome (Interceptor): use it when a page is behind a bot check such as a Cloudflare challenge that the hidden browser cannot pass — it is a normal browser, so the challenge passes and the page loads. A captcha widget on the page is solved with the captcha tool (2captcha: balance, detect, solve). Only when the operator's Chrome is not linked, or the check still refuses, record BLOCKED.`,
     ...mcpLine(),
     `- Before CONFIRMED, call check_proof with your saved files. If it says NOT PROVEN, get the missing proof or lower the verdict.`,
@@ -677,7 +702,8 @@ export async function runCellWorker(ctx: RunCellContext, cell: CellRow): Promise
           sessionDir,
           resume,
           thinkingLevel: ctx.promptOverride ? "off" : effortFor(allowanceOf(cell).script ? "script_worker" : "worker"),
-          tools: ctx.promptOverride ? undefined : ctx.job ? ctx.job.tools : ["read", "http", "scope_check", "save_evidence", "record_cell", "check_proof", ...POWER_TOOLS, ...allowedTools(cell)],
+          tools: ctx.promptOverride ? undefined : ctx.job ? ctx.job.tools : ["read", "http", "scope_check", "save_evidence", "record_cell", "check_proof", ...POWER_TOOLS, ...(readyApps(run.id).length ? ["app"] : []), ...allowedTools(cell)],
+          model: roleModel(cell),
           onEvent: (e) => {
             if (e.type !== "tool_execution_start") return;
             const t = e as unknown as { toolName?: string; args?: Record<string, unknown> };

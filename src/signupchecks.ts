@@ -125,7 +125,7 @@ export async function runSignupChecks(): Promise<Check[]> {
     const s = readScope(` '${csv}' `);
     add(
       "reads a scope CSV: hosts in, hosts out, apps and odd wildcards left out and named",
-      s.scope.in_scope.join() === "app.example.com,*.api.example.com" && s.scope.out_of_scope?.join() === "blog.example.com" && s.notes[0].includes('Only this one, "please". Ask for a login') && ["com.example.android", "api.*.example.com", '"*.com"', "www.example.com/help"].every((x) => s.warnings.some((w) => w.includes(x))),
+      s.scope.in_scope.join() === "app.example.com,*.api.example.com" && s.scope.out_of_scope?.join() === "blog.example.com" && s.notes[0].includes('Only this one, "please". Ask for a login') && s.scope.apps?.[0]?.id === "com.example.android" && ["api.*.example.com", '"*.com"', "www.example.com/help"].every((x) => s.warnings.some((w) => w.includes(x))),
       JSON.stringify([s.scope, s.warnings]),
     );
     const typed = readScope("*.example.com, https://api.example.net/ !blog.example.com");

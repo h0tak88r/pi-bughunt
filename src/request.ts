@@ -6,7 +6,7 @@ import { maskBody, maskString } from "./mask.ts";
 import { checkSafety, learnOwnIds, type SafetyRequest } from "./safety.ts";
 import { checkHost, checkUrl, currentCheckId, evidenceDirFor, loadScope, noteHostResult, reserveRequest } from "./scope.ts";
 import { pageCannotSend, requestInOperatorChrome } from "./operator-browser.ts";
-import { researchHeader, throughOperator, userAgent } from "./settings.ts";
+import { chromeAccount, researchHeader, throughOperator, userAgent } from "./settings.ts";
 
 const MAX_BODY = 200_000;
 const MAX_SCRIPT = 8_000_000;
@@ -181,7 +181,7 @@ export async function sendRequest(params: RequestParams, cwd: string | undefined
 
   // A host that only the operator's own Chrome reaches: the same checks, pace and evidence, another way out.
   const inChrome = throughOperator(new URL(url).hostname);
-  const cannot = inChrome ? (accountName ? "this host is reached through the operator's own Chrome, which cannot switch between accounts: send it without account" : pageCannotSend(params.headers, url)) : undefined;
+  const cannot = inChrome ? (accountName && accountName !== chromeAccount() ? `this host is reached through the operator's own Chrome, which is signed in ${chromeAccount() ? `as ${chromeAccount()} only` : "with no account of ours"}: use that or none` : pageCannotSend(params.headers, url)) : undefined;
   if (cannot) return refuse(cannot);
 
   const reservation = await reserveRequest(url, scope, { hold: true });
@@ -209,7 +209,7 @@ export async function sendRequest(params: RequestParams, cwd: string | undefined
 
   try {
     if (inChrome) {
-      const r = await requestInOperatorChrome({ url, method, headers, body: sendBody, timeoutMs, dir: evidenceDir });
+      const r = await requestInOperatorChrome({ url, method, headers, body: sendBody, timeoutMs, dir: evidenceDir, guest: Boolean(chromeAccount()) && !accountName });
       status = r.status;
       statusText = r.redirected ? "a redirect; a page is not told its status or where it leads" : r.statusText;
       respHeaders = r.headers;
